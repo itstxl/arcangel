@@ -73,6 +73,7 @@ void ink_close(void * hp) { delete (Handle *) hp; }
 
 int ink_n_vocab(void * hp) { return ((Handle *) hp)->eng->hp().n_vocab; }
 int ink_chunk(void * hp) { return ((Handle *) hp)->eng->prefill_chunk(); }
+int ink_kv_bits(void * hp) { return ((Handle *) hp)->eng->kv_bits(); }
 
 // Speculative decoding: run n tokens (<= 16) from pos0, logits after each of them into logits[n][vocab]; then
 // ink_commit(keep) to keep the first `keep` (decoding continues at pos0 + keep).

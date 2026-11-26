@@ -419,8 +419,8 @@ void k_dspark_kv_put_ctx(sycl::queue & q, const float * kv_in, int tok_off, int 
             }
             const int p = *pos0p + tok_off + tok;
             const int idx = ring ? (p % ring) : p;
-            kv_put(grp, it.get_sub_group(), t, v, kv4, is_v ? vc : kc, is_v ? vs : ks,
-                   ((size_t) kh * kvlen + idx) * HD + t);
+            kv_put(grp, it.get_sub_group(), t, v, is_v ? vc : kc, is_v ? vs : ks,
+                   ((size_t) kh * kvlen + idx) * HD + t, kv4, nullptr);
         });
     });
 }
@@ -619,7 +619,7 @@ void k_dspark_attn(sycl::queue & q, const float * qf, const int8_t * kc, const i
                                 vvals[1] = (float) v2[1];
                             }
                         } else {
-                            kv_get<DPL>(vc, kv4, vi, vvals);
+                            kv_get<DPL>(vc, kv4, nullptr, vi, vvals);
                         }
                         const float vd = (float) vs[vi / 32];
                         #pragma unroll

@@ -35,7 +35,7 @@ class FastEngine {
 public:
     // use_graph = false submits kernels directly (debugging, and the per-visit hook)
     // prompt_chunk: tokens per prompt chunk (bigger = fewer expert-weight decodes per token, more memory)
-    // kv_bits: 8 (int8) or 4 (q4_0-style) K/V cache; env INK_KV overrides
+    // kv_bits: 8 (int8), 5 (q5_0-style), or 4 (q4_0-style); env INK_KV overrides
     FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph = true, int prompt_chunk = 256, int kv_bits = 8);
     ~FastEngine();
     FastEngine(const FastEngine &) = delete;
@@ -93,7 +93,7 @@ public:
     // conversation, so another request can use the engine and this one can come back later)
     void stash(Snapshot & dst, const Snapshot & src);
     bool is_swa_slot(int slot) const;
-    int kv_bits() const { return kv4_ ? 4 : 8; }
+    int kv_bits() const { return kv_bits_; }
 
     // Called after each visit of a prompt chunk with "l_out-<slot>", the device array [n][n_embd] and n.
     std::function<void(const std::string & name, const float * dev, int n)> bhook;
@@ -141,13 +141,15 @@ private:
     int32_t * pos_ = nullptr;
 
     // caches per slot: full-attention slots hold n_ctx positions, sliding-window slots a ring of n_swa
-    // K and V cache: int8 values with one f16 scale per 32 values (q8_0-style), per slot
-    bool kv4_ = false;  // 4-bit cache values
-    size_t kv_val_bytes(size_t nvals) const { return kv4_ ? nvals / 2 : nvals; }
+    // Int8 or packed nibbles, optional fifth-bit plane, and one f16 scale per 32 values.
+    int kv_bits_ = 8;
+    size_t kv_val_bytes(size_t nvals) const { return kv_bits_ == 8 ? nvals : nvals / 2; }
+    size_t kv_hi_bytes(size_t nvals) const { return kv_bits_ == 5 ? nvals / 8 : 0; }
     size_t kv_bytes_(size_t ntok, size_t kvw) const;  // one slot's snapshot bytes for ntok tokens
     std::vector<int8_t *> kc_, vc_;
+    std::vector<uint8_t *> kh_, vh_;
     std::vector<sycl::half *> ks_, vs_;
-    void kv_copy(int slot, size_t tok0, size_t ntok, uint8_t * host, bool to_host);  // K, K scales, V, V scales
+    void kv_copy(int slot, size_t tok0, size_t ntok, uint8_t * host, bool to_host);
     std::vector<float *> hist_;
     std::vector<int> kv_len_;
 

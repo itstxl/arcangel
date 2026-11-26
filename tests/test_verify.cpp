@@ -132,7 +132,9 @@ int main(int argc, char ** argv) {
             return 0;
         }
 
-        // keep the 8 good tokens, then decode on: must match stepping seq one at a time
+        // Verify a fresh batch before committing; the argmax parity checks discarded their batches.
+        eng.restore(s0);
+        eng.verify(draft, L);
         eng.commit(8);
         double worst2 = 0;
         int fails2 = 0;

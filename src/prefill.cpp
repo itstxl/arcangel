@@ -607,7 +607,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         const float * hist = hist_[v.slot];
         int8_t * kc = kc_[v.slot], * vc = vc_[v.slot];
         sycl::half * ks = ks_[v.slot], * vs = vs_[v.slot];
-        const bool kv4 = kv4_;
+        uint8_t * khigh = kh_[v.slot], * vhigh = vh_[v.slot];
+        const bool packed = kv_bits_ != 8;
         float * qf = bq_, * rf = br_;
         const float qk_clip = h.qk_clip, rel_clip = h.rel_clip, alpha = h.log_alpha, floor_ = h.log_floor;
         const int n_rel = h.n_rel, ring = swa ? kv_len_[v.slot] : 0;
@@ -652,7 +653,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 if (is_v) x *= 1.0f / sycl::sqrt(ss / HD + 1e-6f);
                 else x *= sycl::clamp(qk_clip / (sycl::sqrt(ss) + 1e-6f), 0.0f, 1.0f);
                 const int idx = ring ? pos % ring : pos;
-                kv_put(grp, it.get_sub_group(), t, x, kv4, is_v ? vc : kc, is_v ? vs : ks, ((size_t) kh * kvlen + idx) * HD + t);
+                kv_put(grp, it.get_sub_group(), t, x, is_v ? vc : kc, is_v ? vs : ks,
+                       ((size_t) kh * kvlen + idx) * HD + t, packed, is_v ? vhigh : khigh);
             } else {
                 const int rh = g - nh - 2 * nkv;
                 const int i = rh * n_rel + t;
@@ -671,7 +673,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         const float * qf = bq_, * rf = br_, * pr = bproj_;
         const int8_t * kc = kc_[v.slot], * vc = vc_[v.slot];
         const sycl::half * ksc = ks_[v.slot], * vsc = vs_[v.slot];
-        const bool kv4 = kv4_;
+        const uint8_t * khigh = kh_[v.slot], * vhigh = vh_[v.slot];
+        const bool packed = kv_bits_ != 8;
         const float * rb = L.rel_bias.f32();
         const int extent = (int) L.rel_bias.ne[1], n_rel = h.n_rel, n_swa = h.n_swa;
         const int ring = swa ? kv_len_[v.slot] : 0;
@@ -737,9 +740,9 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 const int pfirst = pos0 + tq0, plast = pos0 + tq0 + nu - 1;
                 const int klo = swa ? sycl::max(0, pfirst - n_swa + 1) : 0;
                 using Half8 = sycl::vec<sycl::half, 8>;
-                auto tile8 = [=](const int8_t * cache, const sycl::half * scales, size_t o) {
+                auto tile8 = [=](const int8_t * cache, const sycl::half * scales, const uint8_t * high, size_t o) {
                     float values[8];
-                    kv_get<8>(cache, kv4, o, values);
+                    kv_get<8>(cache, packed, high, o, values);
                     const float d = (float) scales[o / 32];
                     Half8 out;
                     for (int e = 0; e < 8; ++e) out[e] = (sycl::half) (values[e] * d);
@@ -753,7 +756,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                         Half8 values(0.0f);
                         if (k <= plast) {
                             const size_t o = ((size_t) kvh * kvlen + (ring ? k % ring : k)) * HD + d8;
-                            values = tile8(kc, ksc, o);
+                            values = tile8(kc, ksc, khigh, o);
                         }
                         for (int e = 0; e < 8; e += 2)
                             *(sycl::vec<sycl::half, 2> *) &kv[(d8 + e) * KT + 2 * j] =
@@ -765,14 +768,14 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                         Half8 v0(0.0f), v1(0.0f);
                         const size_t base = (size_t) kvh * kvlen * HD + d8;
                         const int k = kt + j;
-                        if (k <= plast) v0 = tile8(vc, vsc, base + (size_t) (ring ? k % ring : k) * HD);
-                        if (k + 1 <= plast) v1 = tile8(vc, vsc, base + (size_t) (ring ? (k + 1) % ring : k + 1) * HD);
-                        Half16 packed;
+                        if (k <= plast) v0 = tile8(vc, vsc, vhigh, base + (size_t) (ring ? k % ring : k) * HD);
+                        if (k + 1 <= plast) v1 = tile8(vc, vsc, vhigh, base + (size_t) (ring ? (k + 1) % ring : k + 1) * HD);
+                        Half16 values;
                         for (int e = 0; e < 8; ++e) {
-                            packed[2 * e] = v0[e];
-                            packed[2 * e + 1] = v1[e];
+                            values[2 * e] = v0[e];
+                            values[2 * e + 1] = v1[e];
                         }
-                        sKV[(HD * KT + j * HD + 2 * d8) / 16] = packed;
+                        sKV[(HD * KT + j * HD + 2 * d8) / 16] = values;
                     }
                     // bias rows for this tile's distances, coalesced into local memory once (the softmax step read
                     // them from global memory per (row, key): profiled as the kernel's main stall)
@@ -916,8 +919,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                             const int idx = ring ? k % ring : k;
                             const size_t o = ((size_t) kvh * kvlen + idx) * HD + d8;
                             float kv[8], vv[8];
-                            kv_get<8>(kc, kv4, o, kv);
-                            kv_get<8>(vc, kv4, o, vv);
+                            kv_get<8>(kc, packed, khigh, o, kv);
+                            kv_get<8>(vc, packed, vhigh, o, vv);
                             const float kd = (float) ksc[o / 32], vd = (float) vsc[o / 32];
                             for (int e = 0; e < 8; ++e) {
                                 sK[j * HD + d8 + e] = kv[e] * kd;

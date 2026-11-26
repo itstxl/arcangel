@@ -41,7 +41,7 @@ Options:
   --model FILE       use a GGUF you already have instead of downloading
   --models-dir DIR   where to download models (default: $DATA/models)
   --ctx N            context length (default: the card's profile)
-  --kv-bits 4|8      K/V cache precision (default: the card's profile)
+  --kv-bits 4|5|8    K/V cache precision (default: the card's profile)
   --port N           server port (default: 8082)
   --no-deps          do not install packages, only check
   --no-service       do not write the systemd service
@@ -171,7 +171,7 @@ case $setup in
     [ "$mem_gib" -ge 28 ] || warn "the offload setup keeps ~8-9 GB of experts in RAM and wants ~32 GB in total; this machine has ${mem_gib} GB" ;;
   *) die "--setup must be vram or offload" ;;
 esac
-[[ $kv =~ ^(4|8)$ ]] || die "--kv-bits must be 4 or 8"
+[[ $kv =~ ^(4|5|8)$ ]] || die "--kv-bits must be 4, 5, or 8"
 [[ $ctx =~ ^[0-9]+$ ]] && [ "$ctx" -ge 4096 ] || die "--ctx must be a number >= 4096"
 gguf_name=Inkling-2-Mini-UD-$quant.gguf
 ok "$cname, $setup setup: $gguf_name, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip${offload:+, experts of layers $offload in RAM}"

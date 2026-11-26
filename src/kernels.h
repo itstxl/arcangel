@@ -369,12 +369,13 @@ inline float sigmoidf(float v) { return 1.0f / (1.0f + sycl::exp(-v)); }
 // Repacked layouts step over 16 bytes of the value plane; original block formats over 32 values; elementwise
 // formats over 16 values.
 
-// ---- KV cache store: int8 (kv4 = false) or 4-bit (q4_0-style, two values per byte, low nibble = even dim),
-// one f16 scale per 32 values. A work-group of HD threads holds one head's values, thread t = dim t; o is the
-// value's index in the cache (row * kvw + head * HD + t), so o / 32 is its scale and o / 2 its 4-bit byte.
+// ---- KV cache: one f16 scale per 32 values. Packed modes store two low nibbles per byte (even dim
+// first); Q5_0 also has a separate high-bit plane to keep the nibble loads aligned. A work-group has
+// one thread t per head dimension; o is the absolute value index in the head-major cache.
 template <class G>
-inline void kv_put(const G & grp, const sycl::sub_group & sg, int t, float x, bool kv4, int8_t * q, sycl::half * sc, size_t o) {
-    if (!kv4) {
+inline void kv_put(const G & grp, const sycl::sub_group & sg, int t, float x, int8_t * q, sycl::half * sc,
+                   size_t o, bool packed, uint8_t * high) {
+    if (!packed) {
         float amax = 0.0f;
         for (int b = 0; b < HD / 32; ++b) {
             const float mb = sycl::reduce_over_group(grp, t / 32 == b ? sycl::fabs(x) : 0.0f, sycl::maximum<float>());
@@ -395,26 +396,60 @@ inline void kv_put(const G & grp, const sycl::sub_group & sg, int t, float x, bo
             mx = hi;
             mn = lo;
         }
+        // Match Q5_0's first-occurrence tie break for equal-magnitude opposite-signed extrema.
+        if (high && hi > 0.0f && hi == -lo) {
+            const int first = sycl::reduce_over_group(grp, mine && sycl::fabs(x) == hi ? t : HD, sycl::minimum<int>());
+            const int neg = sycl::reduce_over_group(grp, int(t == first && x < 0.0f), sycl::maximum<int>());
+            if (mine && neg) mx = 0.0f;
+        }
     }
-    const float vmax = mx >= -mn ? mx : mn;  // the signed extreme maps to -8, as in q4_0
-    const sycl::half dh = (sycl::half) (vmax / -8.0f);
-    const float d = (float) dh;
-    const int qv = d != 0.0f ? sycl::clamp((int) sycl::rint(x / d) + 8, 0, 15) : 8;
-    const int other = sycl::permute_group_by_xor(sg, qv, 1);  // the neighbouring dim (same sub-group)
-    if ((t & 1) == 0) ((uint8_t *) q)[o / 2] = (uint8_t) (qv | (other << 4));
+    const float vmax = mx >= -mn ? mx : mn;
+    const float scale = vmax / (high ? -16.0f : -8.0f);
+    const sycl::half dh = (sycl::half) scale;
+    int qv;
+    if (high) {
+        const float id = scale != 0.0f ? 1.0f / scale : 0.0f;
+        qv = sycl::clamp((int) (x * id + 16.5f), 0, 31);
+        // On Arc the subgroup size is a multiple of eight. Gather one byte per eight lanes.
+        uint32_t byte = (uint32_t) (qv >> 4) << (t & 7);
+        for (int mask = 1; mask < 8; mask *= 2) byte |= sycl::permute_group_by_xor(sg, byte, mask);
+        if ((t & 7) == 0) high[o / 8] = (uint8_t) byte;
+    } else {
+        const float d = (float) dh;
+        qv = d != 0.0f ? sycl::clamp((int) sycl::rint(x / d) + 8, 0, 15) : 8;
+    }
+    const int nibble = qv & 15;
+    const int other = sycl::permute_group_by_xor(sg, nibble, 1);
+    if ((t & 1) == 0) ((uint8_t *) q)[o / 2] = (uint8_t) (nibble | (other << 4));
     if (t % 32 == 0) sc[o / 32] = dh;
 }
 
-// n consecutive cached values starting at o (a multiple of n, n in {4, 8, 16}), unscaled (int8 or nibble - 8)
-template <int N> inline void kv_get(const int8_t * q, bool kv4, size_t o, float * out) {
-    if (!kv4) {
+// Four even-numbered bits of an 8-value high-bit mask, placed in bit 4 of each byte for DP4A.
+inline uint32_t kv5_high_even(uint32_t h) {
+    return ((h & 1u) | ((h & 4u) << 6) | ((h & 16u) << 12) | ((h & 64u) << 18)) << 4;
+}
+
+// N consecutive unscaled values, starting at an N-aligned offset.
+template <int N> inline void kv_get(const int8_t * q, bool packed, const uint8_t * high, size_t o, float * out) {
+    static_assert(N == 4 || N == 8 || N == 16);
+    if (!packed) {
         const sycl::vec<int8_t, N> v = *(const sycl::vec<int8_t, N> *) (q + o);
         for (int e = 0; e < N; ++e) out[e] = (float) v[e];
     } else {
         const sycl::vec<uint8_t, N / 2> v = *(const sycl::vec<uint8_t, N / 2> *) ((const uint8_t *) q + o / 2);
-        for (int e = 0; e < N / 2; ++e) {
-            out[2 * e] = (float) ((int) (v[e] & 15) - 8);
-            out[2 * e + 1] = (float) ((int) (v[e] >> 4) - 8);
+        if (high) {
+            for (int e = 0; e < N / 2; ++e) {
+                const size_t d = o + 2 * e;
+                const uint32_t h = high[d / 8] >> (d % 8);
+                const int b = v[e];
+                out[2 * e] = (float) (((b & 15) | (int) ((h & 1u) << 4)) - 16);
+                out[2 * e + 1] = (float) (((b >> 4) | (int) ((h & 2u) << 3)) - 16);
+            }
+        } else {
+            for (int e = 0; e < N / 2; ++e) {
+                out[2 * e] = (float) ((int) (v[e] & 15) - 8);
+                out[2 * e + 1] = (float) ((int) (v[e] >> 4) - 8);
+            }
         }
     }
 }

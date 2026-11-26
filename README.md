@@ -58,10 +58,12 @@ kept unless you add `--models`).
 | `--card ID`, `--setup vram\|offload`, `-y` | install without questions (`--list-cards` shows the IDs and recipes) |
 | `--docker` / `--native` | choose how it runs |
 | `--model FILE` | use a GGUF you already have |
-| `--ctx N`, `--kv-bits 4\|8`, `--port N` | override the recipe |
+| `--ctx N`, `--kv-bits 4\|5\|8`, `--port N` | override the recipe |
 | `--no-service`, `--no-opencode`, `--no-deps` | skip a step |
 | `--build-only` | only install the tools and build (no GPU needed) |
 
+`--kv-bits 5` opts into a Q5_0-style cache without changing the card recipes. With 5-bit KV,
+speculative decoding uses the slower prefill verifier instead of the fast 4-/8-bit verifier.
 </details>
 
 ## Supported GPUs

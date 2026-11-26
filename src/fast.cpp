@@ -873,8 +873,8 @@ void FastEngine::run_mv(const char * label0, const std::vector<MvGroup> & plan) 
 FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph, int prompt_chunk, int kv_bits)
     : q_(q), m_(m), hp_(m.hp), n_ctx_(n_ctx), TB_(prompt_chunk), vuse_graph_(use_graph) {
     if (const char * e = getenv("INK_KV")) kv_bits = atoi(e);
-    if (kv_bits != 8 && kv_bits != 4) throw std::runtime_error("fast engine: KV cache bits must be 8 or 4");
-    kv4_ = kv_bits == 4;
+    if (kv_bits != 8 && kv_bits != 5 && kv_bits != 4) throw std::runtime_error("fast engine: KV cache bits must be 8, 5, or 4");
+    kv_bits_ = kv_bits;
     const Hparams & h = hp_;
     if (h.n_embd != D || h.head_dim != HD || h.n_head % h.n_head_kv || h.n_head / h.n_head_kv > 4 || h.n_rel > 16 ||
         h.n_expert > 256 || h.n_used > 16)
@@ -889,7 +889,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         // its own earlier tokens still need
         const int len = h.is_swa[ip] ? std::min(h.n_swa + TB_, n_ctx) : n_ctx;
         kv_len_.push_back(len);
-        need += 2ull * len * (kv_val_bytes(kvw) + kvw / 32 * sizeof(sycl::half)) + (uint64_t) h.conv_channels() * 3 * sizeof(float);
+        need += kv_bytes_(len, kvw) + (uint64_t) h.conv_channels() * 3 * sizeof(float);
     }
     need += 64ull << 20;  // decode activations
     const size_t TD = (size_t) TB_ * D;
@@ -898,15 +898,18 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     need += bfloats * sizeof(float) + (size_t) TB_ * (2 + 2 * h.n_used) * sizeof(int32_t) + 64 * 1024;
     if (getenv("INK_MEM")) {
         uint64_t kv = 0;
-        for (int s2 = 0; s2 < h.n_slot(); ++s2) kv += 2ull * kv_len_[s2] * (kv_val_bytes(kvw) + kvw / 32 * sizeof(sycl::half));
+        for (int s2 = 0; s2 < h.n_slot(); ++s2) kv += kv_bytes_(kv_len_[s2], kvw);
         std::fprintf(stderr, "memory: KV %.0f MiB (%d slots), prompt buffers %.0f MiB (%zu floats/token, n_vectors %zu), total %.0f MiB\n",
                      kv / 1048576.0, h.n_slot(), bfloats * 4 / 1048576.0, bfloats / TB_, nvec, need / 1048576.0);
     }
     Model::check_fits(q_, need, "the fast engine's caches and prompt buffers");
 
     for (int s = 0; s < h.n_slot(); ++s) {
-        kc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
-        vc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
+        const size_t nvals = (size_t) kv_len_[s] * kvw;
+        kc_.push_back(dev<int8_t>(kv_val_bytes(nvals)));
+        vc_.push_back(dev<int8_t>(kv_val_bytes(nvals)));
+        kh_.push_back(kv_bits_ == 5 ? dev<uint8_t>(kv_hi_bytes(nvals)) : nullptr);
+        vh_.push_back(kv_bits_ == 5 ? dev<uint8_t>(kv_hi_bytes(nvals)) : nullptr);
         ks_.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
         vs_.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
         hist_.push_back(dev<float>((size_t) h.conv_channels() * 3));
@@ -1341,7 +1344,8 @@ void FastEngine::visit(const Visit & v) {
         float * hist = hist_[v.slot];
         int8_t * kc = kc_[v.slot], * vc = vc_[v.slot];
         sycl::half * ks = ks_[v.slot], * vs = vs_[v.slot];
-        const bool kv4 = kv4_;
+        uint8_t * khigh = kh_[v.slot], * vhigh = vh_[v.slot];
+        const bool packed = kv_bits_ != 8;
         float * qf = qf_, * rf = rf_;
         const int32_t * posp = pos_;
         const float qk_clip = h.qk_clip, rel_clip = h.rel_clip, alpha = h.log_alpha, floor_ = h.log_floor;
@@ -1381,7 +1385,8 @@ void FastEngine::visit(const Visit & v) {
                 if (is_v) x *= 1.0f / sycl::sqrt(ss / HD + 1e-6f);
                 else x *= sycl::clamp(qk_clip / (sycl::sqrt(ss) + 1e-6f), 0.0f, 1.0f);
                 const int idx = ring ? pos % ring : pos;
-                kv_put(grp, it.get_sub_group(), t, x, kv4, is_v ? vc : kc, is_v ? vs : ks, ((size_t) kh * kvlen + idx) * HD + t);
+                kv_put(grp, it.get_sub_group(), t, x, is_v ? vc : kc, is_v ? vs : ks,
+                       ((size_t) kh * kvlen + idx) * HD + t, packed, is_v ? vhigh : khigh);
             } else {  // R head (n_rel values)
                 const int rh = g - nh - 2 * nkv;
                 const int i = rh * n_rel + t;
@@ -1401,7 +1406,8 @@ void FastEngine::visit(const Visit & v) {
         const float * qf = qf_, * rf = rf_;
         const int8_t * kc = kc_[v.slot], * vc = vc_[v.slot];
         const sycl::half * ksc = ks_[v.slot], * vsc = vs_[v.slot];
-        const bool kv4 = kv4_;
+        const uint8_t * khigh = kh_[v.slot], * vhigh = vh_[v.slot];
+        const bool packed = kv_bits_ != 8;
         const float * rb = L.rel_bias.f32();
         const int extent = (int) L.rel_bias.ne[1], n_rel = h.n_rel, ratio = nh / nkv, n_swa = h.n_swa;
         const int ring = swa ? kv_len_[v.slot] : 0;
@@ -1417,11 +1423,12 @@ void FastEngine::visit(const Visit & v) {
         static const int att_dbg_env = getenv("INK_ATT_DBG") ? atoi(getenv("INK_ATT_DBG")) : 0;  // 1: skip scores, 2: skip P.V
         const int att_dbg = att_dbg_env;
         const int ch = chunk;
-        const bool share_v = !swa && !kv4 && ratio == 3 && !(att_dbg & 2);
+        const bool share_v = !swa && !packed && ratio == 3 && !(att_dbg & 2);
         // one launcher, two work-group sizes: 128 threads for the sliding-window layers (<= 1024 keys, 64-key
         // chunks), 256 for full attention (measured 2026-11-24: 128 is better for SWA and short context, 256 at depth)
-        auto run_attn = [&](auto awg_c) {
+        auto run_attn = [&](auto awg_c, auto q5_c) {
         constexpr int AWG = decltype(awg_c)::value, FCH = AWG, KPT = 1;
+        constexpr bool Q5 = decltype(q5_c)::value;
         static_assert(AWG >= HD && AWG % SG == 0, "decode attention writes one output dim per thread (measured: 64 broke it)");
         P(swa ? "attn_swa" : "attn_full", q_.submit([&](sycl::handler & cgh) {
             sycl::local_accessor<float, 1> sq(4 * HD, cgh);
@@ -1453,8 +1460,8 @@ void FastEngine::visit(const Visit & v) {
                 for (int i = t; i < ratio * n_rel; i += AWG) sr[i] = rf[h0 * n_rel + i];
                 for (int i = t; i < ratio * HD; i += AWG) sa[i] = 0.0f;
                 sycl::group_barrier(grp);
-                // queries to int8, a scale and an integer sum per 32 values (one thread per block). For the 4-bit
-                // cache each 8-value group is stored as [even dims][odd dims], matching the low and high nibbles
+                // Queries to int8, a scale and an integer sum per 32 values. In packed KV modes each
+                // 8-value group is stored as [even dims][odd dims], matching the low and high nibbles
                 // of a 4-byte K word.
                 {
                     const auto sgq = it.get_sub_group();
@@ -1467,7 +1474,7 @@ void FastEngine::visit(const Visit & v) {
                         const int q0 = (int) sycl::rint(v0 * id), q1 = (int) sycl::rint(v1 * id);
                         const int qs = sycl::reduce_over_group(sgq, q0 + q1, sycl::plus<int>());
                         int8_t * dst = (int8_t *) &sq8[0] + j * HD + b * 32;
-                        auto at = [&](int v) { const int w = v / 8, e = v % 8; return kv4 ? (2 * w + (e & 1)) * 4 + e / 2 : v; };
+                        auto at = [&](int v) { const int w = v / 8, e = v % 8; return packed ? (2 * w + (e & 1)) * 4 + e / 2 : v; };
                         dst[at(2 * lane)] = (int8_t) q0;
                         dst[at(2 * lane + 1)] = (int8_t) q1;
                         if (lane == 0) {
@@ -1496,11 +1503,14 @@ void FastEngine::visit(const Visit & v) {
                     for (int b = 0; b < HD / 32; ++b) {
                         const float ds = (float) ksc[kbase / 32 + b];
                         int32_t kw[8];
-                        if (kv4) {
-                            const sycl::uint4 w4 = *(const sycl::uint4 *) ((const uint8_t *) kch + (kbase + 32 * b) / 2);
+                        if (packed) {
+                            const size_t o = kbase + 32 * b;
+                            const sycl::uint4 w4 = *(const sycl::uint4 *) ((const uint8_t *) kch + o / 2);
+                            const uint32_t hi = Q5 ? *(const uint32_t *) (khigh + o / 8) : 0;
                             for (int w = 0; w < 4; ++w) {
-                                kw[2 * w] = (int32_t) (w4[w] & 0x0F0F0F0Fu);
-                                kw[2 * w + 1] = (int32_t) ((w4[w] >> 4) & 0x0F0F0F0Fu);
+                                const uint32_t h = hi >> (8 * w);
+                                kw[2 * w] = (int32_t) ((w4[w] & 0x0F0F0F0Fu) | kv5_high_even(h));
+                                kw[2 * w + 1] = (int32_t) (((w4[w] >> 4) & 0x0F0F0F0Fu) | kv5_high_even(h >> 1));
                             }
                         } else {
                             const sycl::int4 * p4 = (const sycl::int4 *) (kch + kbase + 32 * b);
@@ -1514,7 +1524,7 @@ void FastEngine::visit(const Visit & v) {
                             const int32_t * qw = &sq8[(j * HD + 32 * b) / 4];
                             int32_t is = 0;
                             for (int w = 0; w < 8; ++w) is = dp4a(kw[w], qw[w], is);
-                            const float val = kv4 ? (float) is - 8.0f * sqs[j * (HD / 32) + b] : (float) is;  // nibble - 8
+                            const float val = packed ? (float) is - (Q5 ? 16.0f : 8.0f) * sqs[j * (HD / 32) + b] : (float) is;
                             dot[j] += ds * sqd[j * (HD / 32) + b] * val;
                         }
                     }
@@ -1603,7 +1613,10 @@ void FastEngine::visit(const Visit & v) {
                                 const int idx = ring ? kk % ring : kk;
                                 const size_t vi = ((size_t) kvh * kvlen + idx) * HD + d32;
                                 float v32[32];
-                                if (kv4) {
+                                if constexpr (Q5) {
+                                    for (int q = 0; q < 2; ++q)
+                                        kv_get<16>(vch, true, vhigh, vi + 16 * q, v32 + 16 * q);
+                                } else if (packed) {
                                     const sycl::uint4 w = *(const sycl::uint4 *) ((const uint8_t *) vch + vi / 2);
                                     for (int q = 0; q < 4; ++q)
                                         for (int b = 0; b < 4; ++b) {
@@ -1647,8 +1660,12 @@ void FastEngine::visit(const Visit & v) {
             });
         }));
         };
-        if (swa) run_attn(std::integral_constant<int, INK_SWA_AWG>{});
-        else run_attn(std::integral_constant<int, 256>{});
+        auto launch_attn = [&](auto q5_c) {
+            if (swa) run_attn(std::integral_constant<int, INK_SWA_AWG>{}, q5_c);
+            else run_attn(std::integral_constant<int, 256>{}, q5_c);
+        };
+        if (khigh) launch_attn(std::true_type{});
+        else launch_attn(std::false_type{});
         float * att = att_;
         const float * sk = sink, * gt = gate;
         // combine the chunks: a work-group per head, 8 groups of chunks x HD dims (the old one-thread-per-dim loop
@@ -1988,28 +2005,31 @@ int FastEngine::step_argmax(int token, int pos) {
     return best;
 }
 
-// one slot's cache for tokens [tok0, tok0 + ntok) <-> host bytes laid out K, K scales, V, V scales
+// One slot's cache for [tok0, tok0 + ntok): K, K scales, V, V scales, then optional K and V high bits.
 void FastEngine::kv_copy(int sl, size_t tok0, size_t ntok, uint8_t * host, bool to_host) {
-    // head-major cache: each head's tokens [tok0, tok0 + ntok) are contiguous; host bytes are K values, K scales,
-    // V values, V scales, each head after head
+    if (ntok == 0) return;
     const size_t len = kv_len_[sl], nh = hp_.n_head_kv;
-    const size_t vb = kv_val_bytes(ntok * HD), sb = ntok * HD / 32 * sizeof(sycl::half);
-    size_t o = 0;
-    for (int kind = 0; kind < 4; ++kind)
+    auto copy_plane = [&](uint8_t * dev, size_t bytes_per_token) {
+        const size_t n = ntok * bytes_per_token;
         for (size_t hh = 0; hh < nh; ++hh) {
-            const size_t first = (hh * len + tok0) * HD;  // value index
-            void * dev = kind == 0 ? (void *) (kc_[sl] + kv_val_bytes(first)) : kind == 1 ? (void *) (ks_[sl] + first / 32)
-                       : kind == 2 ? (void *) (vc_[sl] + kv_val_bytes(first)) : (void *) (vs_[sl] + first / 32);
-            const size_t n = kind % 2 ? sb : vb;
-            if (to_host) q_.memcpy(host + o, dev, n);
-            else q_.memcpy(dev, host + o, n);
-            o += n;
+            uint8_t * start = dev + (hh * len + tok0) * bytes_per_token;
+            if (to_host) q_.memcpy(host, start, n);
+            else q_.memcpy(start, host, n);
+            host += n;
         }
+    };
+    copy_plane((uint8_t *) kc_[sl], kv_val_bytes(HD));
+    copy_plane((uint8_t *) ks_[sl], HD / 32 * sizeof(sycl::half));
+    copy_plane((uint8_t *) vc_[sl], kv_val_bytes(HD));
+    copy_plane((uint8_t *) vs_[sl], HD / 32 * sizeof(sycl::half));
+    if (kv_bits_ == 5) {
+        copy_plane(kh_[sl], kv_hi_bytes(HD));
+        copy_plane(vh_[sl], kv_hi_bytes(HD));
+    }
 }
 
-
 size_t FastEngine::kv_bytes_(size_t ntok, size_t kvw) const {
-    return 2 * (ntok * kv_val_bytes(kvw) + ntok * kvw / 32 * sizeof(sycl::half));
+    return 2 * ntok * (kv_val_bytes(kvw) + kv_hi_bytes(kvw) + kvw / 32 * sizeof(sycl::half));
 }
 
 void FastEngine::save(Snapshot & s, int pos) {

@@ -81,6 +81,12 @@ class Engine:
         self.n_vocab = L.ink_n_vocab(self.h)
         L.ink_chunk.argtypes = [ctypes.c_void_p]
         self.chunk = L.ink_chunk(self.h)
+        get_kv_bits = getattr(L, "ink_kv_bits", None)
+        if get_kv_bits is not None:
+            get_kv_bits.argtypes = [ctypes.c_void_p]
+            self.kv_bits = get_kv_bits(self.h)
+        else:
+            self.kv_bits = kv_bits  # older library
         self.logits = np.zeros(self.n_vocab, dtype=np.float32)
         self.lp = self.logits.ctypes.data_as(f32p)
         self._vlogits = None
@@ -94,10 +100,13 @@ class Engine:
             self._dlogits = np.zeros(self.n_vocab, dtype=np.float32)
             self._dlp = self._dlogits.ctypes.data_as(f32p)
         self.tokens = []  # what the engine has processed, in order
-        # host RAM per stashed prompt token: 8 full-attention slots x K and V x 8 heads x 128 dims (+1 slot if dspark),
-        # plus the f16 scale per 32 values (the sliding-window slots add a fixed ~10-20 MB per stash)
-        n_full_stash = 8 + (1 if self.has_dspark else 0)
-        self.stash_bpt = n_full_stash * 2 * 1024 * (kv_bits / 8 + 2 / 32)
+        # Host RAM per stashed prompt token: 8 full-attention slots x K and V x 8 heads x 128 dims,
+        # plus the f16 scale per 32 values. Sliding-window slots add a fixed cost per stash.
+        self.stash_bpt = 8 * 2 * 1024 * (self.kv_bits / 8 + 2 / 32)
+        if self.has_dspark:
+            # The draft has one full-attention slot and only supports 4- and 8-bit KV.
+            draft_kv_bits = 4 if self.kv_bits == 4 else 8
+            self.stash_bpt += 2 * 1024 * (draft_kv_bits / 8 + 2 / 32)
         if stash_ram_gb is None:  # default: a quarter of the machine's RAM
             try:
                 kb = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])
@@ -528,7 +537,7 @@ class Server:
             args.spec_dspark = None
         t0 = time.time()
         self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path)
-        print(f"engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {args.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}", flush=True)
+        print(f"engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {self.eng.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}", flush=True)
         self.model_info = {
             "id": args.name,
             "object": "model",
@@ -824,7 +833,7 @@ def main():
     ap.add_argument("--assets", default=None, help="directory with tokenizer.json and chat_template.jinja (default: next to this file)")
     ap.add_argument("--n-ctx", type=int, default=32768)
     ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: the largest of 1024/512/256/128 that fits the free VRAM)")
-    ap.add_argument("--kv-bits", type=int, default=8, choices=(8, 4), help="K/V cache precision")
+    ap.add_argument("--kv-bits", type=int, default=8, choices=(8, 5, 4), help="K/V cache precision (5 = Q5_0-style)")
     ap.add_argument("--stash-ram-gb", type=float, default=None,
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
     ap.add_argument("--host", default="127.0.0.1")

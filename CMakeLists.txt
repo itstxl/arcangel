@@ -78,6 +78,9 @@ target_link_libraries(test-verify PRIVATE inkcore)
 add_executable(test-dspark tests/test_dspark.cpp)
 target_link_libraries(test-dspark PRIVATE inkcore)
 
+add_executable(test-kv5 tests/test_kv5.cpp)
+target_link_libraries(test-kv5 PRIVATE inkcore)
+
 add_executable(bench-decode tools/bench_decode.cpp)
 target_link_libraries(bench-decode PRIVATE inkcore)
 

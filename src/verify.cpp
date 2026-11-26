@@ -1168,7 +1168,8 @@ sycl::event k_vqkv_post(sycl::queue & q, const float * proj, const float * qclip
             if (is_v) x *= 1.0f / sycl::sqrt(ss / HD + 1e-6f);
             else x *= sycl::clamp(qk_clip / (sycl::sqrt(ss) + 1e-6f), 0.0f, 1.0f);
             const int idx = ring ? pos % ring : pos;
-            kv_put(grp, it.get_sub_group(), t, x, kv4, is_v ? vc : kc, is_v ? vs : ks, ((size_t) kh * kvlen + idx) * HD + t);
+            kv_put(grp, it.get_sub_group(), t, x, is_v ? vc : kc, is_v ? vs : ks,
+                   ((size_t) kh * kvlen + idx) * HD + t, kv4, nullptr);
         } else {
             const int rh = g - nh - 2 * nkv;
             const int i = rh * n_rel + t;
@@ -1360,7 +1361,7 @@ sycl::event k_vattn_r(sycl::queue & q, const VAttnArgs a) {
                                 vvals[1] = (float) v2[1];
                             }
                         } else {
-                            kv_get<DPL>(a.vc, kv4, vi, vvals);
+                            kv_get<DPL>(a.vc, kv4, nullptr, vi, vvals);
                         }
                         const float vd = (float) a.vsc[vi / 32];
                         #pragma unroll
@@ -1787,7 +1788,7 @@ void FastEngine::vvisit(const Visit & v) {
     P("v_qkv", (k_vqkv_post<VB>(q_, vproj_, L.q_clip.f32(), L.rel_clip.f32(), L.k_conv.f32(), L.v_conv.f32(), kdyn, vdyn, hist_[v.slot],
                                  kc_[v.slot], vc_[v.slot], ks_[v.slot], vs_[v.slot], vqf_, vrf_, vraw_slot, vpos0_, vntok_, nh, nkv,
                                  h.n_rel, swa ? kv_len_[v.slot] : 0, kv_len_[v.slot], hc, h.qk_clip, h.rel_clip, h.log_alpha,
-                                 h.log_floor, !swa, kv4_)));
+                                 h.log_floor, !swa, kv_bits_ == 4)));
 
     // 6: batched split-K attention + combine
     const int swa_ch = std::min(swa_chunk, INK_SWA_AWG);
@@ -1796,7 +1797,7 @@ void FastEngine::vvisit(const Visit & v) {
     {
         VAttnArgs aa{vqf_, vrf_, kc_[v.slot], vc_[v.slot], ks_[v.slot], vs_[v.slot], L.rel_bias.f32(), vpos0_, vntok_, vpart_,
                      nh, nkv, nh / nkv, h.n_rel, (int) L.rel_bias.ne[1], h.n_swa, swa ? kv_len_[v.slot] : 0, kv_len_[v.slot], ch, nc,
-                     max_vchunks_, swa, kv4_};
+                     max_vchunks_, swa, kv_bits_ == 4};
         if (swa) P("v_attn_swa", (k_vattn<INK_SWA_AWG, VB>(q_, aa)));
         else P("v_attn_full", (k_vattn<256, VB>(q_, aa)));
         P(swa ? "v_comb_swa" : "v_comb_full", (k_vcombine<VB>(q_, vpart_, vproj_, vatt_, vntok_, nh, nc, max_vchunks_)));
@@ -1947,7 +1948,8 @@ void FastEngine::build_vgraph(int bi) {
 
 bool FastEngine::can_fast_verify(int n) const {
     static const bool on = !getenv("INK_FAST_VERIFY") || std::string(getenv("INK_FAST_VERIFY")) != "0";
-    return on && n >= 1 && n <= VFAST && !cpu_;
+    // The fast verifier has no fifth-bit plane; the prefill verifier handles KV5.
+    return on && kv_bits_ != 5 && n >= 1 && n <= VFAST && !cpu_;
 }
 
 int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
