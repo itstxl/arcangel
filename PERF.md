@@ -279,65 +279,14 @@ Not built.
 
 ## KV cache
 
-Selectable: `--kv-bits 8` (int8, the server CLI default), `5` (Q5_0-style), or `4` (Q4_0-style);
-layout head-major `[kv head][token][128]`, one f16 scale per 32 values. The installer chooses a profile.
-The 8-bit notes:
+Selectable: `--kv-bits 8` (int8), `5` (Q5_0-style), or `4` (Q4_0-style). Layout is head-major
+`[kv head][token][128]`, with one f16 scale per 32 values. The 8-bit notes:
 int8 with one f16 scale per 32 values (q8_0-style), every slot. Accuracy vs llama.cpp unchanged (KL within
 noise of the f16 cache); decode at 30k improved 38 -> 41 tok/s (half the bytes per key). 64k fits; 32k with an
 f16 cache was the limit before. f16 source backup: `src.bak-f16kv/`.
 
-**5-bit cache (2026-11-28):** a separate fifth-bit plane keeps nibble loads aligned. Including the scales,
-each 32-value block uses 18/22/34 bytes for KV4/KV5/KV8. B580, oneAPI 2026.0 (`bmg_g21` AOT),
-Inkling-2-Mini-UD-Q2_K_XL fully in VRAM, 65,536 context allocation, 512-token chunks, no speculation.
-The same tokenized source text was prefilled to 4,096 and then 32,768. Decode is the median of six
-24-token fixed-continuation samples per run after 24 warm-up tokens. Run order: KV8, KV5, KV8, KV4, KV8.
-
-| KV bits | Allocated KV | Prefill to 4k | Decode at 4k | Prefill to 32k | Decode at 32k |
-|---:|---:|---:|---:|---:|---:|
-| 4 | 644 MiB | 784.1 tok/s | 65.97 tok/s | 703.1 tok/s | 58.54 tok/s |
-| 5 | 786 MiB | 782.6 tok/s | 64.53 tok/s | 691.2 tok/s | 55.33 tok/s |
-| 8 | 1216 MiB | 779.2–782.6 tok/s | 66.04–66.10 tok/s | 692.5–693.0 tok/s | 59.73–59.76 tok/s |
-
-KV5 saved about 430 MiB vs KV8 with similar prefill throughput, but decode was about 2.3% slower at 4k
-and 7.4% slower at 32k.
-
-**Logit drift:** KL divergence in nats, `D_KL(softmax(KV8) || softmax(test))`, using the middle KV8 run
-as the reference. Each depth has seven matched rows: one after prefill and one after each of the six
-fixed-token decode samples. KV8 repeat ranges compare each of the other two controls to the same reference.
-
-| Test | Mean KL at 4k | Max KL at 4k | Mean KL at 32k | Max KL at 32k | Top-1 matches |
-|:---|---:|---:|---:|---:|---:|
-| KV8 repeats | 0.01249–0.01493 | 0.05030–0.05513 | 0.00013–0.00017 | 0.00051–0.00092 | 14/14 each |
-| KV4 | 0.02974 | 0.11041 | 0.00037 | 0.00205 | 13/14 |
-| KV5 | 0.06592 | 0.39336 | 0.00014 | 0.00053 | 14/14 |
-
-At 32k, KV5 drift was within the KV8 repeat range. At 4k, one row (after 72 continuation tokens)
-contributed most of the KV5 drift. A 4k-only retest replayed the same prompt and tokens with four KV8
-controls, three KV5 runs, and two KV4 runs, interleaved. Each packed run is compared to both surrounding
-KV8 controls; the control row compares adjacent KV8 runs.
-
-| 4k retest | Mean KL per comparison | KL at continuation token 72 | Top-1 matches per comparison |
-|:---|---:|---:|---:|
-| KV8 repeats | 0.00566–0.01578 | 0.00279–0.00727 | 7/7 |
-| KV4 | 0.03446–0.04379 | 0.08474–0.14053 | 6–7/7 |
-| KV5 | 0.01916–0.08461 | 0.06831–0.53340 | 6–7/7 |
-
-The same row was sensitive across KV5 repeats, with varying magnitude and a top-1 change in one run.
-A scalar cross-check found no wrong KV5 codes in the sampled prefill writes (last 32 prompt tokens)
-or the suspect decode step, across all 48 visits. Decode split-K scores agreed with the scalar reference
-within `8e-6` absolute, and normalized value partials within `1.2e-5`.
-
-The existing packed-cache decode path accumulates value partials via unordered FP32 atomics. Replaying
-from one snapshot, the first attention differences were around `2e-7` and sometimes led to different MoE
-expert choices. In a diagnostic build, a fixed-order sum made all six replays per snapshot bit-identical
-for KV4 and KV5. It did not eliminate the cross-precision gap: fresh-prefill KV5 runs still reached KL
-0.325 at that row vs KV8. This is evidence of sensitivity to cache precision and numerical variation on
-this prompt, not a general quality ranking. The fixed-order diagnostic is not included in the KV5 change.
-
-Full stashes restored full-attention KV, SWA KV, and convolution histories exactly
-after prefilling a different prefix, in all three modes. The separate 64-token `test-verify` smoke passed
-1 of 4 KV5 runs; the others reported an argmax or post-commit logit mismatch. KV4 also reported
-mismatches on this fixture. Treat KV5 speculative decoding as unqualified by these tests.
+5-bit KV stores the fifth bits in a separate plane to keep nibble loads aligned. Including scales,
+each 32-value block uses 18/22/34 bytes for 4-/5-/8-bit KV respectively.
 
 ## Decode profile (reference points, 2026-11-24)
 
