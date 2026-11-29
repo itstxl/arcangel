@@ -2,11 +2,13 @@
 // decode calls returning logits, and prompt-cache snapshots. Errors return a negative value; ink_error()
 // says why.
 #include "device.h"
+#include "dflash2.h"
 #include "dspark.h"
 #include "fast.h"
 #include "gguf_file.h"
 #include "model.h"
 
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -24,6 +26,23 @@ struct Handle {
     std::unique_ptr<ink::DsparkModel> dspark_model;
     std::unique_ptr<ink::DsparkEngine> dspark;
     std::map<int, ink::DsparkEngine::Snapshot> dspark_snaps;
+    std::unique_ptr<ink::Dflash2Model> dflash2_model;
+    std::unique_ptr<ink::Dflash2Engine> dflash2;
+    std::map<int, ink::Dflash2Engine::Snapshot> dflash2_snaps;
+};
+
+// times a decode call for the DFlash2 check-size policy (what a step or a check of n tokens costs here)
+struct CostTimer {
+    ink::Dflash2Engine * d;
+    int n;    // tokens in the call (1 = a decode step)
+    int pos;  // where it runs
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~CostTimer() {
+        if (!d) return;
+        const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        d->note_cost(n == 1 ? ink::Dflash2Engine::STEP : n == 2 ? ink::Dflash2Engine::CHECK2
+                     : n <= 4 ? ink::Dflash2Engine::CHECK4 : ink::Dflash2Engine::CHECK8, ms, pos);
+    }
 };
 
 thread_local std::string g_error;
@@ -80,6 +99,7 @@ int ink_kv_bits(void * hp) { return ((Handle *) hp)->eng->kv_bits(); }
 int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        CostTimer ct{h->dflash2.get(), n, pos0};
         const auto & l = h->eng->verify(std::vector<int>(toks, toks + n), pos0);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
@@ -89,6 +109,7 @@ int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits)
 int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t * out_toks) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        CostTimer ct{h->dflash2.get(), n, pos0};
         const auto out = h->eng->verify_argmax(std::vector<int>(toks, toks + n), pos0);
         if (out_toks) std::memcpy(out_toks, out.data(), out.size() * sizeof(int32_t));
         return 0;
@@ -118,7 +139,7 @@ int ink_dspark_open(void * hp, const char * path) {
         h->dspark_model = std::make_unique<ink::DsparkModel>(h->q, *h->dspark_file, *h->model);
         h->dspark = std::make_unique<ink::DsparkEngine>(h->q, *h->model, *h->dspark_model,
                                                         h->eng->n_ctx(), h->eng->kv_bits());
-        h->eng->enable_taps([d = h->dspark.get()](const float * feats, int cap, int n, int pos0) {
+        h->eng->enable_taps([d = h->dspark.get()](const float * feats, int cap, int n, int pos0, int) {
             d->inject(feats, cap, n, pos0);
         });
         for (const auto & [id, snap] : h->snaps)
@@ -171,6 +192,7 @@ int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits
 int ink_step(void * hp, int32_t tok, int pos, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        CostTimer ct{h->dflash2.get(), 1, pos};
         const auto & l = h->eng->step(tok, pos);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
@@ -179,7 +201,75 @@ int ink_step(void * hp, int32_t tok, int pos, float * logits) {
 
 int ink_step_argmax(void * hp, int32_t tok, int pos) {
     return guarded([&] {
-        return ((Handle *) hp)->eng->step_argmax(tok, pos);
+        auto * h = (Handle *) hp;
+        CostTimer ct{h->dflash2.get(), 1, pos};
+        return h->eng->step_argmax(tok, pos);
+    });
+}
+
+// GPU sampling (temperature only, full vocabulary): a decode step returning a sampled token, and a check of
+// toks[1..n) as point-mass drafts returning the accepted count, with the next token in *next.
+int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        CostTimer ct{h->dflash2.get(), 1, pos};
+        return h->eng->step_sample(tok, pos, temp, seed);
+    });
+}
+
+int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float temp, uint64_t seed, int32_t * next) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        CostTimer ct{h->dflash2.get(), n, pos0};
+        const auto r = h->eng->verify_sample(std::vector<int>(toks, toks + n), pos0, temp, seed);
+        *next = r[1];
+        return r[0];
+    });
+}
+
+// DFlash2 drafter (a folder with config.json + model.safetensors). Mutually exclusive with DSpark (one tap consumer).
+int ink_dflash2_open(void * hp, const char * dir) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (h->dspark) throw std::runtime_error("DFlash2 and DSpark cannot both be open");
+        try {
+            h->dflash2_model = std::make_unique<ink::Dflash2Model>(h->q, dir, *h->model);
+            h->dflash2 = std::make_unique<ink::Dflash2Engine>(h->q, *h->model, *h->dflash2_model);
+        } catch (...) {  // leave the engine as it was (no drafter), e.g. when it does not fit in VRAM
+            h->dflash2.reset();
+            h->dflash2_model.reset();
+            throw;
+        }
+        h->eng->enable_taps([d = h->dflash2.get()](const float * feats, int cap, int n, int pos0, int end) {
+            if (pos0 + n + d->hp().window + 64 > end) d->inject(feats, cap, n, pos0);  // older chunks are outside its window
+        });
+        for (const auto & [id, snap] : h->snaps)
+            if (snap.pos == 0) h->dflash2->save(h->dflash2_snaps[id], 0);
+        return (int) (h->dflash2_model->weight_bytes >> 20);
+    });
+}
+
+// the drafter's context: the target taps of the n tokens just committed at pos0.. (after ink_step / ink_commit)
+int ink_dflash2_inject(void * hp, int n, int pos0) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (h->dflash2) h->dflash2->inject(h->eng->tap_feats(), h->eng->tap_cap(), n, pos0);
+        return 0;
+    });
+}
+
+// Draft after last_tok (at pos) and choose how many to check (<= max_k): returns that count (0: decode normally)
+// with the tokens in out_toks[0..7). out_conf (optional): the selector's confidence per slot.
+// recent: the tokens at pos - n_recent .. pos - 1 (lets the engine reuse the rest of its previous draft).
+int ink_dflash2_draft(void * hp, int32_t last_tok, int pos, int max_k, const int32_t * recent, int n_recent, int32_t * out_toks,
+                      float * out_conf) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        const int avail = h->dflash2->next_draft(last_tok, pos, recent, n_recent, out_toks);
+        if (out_conf) std::memcpy(out_conf, h->dflash2->last_conf(), 7 * sizeof(float));
+        const int k = avail > 0 ? h->dflash2->pick(std::min(max_k, avail), pos) : 0;
+        if (avail > 0) h->dflash2->note_pick(k);
+        return k;
     });
 }
 
@@ -188,6 +278,7 @@ int ink_save(void * hp, int id, int pos) {
         auto * h = (Handle *) hp;
         h->eng->save(h->snaps[id], pos);
         if (h->dspark) h->dspark->save(h->dspark_snaps[id], pos);
+        if (h->dflash2) h->dflash2->save(h->dflash2_snaps[id], pos);
         return 0;
     });
 }
@@ -202,6 +293,10 @@ int ink_restore(void * hp, int id) {
         if (h->dspark) {
             auto dit = h->dspark_snaps.find(id);
             if (dit != h->dspark_snaps.end() && dit->second.pos >= 0) h->dspark->restore(dit->second);
+        }
+        if (h->dflash2) {
+            auto dit = h->dflash2_snaps.find(id);
+            if (dit != h->dflash2_snaps.end() && dit->second.pos >= 0) h->dflash2->restore(dit->second);
         }
         return it->second.pos;
     });
@@ -224,6 +319,10 @@ int ink_stash(void * hp, int src, int dst) {
                 h->dspark_snaps[dst] = std::move(dtmp);
             }
         }
+        if (h->dflash2) {
+            auto dit = h->dflash2_snaps.find(src);
+            if (dit != h->dflash2_snaps.end() && dit->second.pos >= 0) h->dflash2_snaps[dst] = dit->second;  // rings only
+        }
         return 0;
     });
 }
@@ -233,6 +332,7 @@ int ink_drop(void * hp, int id) {
         auto * h = (Handle *) hp;
         h->snaps.erase(id);
         h->dspark_snaps.erase(id);
+        h->dflash2_snaps.erase(id);
         return 0;
     });
 }

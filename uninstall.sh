@@ -27,8 +27,8 @@ fi
 rm -rf "$CONF_DIR" "$DATA/assets"
 echo "removed $CONF_DIR"
 if [ $models = 1 ]; then
-  rm -rf "$DATA/models"
-  echo "removed $DATA/models"
+  rm -rf "$DATA/models" "$DATA/dflash2"
+  echo "removed $DATA/models and $DATA/dflash2"
 elif [ -d "$DATA/models" ]; then
   echo "kept the models in $DATA/models ($(du -sh "$DATA/models" | cut -f1)); run with --models to delete them"
 fi

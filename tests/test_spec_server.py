@@ -139,6 +139,10 @@ class MockEngine:
         self.committed_hist.extend(self._pending_batch[:keep])
         self.uncommitted_verify = False
 
+    def drafter_inject(self, n, pos0):
+        if self.has_dspark:
+            self.dspark_inject(n, pos0)
+
     def dspark_inject(self, n, pos0):
         assert pos0 == self.dspark_injected_until, f"inject pos0={pos0} != {self.dspark_injected_until}"
         assert pos0 + n <= len(self.committed_hist), "inject past committed target hist"

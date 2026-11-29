@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <array>
 #include <vector>
 
 #include "cpu_experts.h"
@@ -61,11 +62,19 @@ public:
     static constexpr int VFAST = 8;
     const std::vector<float> & verify(const std::vector<int> & tokens, int pos0);
     std::vector<int32_t> verify_argmax(const std::vector<int> & tokens, int pos0);
+
+    // GPU sampling at temperature temp over the full vocabulary (sample.cpp). step_sample: a decode step, then a
+    // sampled next token. verify_sample: check tokens[1..n) as point-mass drafts, return {accepted, next token}:
+    // draft d kept with probability p(d); at the first rejection the next token comes from p without d.
+    int step_sample(int token, int pos, float temp, uint64_t seed);
+    std::array<int, 2> verify_sample(const std::vector<int> & tokens, int pos0, float temp, uint64_t seed);
     void commit(int keep);
 
     // Optional target hidden-state taps for native DSpark speculative decoding:
     // tap-major layout [4][tap_cap()][D] storing visits 5, 23, 41 inputs + final output_norm output (48).
-    using TapCallback = std::function<void(const float * feats_dev, int cap, int n, int pos0)>;
+    // end: where this prompt read stops (pos0 of the last chunk + its n); a drafter with a sliding window can skip
+    // chunks that end before its window of the first decode position
+    using TapCallback = std::function<void(const float * feats_dev, int cap, int n, int pos0, int end)>;
     void enable_taps(TapCallback prefill_cb = nullptr);
     const float * tap_feats() const { return tgt_feats_; }
     int tap_cap() const { return tap_cap_; }
@@ -135,6 +144,9 @@ private:
     int n_ctx_;
     std::vector<void *> allocs_;
     template <typename T> T * dev(size_t n);
+    void ensure_sampler();
+    float * smp_lse_ = nullptr, * smp_tv_ = nullptr;
+    int32_t * smp_ti_ = nullptr, * smp_io_ = nullptr;
 
     // dynamic inputs of a token
     int32_t * token_ = nullptr;

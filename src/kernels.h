@@ -476,6 +476,20 @@ template <class Emit> inline void iq1s_part(const RowRef rr, int ib, Emit && emi
     }
 }
 
+template <class EmitPair> inline void iq1s_part_packed(const RowRef rr, int ib, EmitPair && emit2, const q::Tabs & tb) {
+    const uint32_t w = *(const uint32_t *) (rr.p + 4 * ib);
+    const uint32_t qh = q::rd16(rr.a + 2 * ib);
+    const float dl = q::f16(rr.a2 + (ib / 8) * 2) * (float) (2 * ((qh >> 12) & 7) + 1);
+    const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+    const int c = 32 * ib;
+    for (int l = 0; l < 4; ++l) {
+        const uint64_t grid = tb.iq1s[((w >> (8 * l)) & 0xFF) | (((qh >> (3 * l)) & 7) << 8)];
+        for (int j = 0; j < 8; j += 2)
+            emit2(c + 8 * l + j, dl * ((float) (int8_t) q::byte_of(grid, j) + delta),
+                  dl * ((float) (int8_t) q::byte_of(grid, j + 1) + delta));
+    }
+}
+
 template <uint32_t T, class Emit> inline void step_decode(const RowRef rr, int s, Emit && emit, const q::Tabs & tb) {
     const uint8_t * row = rr.p;
     const uint8_t * arow = rr.a;
@@ -602,6 +616,156 @@ template <uint32_t T, class Emit> inline void step_decode(const RowRef rr, int s
         constexpr q::BlockShape bs = q::shape(T);
         const int c0 = 32 * s;
         q::decode32f(T, row + (size_t) (c0 / bs.elems) * bs.bytes, (c0 % bs.elems) / 32, [&](int i, float v) { emit(c0 + i, v); }, tb);
+    }
+}
+
+// Paired decode for XMX ext_intel_packed B staging: emits consecutive (c_even, c_even + 1) elements per call.
+template <uint32_t T, class EmitPair> inline void step_decode_packed(const RowRef rr, int s, EmitPair && emit2, const q::Tabs & tb) {
+    const uint8_t * row = rr.p;
+    const uint8_t * arow = rr.a;
+    if constexpr (T == q::Q8_0R || T == q::Q6_KR) {
+        const int c0 = 16 * s;
+        const sycl::int4 wv = *(const sycl::int4 *) (row + c0);
+        const float d = T == q::Q8_0R ? q::f16(arow + (c0 / 32) * 2) : q::f16(rr.a2 + (c0 / 256) * 2) * (float) (int8_t) arow[c0 / 16];
+        for (int k = 0; k < 4; ++k)
+            for (int b = 0; b < 4; b += 2)
+                emit2(c0 + 4 * k + b, (float) (int8_t) (wv[k] >> (8 * b)) * d,
+                      (float) (int8_t) (wv[k] >> (8 * (b + 1))) * d);
+    } else if constexpr (T == q::NVFP4R) {
+        const int c0 = 32 * s;
+        const sycl::uint4 wv = *(const sycl::uint4 *) (row + 16 * s);
+        for (int t = 0; t < 2; ++t) {
+            const float d = q::ue4m3(arow[2 * s + t]);
+            for (int w = 0; w < 2; ++w)
+                for (int b = 0; b < 4; b += 2) {
+                    const uint32_t b0 = (wv[2 * t + w] >> (8 * b)) & 0xFF;
+                    const uint32_t b1 = (wv[2 * t + w] >> (8 * (b + 1))) & 0xFF;
+                    const int j = 4 * w + b;
+                    emit2(c0 + 16 * t + j, (float) tables::kvalues_fp4[b0 & 0xF] * d,
+                          (float) tables::kvalues_fp4[b1 & 0xF] * d);
+                    emit2(c0 + 16 * t + 8 + j, (float) tables::kvalues_fp4[b0 >> 4] * d,
+                          (float) tables::kvalues_fp4[b1 >> 4] * d);
+                }
+        }
+    } else if constexpr (T == q::Q2_0R) {
+        const int c0 = 64 * s;
+        const sycl::uint4 wv = *(const sycl::uint4 *) (row + 16 * s);
+        const float d = q::f16(arow + 2 * s);
+        for (int w = 0; w < 4; ++w)
+            for (int k = 0; k < 16; k += 2)
+                emit2(c0 + 16 * w + k, (float) ((int) ((wv[w] >> (2 * k)) & 3) - 1) * d,
+                      (float) ((int) ((wv[w] >> (2 * (k + 1))) & 3) - 1) * d);
+    } else if constexpr (T == q::IQ2_SR || T == q::IQ2_XXSR || T == q::IQ2_XSR) {
+        const sycl::uint4 wv = *(const sycl::uint4 *) (row + 16 * s);
+        for (int h = 0; h < 2; ++h) {
+            const int ib = 2 * s + h, c = 32 * ib;
+            float db0, db1;
+            if constexpr (T == q::IQ2_XXSR) {
+                db0 = db1 = q::f16(arow + (ib / 8) * 2) * (0.5f + (float) (wv[2 * h + 1] >> 28)) * 0.25f;
+            } else {
+                const uint32_t sc = T == q::IQ2_SR ? arow[2 * ib + 1] : arow[ib];
+                const float d = q::f16(rr.a2 + (ib / 8) * 2);
+                db0 = d * (0.5f + (float) (sc & 0xf)) * 0.25f;
+                db1 = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+            }
+            for (int l = 0; l < 4; ++l) {
+                uint64_t grid;
+                uint32_t signs;
+                if constexpr (T == q::IQ2_SR) {
+                    grid = tb.iq2s[((wv[2 * h] >> (8 * l)) & 0xFF) | ((arow[2 * ib] << (8 - 2 * l)) & 0x300)];
+                    signs = (wv[2 * h + 1] >> (8 * l)) & 0xFF;
+                } else if constexpr (T == q::IQ2_XXSR) {
+                    grid = tb.iq2xxs[(wv[2 * h] >> (8 * l)) & 0xFF];
+                    signs = tb.ksigns[(wv[2 * h + 1] >> (7 * l)) & 127];
+                } else {
+                    const uint32_t v = (wv[2 * h + l / 2] >> (16 * (l % 2))) & 0xFFFF;
+                    grid = tb.iq2xs[v & 511];
+                    signs = tb.ksigns[v >> 9];
+                }
+                const float dl = l < 2 ? db0 : db1;
+                for (int j = 0; j < 8; j += 2)
+                    emit2(c + 8 * l + j,
+                          dl * (float) q::byte_of(grid, j) * (signs & (1u << j) ? -1.0f : 1.0f),
+                          dl * (float) q::byte_of(grid, j + 1) * (signs & (1u << (j + 1)) ? -1.0f : 1.0f));
+            }
+        }
+    } else if constexpr (T == q::IQ1_SR) {
+        const sycl::uint4 wv = *(const sycl::uint4 *) (row + 16 * s);
+        for (int h = 0; h < 4; ++h) {
+            const int ib = 4 * s + h, c = 32 * ib;
+            const uint32_t qh = q::rd16(arow + 2 * ib);
+            const float dl = q::f16(rr.a2 + (ib / 8) * 2) * (float) (2 * ((qh >> 12) & 7) + 1);
+            const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t grid = tb.iq1s[((wv[h] >> (8 * l)) & 0xFF) | (((qh >> (3 * l)) & 7) << 8)];
+                for (int j = 0; j < 8; j += 2)
+                    emit2(c + 8 * l + j, dl * ((float) (int8_t) q::byte_of(grid, j) + delta),
+                          dl * ((float) (int8_t) q::byte_of(grid, j + 1) + delta));
+            }
+        }
+    } else if constexpr (T == q::Q4_KR) {
+        const sycl::uint4 wv = *(const sycl::uint4 *) (row + 16 * s);
+        const int b = s / 8, o = (s % 8) * 16, g = o / 32, l0 = o % 32;
+        const float d = q::f16(rr.a2 + b * 4), dmin = q::f16(rr.a2 + b * 4 + 2);
+        const uint8_t * sm = arow + b * 16 + 4 * g;
+        const float d1 = d * (float) sm[0], m1 = dmin * (float) sm[1], d2 = d * (float) sm[2], m2 = dmin * (float) sm[3];
+        const int clo = 256 * b + 64 * g + l0, chi = clo + 32;
+        for (int w = 0; w < 4; ++w)
+            for (int k = 0; k < 4; k += 2) {
+                const uint32_t b0 = (wv[w] >> (8 * k)) & 0xFF;
+                const uint32_t b1 = (wv[w] >> (8 * (k + 1))) & 0xFF;
+                const int j = 4 * w + k;
+                emit2(clo + j, d1 * (float) (b0 & 0xF) - m1, d1 * (float) (b1 & 0xF) - m1);
+                emit2(chi + j, d2 * (float) (b0 >> 4) - m2, d2 * (float) (b1 >> 4) - m2);
+            }
+    } else if constexpr (T == q::Q5_KR) {
+        const int c0 = 32 * s;
+        const sycl::uint4 wv = *(const sycl::uint4 *) (row + 16 * s);
+        const uint32_t qh = *(const uint32_t *) (arow + 8 * s);
+        const uint16_t sm = *(const uint16_t *) (arow + 8 * s + 4);
+        const int b = s / 8;
+        const float d = q::f16(rr.a2 + 4 * b), dmin = q::f16(rr.a2 + 4 * b + 2);
+        const float d1 = d * (float) (sm & 0xFFu), m1 = dmin * (float) (sm >> 8);
+        for (int w = 0; w < 4; ++w)
+            for (int k = 0; k < 4; k += 2) {
+                const uint32_t b0 = (wv[w] >> (8 * k)) & 0xFFu;
+                const uint32_t b1 = (wv[w] >> (8 * (k + 1))) & 0xFFu;
+                const int j = 4 * w + k;
+                emit2(c0 + j, d1 * (float) ((b0 & 0xFu) + ((qh >> j) & 1u ? 16u : 0u)) - m1,
+                      d1 * (float) ((b1 & 0xFu) + ((qh >> (j + 1)) & 1u ? 16u : 0u)) - m1);
+                emit2(c0 + 16 + j, d1 * (float) ((b0 >> 4) + ((qh >> (16 + j)) & 1u ? 16u : 0u)) - m1,
+                      d1 * (float) ((b1 >> 4) + ((qh >> (17 + j)) & 1u ? 16u : 0u)) - m1);
+            }
+    } else if constexpr (T == q::Q5_0R) {
+        const int c0 = 32 * s;
+        const sycl::uint4 wv = *(const sycl::uint4 *) (row + 16 * s);
+        const uint32_t qh = *(const uint32_t *) (arow + 4 * s);
+        const float d = q::f16(rr.a2 + 2 * s);
+        for (int w = 0; w < 4; ++w)
+            for (int k = 0; k < 4; k += 2) {
+                const uint32_t b0 = (wv[w] >> (8 * k)) & 0xFFu;
+                const uint32_t b1 = (wv[w] >> (8 * (k + 1))) & 0xFFu;
+                const int j = 4 * w + k;
+                emit2(c0 + j, d * (float) ((int) ((b0 & 0xFu) + ((qh >> j) & 1u ? 16u : 0u)) - 16),
+                      d * (float) ((int) ((b1 & 0xFu) + ((qh >> (j + 1)) & 1u ? 16u : 0u)) - 16));
+                emit2(c0 + 16 + j, d * (float) ((int) ((b0 >> 4) + ((qh >> (16 + j)) & 1u ? 16u : 0u)) - 16),
+                      d * (float) ((int) ((b1 >> 4) + ((qh >> (17 + j)) & 1u ? 16u : 0u)) - 16));
+            }
+    } else if constexpr (q::shape(T).elems == 1) {
+        const int c0 = 16 * s;
+        auto val = [&](int idx) {
+            const uint8_t * p = row + (size_t) idx * q::shape(T).bytes;
+            if constexpr (T == q::F32) return sycl::bit_cast<float>(q::rd32(p));
+            else if constexpr (T == q::F16) return q::f16(p);
+            else return q::bf16(p);
+        };
+        for (int i = 0; i < 16; i += 2) emit2(c0 + i, val(c0 + i), val(c0 + i + 1));
+    } else {
+        constexpr q::BlockShape bs = q::shape(T);
+        const int c0 = 32 * s;
+        float tmp[32];
+        q::decode32f(T, row + (size_t) (c0 / bs.elems) * bs.bytes, (c0 % bs.elems) / 32, [&](int i, float v) { tmp[i] = v; }, tb);
+        for (int i = 0; i < 32; i += 2) emit2(c0 + i, tmp[i], tmp[i + 1]);
     }
 }
 

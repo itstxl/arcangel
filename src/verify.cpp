@@ -418,14 +418,14 @@ sycl::event k_mv_batch_q8(sycl::queue & q, const VMvJob * jobs, int njobs, int t
                         acc[t] += d * b.xd[(size_t) t * nblk + ib] * (sc0 * (float) is0 + sc1 * (float) is1);
                     }
                 }
-            } else if constexpr (T == q::Q4_KR) {
+            } else if constexpr (T == q::Q4_KR || T == q::Q5_KR) {
                 for (int ib = lane; ib < nblk; ib += SG) {
-                    const DecodedU32 u = decode_unit_q8<q::Q4_KR>(rr, ib, tb);
+                    const DecodedU32 u = decode_unit_q8<T>(rr, ib, tb);
                     #pragma unroll
                     for (int t = 0; t < VB; ++t) {
                         const int blk = t * nblk + ib;
                         const sycl::int4 * xv = (const sycl::int4 *) (b.xq + (size_t) t * b.cols + 32 * ib);
-                        acc[t] += dot_decoded_q8<q::Q4_KR>(u, xv[0], xv[1], b.xd[blk], b.xsum[blk]);
+                        acc[t] += dot_decoded_q8<T>(u, xv[0], xv[1], b.xd[blk], b.xsum[blk]);
                     }
                 }
             }
@@ -433,6 +433,87 @@ sycl::event k_mv_batch_q8(sycl::queue & q, const VMvJob * jobs, int njobs, int t
                 const float v = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
                 if (lane == t) b.y[(size_t) t * b.ys + r] = b.cap > 0.0f ? b.cap * sycl::tanh(v / b.cap) : v;
             }
+        });
+    });
+}
+
+// The LM head of a check (Q4_KR, one job of ~200k rows): RR rows a sub-group with lanes over 64-value groups, so the
+// rows are read coalesced and each block of the VB tokens' activations serves RR rows (the one-row kernel reloaded
+// them per row: activation traffic ~VB x the weights'). Same layout as the DFlash2 draft's head.
+template <int VB, int RR>
+sycl::event k_head_q4k_rr(sycl::queue & q, const VMvJob * job, const int8_t * xq, const float * xd, const float * xsum) {
+    constexpr int nblk = D / 32, ngrp = nblk / 2;
+    return q.submit([&](sycl::handler & cgh) {
+        const size_t rows_max = 1 << 20;  // the grid is sized from the job on the device: see the early return
+        (void) rows_max;
+        cgh.parallel_for(sycl::nd_range<1>(((size_t) 262144 + RPG * RR - 1) / (RPG * RR) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const VMvJob & b = job[0];
+            const int rows = b.rows;
+            const auto sg = it.get_sub_group();
+            const int r0 = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]) * RR;
+            if (r0 >= rows) return;
+            const int lane = (int) sg.get_local_id()[0];
+            const WRef w = b.w;
+            float acc[RR][VB];
+            #pragma unroll
+            for (int r = 0; r < RR; ++r)
+                #pragma unroll
+                for (int m = 0; m < VB; ++m) acc[r][m] = 0.0f;
+            for (int g = lane; g < ngrp; g += SG) {
+                const int ib0 = 2 * g, ib1 = 2 * g + 1;
+                int32_t lo[RR][8], hi[RR][8];
+                float s0[RR], m0[RR], s1[RR], m1[RR];
+                #pragma unroll
+                for (int r = 0; r < RR; ++r) {
+                    const size_t rr = (size_t) sycl::min(r0 + r, rows - 1);
+                    const uint8_t * rp = w.p + rr * w.rb + (size_t) g * 32;
+                    const sycl::uint4 a4 = *(const sycl::uint4 *) rp, b4 = *(const sycl::uint4 *) (rp + 16);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        lo[r][k] = (int32_t) (a4[k] & 0x0F0F0F0Fu);
+                        lo[r][4 + k] = (int32_t) (b4[k] & 0x0F0F0F0Fu);
+                        hi[r][k] = (int32_t) ((a4[k] >> 4) & 0x0F0F0F0Fu);
+                        hi[r][4 + k] = (int32_t) ((b4[k] >> 4) & 0x0F0F0F0Fu);
+                    }
+                    const uint8_t * ra = w.a + rr * w.arb, * ra2 = w.a2 + rr * w.arb2;
+                    const uint16_t dd = q::rd16(ra2 + (ib0 / 8) * 4), dm = q::rd16(ra2 + (ib0 / 8) * 4 + 2);
+                    const float fd = q::f16((const uint8_t *) &dd), fm = q::f16((const uint8_t *) &dm);
+                    s0[r] = fd * (float) ra[2 * ib0];
+                    m0[r] = -fm * (float) ra[2 * ib0 + 1];
+                    s1[r] = fd * (float) ra[2 * ib1];
+                    m1[r] = -fm * (float) ra[2 * ib1 + 1];
+                }
+                #pragma unroll
+                for (int m = 0; m < VB; ++m) {
+                    const int b0 = m * nblk + ib0;
+                    const int8_t * xp = xq + (size_t) m * D;
+                    const sycl::int4 * x0v = (const sycl::int4 *) (xp + (size_t) ib0 * 32), * x1v = (const sycl::int4 *) (xp + (size_t) ib1 * 32);
+                    const sycl::int4 xa = x0v[0], xb = x0v[1], xc = x1v[0], xe = x1v[1];
+                    const float xd0 = xd[b0], xd1 = xd[b0 + 1], xs0 = xsum[b0], xs1 = xsum[b0 + 1];
+                    #pragma unroll
+                    for (int r = 0; r < RR; ++r) {
+                        int32_t v0 = 0, v1 = 0;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            v0 = dp4a(lo[r][i], xa[i], v0);
+                            v1 = dp4a(hi[r][i], xc[i], v1);
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            v0 = dp4a(lo[r][4 + i], xb[i], v0);
+                            v1 = dp4a(hi[r][4 + i], xe[i], v1);
+                        }
+                        acc[r][m] += s0[r] * xd0 * (float) v0 + m0[r] * xs0 + s1[r] * xd1 * (float) v1 + m1[r] * xs1;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < RR; ++r)
+                #pragma unroll
+                for (int m = 0; m < VB; ++m) {
+                    const float v = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                    if (lane == 0 && r0 + r < rows) b.y[(size_t) m * b.ys + r0 + r] = b.cap > 0.0f ? b.cap * sycl::tanh(v / b.cap) : v;
+                }
         });
     });
 }
@@ -1196,12 +1277,19 @@ template <int AWG, int VB, int RATIO>
 sycl::event k_vattn_r(sycl::queue & q, const VAttnArgs a) {
     constexpr int R = VB * RATIO;
     constexpr int NSG = AWG / SG;
-    constexpr int SPU = NSG / VB;
-    constexpr int DPL = HD / (SG * SPU);
-    static_assert(SPU >= 1 && (SG * SPU * DPL == HD), "k_vattn_r geometry mismatch");
     static_assert(NSG <= SG, "k_vattn_r softmax reduction expects NSG <= SG");
+    // striped P . V geometry: RG row groups of RPR rows (<= 6 in registers), NS = NSG / RG key stripes
+    constexpr int SPU = NSG / VB;            // per-token P . V (sliding-window chunks): sub-groups per token
+    constexpr int DPL = HD / (SG * SPU);     // dims per lane
+    static_assert(SPU >= 1 && (SG * SPU * DPL == HD), "k_vattn_r geometry mismatch");
+    constexpr int RG0 = (R + 5) / 6, RG = RG0 <= 1 ? 1 : RG0 <= 2 ? 2 : RG0 <= 4 ? 4 : RG0 <= 8 ? 8 : 16;
+    constexpr int RPR = (R + RG - 1) / RG, NS = NSG / RG;
+    static_assert(NS >= 1 && HD == SG * 8, "striped P.V: 8 dims per lane");
     const float scale = 1.0f / std::sqrt((float) HD);
     return q.submit([&](sycl::handler & cgh) {
+        // striped P . V's sums: only the full-attention kernel uses them (local memory limits how many work-groups
+        // share a core: allocating them for the sliding-window kernel too took it from 3.8 to 6.2 ms a check of 8)
+        sycl::local_accessor<float, 1> spv(AWG == 256 ? (size_t) R * HD : 1, cgh);
         sycl::local_accessor<int32_t, 1> sq8((size_t) R * (HD / 4), cgh);
         sycl::local_accessor<float, 1> sqd((size_t) R * (HD / 32), cgh), sqs((size_t) R * (HD / 32), cgh);
         sycl::local_accessor<float, 1> sr((size_t) R * 16, cgh);
@@ -1330,7 +1418,66 @@ sycl::event k_vattn_r(sycl::queue & q, const VAttnArgs a) {
                 }
             }
             sycl::group_barrier(grp);
-            {
+            if constexpr (AWG == 256) {
+                // full attention (long chunks): sub-group (row group rg, key stripe s) walks keys s, s + NS, ...; its 16
+                // lanes cover the 128 dims of a key's value (8 each: one coalesced row per load, read once for all of
+                // the group's query rows); up to RPR rows in registers, the stripes summed once in local memory. A
+                // check of 1-4 tokens at 80k costs up to 1.4x less than with the per-token layout below; for the
+                // sliding-window layers' 64-key chunks the per-token layout is faster (6.2 vs 3.9 ms a check of 8).
+                const auto sgv = it.get_sub_group();
+                const int sgid = (int) sgv.get_group_id()[0], lane = (int) sgv.get_local_id()[0];
+                const int rg = sgid / NS, st = sgid % NS, r0 = rg * RPR, d0 = lane * 8;
+                const int nk = sycl::clamp(p_last - k0 + 1, 0, ch);
+                float acc[RPR][8];
+                #pragma unroll
+                for (int i = 0; i < RPR; ++i)
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[i][e] = 0.0f;
+                for (int jj = st; jj < nk; jj += NS) {
+                    const int kk = k0 + jj;
+                    const int idx = ring ? kk % ring : kk;
+                    const size_t vi = ((size_t) kvh * kvlen + idx) * HD + d0;
+                    float vv[8];
+                    kv_get<8>(a.vc, kv4, nullptr, vi, vv);
+                    const float vd = (float) a.vsc[vi / 32];
+                    #pragma unroll
+                    for (int i = 0; i < RPR; ++i) {
+                        const int r = r0 + i;
+                        if (r < R_act) {
+                            const float w = (float) sp[r * ch + jj] * vd;
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) acc[i][e] += w * vv[e];
+                        }
+                    }
+                }
+                // the stripes -> the R x HD sums in spv
+                float * sum = reinterpret_cast<float *>(&spv[0]);
+                for (int i = t; i < R * HD; i += AWG) sum[i] = 0.0f;
+                sycl::group_barrier(grp);
+                #pragma unroll
+                for (int i = 0; i < RPR; ++i) {
+                    const int r = r0 + i;
+                    if (r < R_act)
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                             sycl::access::address_space::local_space> ar(sum[r * HD + d0 + e]);
+                            ar.fetch_add(acc[i][e]);
+                        }
+                }
+                sycl::group_barrier(grp);
+                for (int i = t; i < R_act * HD; i += AWG) {
+                    const int r = i / HD, d = i % HD, u = r / RATIO, j = r % RATIO;
+                    float * out = a.part + ((size_t) (u * nh + h0 + j) * pstride + c) * (HD + 2);
+                    out[2 + d] = sum[i];
+                    if (d == 0) {
+                        float ls = 0.0f;
+                        for (int q2 = 0; q2 < NSG; ++q2) ls += sred[(R + r) * NSG + q2];
+                        out[0] = sm[r];
+                        out[1] = ls;
+                    }
+                }
+            } else {
                 const auto sgv = it.get_sub_group();
                 const int sgid = (int) sgv.get_group_id()[0], lane = (int) sgv.get_local_id()[0];
                 const int u = sgid / SPU, d_sg = sgid % SPU, d_base = (d_sg * SG + lane) * DPL;
@@ -1594,7 +1741,7 @@ std::vector<VMvGroup> FastEngine::plan_vmv(const std::vector<VMvJob> & js) {
         int rows = 0;
         VMvGroup gr;
         gr.type = t;
-        bool q8_ok = (t == q::Q8_0R || t == q::Q6_KR || t == q::Q4_KR);
+        bool q8_ok = (t == q::Q8_0R || t == q::Q6_KR || t == q::Q4_KR || t == q::Q5_KR);
         for (VMvJob j : js) {
             if (j.type != t) continue;
             j.row0 = rows;
@@ -1656,7 +1803,13 @@ void FastEngine::run_vmv(const char * label, const std::vector<VMvGroup> & plan)
         }
         dispatch_type(g.type, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
-            if constexpr (T == q::Q8_0R || T == q::Q6_KR || T == q::Q4_KR) {
+            if constexpr (T == q::Q4_KR) {  // the LM head (200k rows): 4 rows a sub-group, coalesced rows
+                if (q8_on && g.nx == 1 && g.n == 1 && g.rows >= 65536 && g.ucols[0] == D) {
+                    P(label, (k_head_q4k_rr<VB, 4>(q_, g.jobs, vmxq_[0], vmxqd_[0], vmxqs_[0])));
+                    return;
+                }
+            }
+            if constexpr (T == q::Q8_0R || T == q::Q6_KR || T == q::Q4_KR || T == q::Q5_KR) {
                 if (q8_on && g.nx > 0) {
                     P(label, stage_tabs ? k_mv_batch_q8<T, VB, true>(q_, g.jobs, g.n, g.rows)
                                         : k_mv_batch_q8<T, VB, false>(q_, g.jobs, g.n, g.rows));

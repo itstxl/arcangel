@@ -321,7 +321,9 @@ Schedule make_schedule(const Hparams & h) { return make_schedule_impl(h); }
 
 void Model::check_fits(sycl::queue & q, uint64_t need, const std::string & what) {
     const DeviceInfo d = describe(q.get_device());
-    const uint64_t margin = 512ull << 20;
+    // INK_RESERVE_MB: more to leave free (the server sets it while the engine sizes itself, for the drafter it loads next)
+    const char * rv = getenv("INK_RESERVE_MB");
+    const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
     if (d.free_bytes && need + margin > d.free_bytes) {
         throw std::runtime_error("not enough free VRAM for " + what + ": need " + std::to_string(need >> 20) +
                                  " MiB + " + std::to_string(margin >> 20) + " MiB margin, the card has " +

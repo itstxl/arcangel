@@ -33,15 +33,16 @@ add_library(inkcore STATIC
 target_include_directories(inkcore PUBLIC src)
 target_compile_options(inkcore PUBLIC ${INK_SYCL_FLAGS} -Wall -Wextra)
 if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
-  # 8-core Lunar Lake benefits from lower register pressure in k_gate_up_r (2 rows/SG vs 4 on discrete BMG)
-  target_compile_definitions(inkcore PRIVATE INK_GUR=2)
+  # 8-core Lunar Lake: lower register pressure in k_gate_up_r (INK_GUR=2) and 32 KB SLM tiles
+  # in prefill GEMMs (INK_GR=64, INK_XT=64 -> 4 work-groups/Xe-core)
+  target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
 endif()
 target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
 
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/cpu_experts.cpp)
+target_sources(inkcore PRIVATE src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp)
 
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
@@ -80,6 +81,12 @@ target_link_libraries(test-dspark PRIVATE inkcore)
 
 add_executable(test-kv5 tests/test_kv5.cpp)
 target_link_libraries(test-kv5 PRIVATE inkcore)
+
+add_executable(dump-taps tests/dump_taps.cpp)
+target_link_libraries(dump-taps PRIVATE inkcore)
+
+add_executable(bench-spec tools/bench_spec.cpp)
+target_link_libraries(bench-spec PRIVATE inkcore)
 
 add_executable(bench-decode tools/bench_decode.cpp)
 target_link_libraries(bench-decode PRIVATE inkcore)

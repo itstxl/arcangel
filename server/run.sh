@@ -33,6 +33,14 @@ args=(--model "$model")
 # other text on a B580) or a DSpark draft GGUF path; ARCANGEL_SPEC_K guesses per step (default 3)
 if [ "$ARCANGEL_SPEC" = copy ]; then args+=(--spec-copy); elif [ -n "$ARCANGEL_SPEC" ]; then args+=(--spec-dspark "$ARCANGEL_SPEC"); fi
 [ -n "$ARCANGEL_SPEC_K" ] && args+=(--spec-draft-k "$ARCANGEL_SPEC_K")
+# the DFlash2 draft model (a folder with incoai/Inkling-2-Mini-DFlash2's config.json + model.safetensors), used with
+# copy drafting (copy matches first, DFlash2 otherwise). Unset: the installer's folder when it is there; "off": none.
+d2=${ARCANGEL_DFLASH2:-${XDG_DATA_HOME:-$HOME/.local/share}/arcangel/dflash2}
+case $d2 in
+  off|none|0|no|false) ;;
+  *) if [ -f "$d2/model.safetensors" ]; then args+=(--spec-dflash2 "$d2")
+     elif [ -n "$ARCANGEL_DFLASH2" ]; then echo "run.sh: ARCANGEL_DFLASH2=$d2 has no model.safetensors: DFlash2 off" >&2; fi ;;
+esac
 # offload recipe: these layers' routed experts stay in pinned system RAM (see cards.tsv)
 [ -n "$ARCANGEL_OFFLOAD" ] && export INK_OFFLOAD=$ARCANGEL_OFFLOAD
 [ -n "$ARCANGEL_STASH_RAM_GB" ] && args+=(--stash-ram-gb "$ARCANGEL_STASH_RAM_GB")

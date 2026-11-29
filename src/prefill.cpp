@@ -72,16 +72,20 @@ template <uint32_t T> sycl::event k_bmm(sycl::queue & q, const BJobs J, int tota
 // steps of XK: the token tile and the decoded weight tile are staged in local memory as fp16, then the XMX
 // units multiply with fp32 accumulation. Jobs start on XR-row boundaries (run_bmm pads), so a work-group
 // tile never mixes inputs.
-constexpr int XT = 32, XR = 64, XK = 128, XMT = 1;  // measured: XT=128 (XMT=4) was slower for the projections
+#ifndef INK_XT
+#define INK_XT 32
+#endif
+constexpr int XT = INK_XT, XR = 64, XK = 128, XMT = XT / 32;  // measured: XT=128 (XMT=4) was slower for the projections
 namespace xmx = sycl::ext::oneapi::experimental::matrix;
 
 template <uint32_t T> sycl::event k_xmm(sycl::queue & q, const BJobs J, int total_rows, int ntok) {
     const int ttiles = (ntok + XT - 1) / XT, rtiles = total_rows / XR;
     return q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half, 1> sA(XT * XK, cgh);
-        // the weight tile; after the k loop it holds the accumulators (as float)
+        // the weight tile in packed XMX layout; after the k loop it holds the accumulators (as float)
         constexpr int SB = XK * XR > 2 * RPG * XMT * 128 ? XK * XR : 2 * RPG * XMT * 128;
-        sycl::local_accessor<sycl::half, 1> sB(SB, cgh);
+        using Half2 = sycl::vec<sycl::half, 2>;
+        sycl::local_accessor<Half2, 1> sB(SB / 2, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) rtiles * ttiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(0), t = (int) it.get_local_id(0);
@@ -100,7 +104,8 @@ template <uint32_t T> sycl::event k_xmm(sycl::queue & q, const BJobs J, int tota
             const q::Tabs tb;
             constexpr int V = step_vals<T>();
             auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>();
-            auto pB = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto * sb_h = reinterpret_cast<sycl::half *>(sB.template get_multi_ptr<sycl::access::decorated::no>().get());
+            auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sb_h);
             for (int k0 = 0; k0 < b.cols; k0 += XK) {
                 if (vec_ok) {  // activations, 8 consecutive values per item
                     for (int i = t; i < XT * XK / 8; i += WG) {
@@ -125,19 +130,20 @@ template <uint32_t T> sycl::event k_xmm(sycl::queue & q, const BJobs J, int tota
                     }
                 }
                 if (ragged) {  // a partial k-step leaves stale weights to clear (rows past the job are never stored)
-                    for (int i = t; i < XK * XR; i += WG) sB[i] = (sycl::half) 0.0f;
+                    for (int i = t; i < XK * XR / 2; i += WG) sB[i] = Half2(0.0f);
                     sycl::group_barrier(it.get_group());
                 }
                 for (int item = t; item < XR * (XK / V); item += WG) {
                     const int n = item % XR, st = item / XR;  // consecutive threads: consecutive rows (conflict-free)
                     const int r = r_base + n;
                     if (r < b.rows && k0 + st * V < b.cols)
-                        step_decode<T>(row_of(b.w, (size_t) r), k0 / V + st, [&](int c, float v) { sB[(c - k0) * XR + n] = (sycl::half) v; }, tb);
+                        step_decode_packed<T>(row_of(b.w, (size_t) r), k0 / V + st,
+                                              [&](int c, float v0, float v1) { sB[((c - k0) / 2) * XR + n] = Half2((sycl::half) v0, (sycl::half) v1); }, tb);
                 }
                 sycl::group_barrier(it.get_group());
                 for (int kk = 0; kk < XK; kk += 16) {
-                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::row_major> mb;
-                    xmx::joint_matrix_load(sg, mb, pB + kk * XR + sn * 16, XR);
+                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::ext_intel_packed> mb;
+                    xmx::joint_matrix_load(sg, mb, pB + kk * XR + sn * 32, 2 * XR);
                     for (int m = 0; m < XMT; ++m) {
                         xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> ma;
                         xmx::joint_matrix_load(sg, ma, pA + (sm * XMT + m) * 8 * XK + kk, XK);
@@ -146,7 +152,7 @@ template <uint32_t T> sycl::event k_xmm(sycl::queue & q, const BJobs J, int tota
                 }
                 sycl::group_barrier(it.get_group());
             }
-            float * sCg = reinterpret_cast<float *>(&sB[0]);
+            float * sCg = reinterpret_cast<float *>(sb_h);
             auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sCg);
             for (int m = 0; m < XMT; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * XMT + m) * 128, 16, xmx::layout::row_major);
             sycl::group_barrier(it.get_group());
@@ -196,9 +202,10 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
     const bool ragged = cols % GK != 0;
     return q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half, 1> sA(GT * GK, cgh);
-        // the weight tile; after the k loop it holds the accumulators (as float)
+        // the weight tile in packed XMX layout; after the k loop it holds the accumulators (as float)
         constexpr int SB = GK * GR > 2 * RPG * GMT * 128 ? GK * GR : 2 * RPG * GMT * 128;
-        sycl::local_accessor<sycl::half, 1> sB(SB, cgh);
+        using Half2 = sycl::vec<sycl::half, 2>;
+        sycl::local_accessor<Half2, 1> sB(SB / 2, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) max_tiles * rtiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(0), t = (int) it.get_local_id(0);
@@ -214,7 +221,8 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
             const q::Tabs tb;
             constexpr int V = step_vals<T>();
             auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>();
-            auto pB = sB.template get_multi_ptr<sycl::access::decorated::no>();
+            auto * sb_h = reinterpret_cast<sycl::half *>(sB.template get_multi_ptr<sycl::access::decorated::no>().get());
+            auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sb_h);
             for (int k0 = 0; k0 < cols; k0 += GK) {
                 // activations: 8 consecutive values per item (cols is a multiple of 8)
                 for (int i = t; i < GT * GK / 8; i += WG) {
@@ -235,28 +243,28 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
                     *(sycl::vec<sycl::half, 8> *) &sA[u * GK + (i % (GK / 8)) * 8] = v8;
                 }
                 if (ragged) {  // only a partial last k-step leaves stale weights to clear
-                    for (int i = t; i < GK * GR; i += WG) sB[i] = (sycl::half) 0.0f;
+                    for (int i = t; i < GK * GR / 2; i += WG) sB[i] = Half2(0.0f);
                     sycl::group_barrier(it.get_group());
                 }
                 if constexpr (T == q::IQ1_SR) {  // a 32-value sub-block per item
                     for (int item = t; item < GR * (GK / 32); item += WG) {
                         const int n = item % GR, st = item / GR;
                         if (k0 + st * 32 < cols && !(dbg & 1))
-                            iq1s_part(row_of(w, (size_t) e * rows_e + grow(n)), k0 / 32 + st,
-                                      [&](int c, float v) { sB[(c - k0) * GR + n] = (sycl::half) v; }, tb);
+                            iq1s_part_packed(row_of(w, (size_t) e * rows_e + grow(n)), k0 / 32 + st,
+                                             [&](int c, float v0, float v1) { sB[((c - k0) / 2) * GR + n] = Half2((sycl::half) v0, (sycl::half) v1); }, tb);
                     }
                 } else {
                     for (int item = t; item < GR * (GK / V); item += WG) {
                         const int n = item % GR, st = item / GR;  // consecutive threads: consecutive rows (conflict-free)
                         if (k0 + st * V < cols && !(dbg & 1))
-                            step_decode<T>(row_of(w, (size_t) e * rows_e + grow(n)), k0 / V + st,
-                                           [&](int c, float v) { sB[(c - k0) * GR + n] = (sycl::half) v; }, tb);
+                            step_decode_packed<T>(row_of(w, (size_t) e * rows_e + grow(n)), k0 / V + st,
+                                                  [&](int c, float v0, float v1) { sB[((c - k0) / 2) * GR + n] = Half2((sycl::half) v0, (sycl::half) v1); }, tb);
                     }
                 }
                 sycl::group_barrier(it.get_group());
                 for (int kk = 0; kk < GK && !(dbg & 2); kk += 16) {
-                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::row_major> mb;
-                    xmx::joint_matrix_load(sg, mb, pB + kk * GR + sn * 16, GR);
+                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::ext_intel_packed> mb;
+                    xmx::joint_matrix_load(sg, mb, pB + kk * GR + sn * 32, 2 * GR);
                     for (int m = 0; m < GMT; ++m) {
                         xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> ma;
                         xmx::joint_matrix_load(sg, ma, pA + (sm * GMT + m) * 8 * GK + kk, GK);
@@ -265,7 +273,7 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
                 }
                 sycl::group_barrier(it.get_group());
             }
-            float * sCg = reinterpret_cast<float *>(&sB[0]);
+            float * sCg = reinterpret_cast<float *>(sb_h);
             auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sCg);
             for (int m = 0; m < GMT; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * GMT + m) * 128, 16, xmx::layout::row_major);
             sycl::group_barrier(it.get_group());
@@ -1397,7 +1405,7 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
             a.out[0] = tgt_feats_ + (size_t) 3 * tap_cap_ * D;
             a.normw[0] = m_.output_norm.f32();
             P("b_out_tap", k_bmix(q_, a, n));
-            if (tap_cb_) tap_cb_(tgt_feats_, tap_cap_, n, p0);
+            if (tap_cb_) tap_cb_(tgt_feats_, tap_cap_, n, p0, pos0 + (int) tokens.size());
             if (c0 + n == tokens.size()) {
                 P("b_out_last", q_.memcpy(f_, tgt_feats_ + ((size_t) 3 * tap_cap_ + (size_t) (n - 1)) * D, D * sizeof(float)));
                 const W & o = m_.output;

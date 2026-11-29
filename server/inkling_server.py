@@ -47,7 +47,7 @@ T_STOP = "<|content_model_end_sampling|>"
 class Engine:
     SNAP_PROMPT, SNAP_ZERO = 0, 9
 
-    def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None):
+    def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None):
         self.lib = ctypes.CDLL(str(lib_path))
         L = self.lib
         L.ink_open.restype = ctypes.c_void_p
@@ -70,11 +70,22 @@ class Engine:
             L.ink_dspark_draft_greedy.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
             L.ink_dspark_backbone.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int]
             L.ink_dspark_markov_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, f32p]
+        if hasattr(L, "ink_step_sample"):
+            L.ink_step_sample.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_float, ctypes.c_uint64]
+            L.ink_verify_sample.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_uint64, i32p]
+        self.gpu_sample = hasattr(L, "ink_step_sample") and os.environ.get("ARCANGEL_GPU_SAMPLE", "1") != "0"
+        if hasattr(L, "ink_dflash2_open"):
+            L.ink_dflash2_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            L.ink_dflash2_inject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            L.ink_dflash2_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int, i32p, f32p]
         L.ink_save.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         L.ink_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.ink_stash.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         L.ink_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        if dflash2_dir:  # leave room for the drafter (~0.3 GiB) while the engine picks its prompt buffers
+            os.environ["INK_RESERVE_MB"] = "330"
         self.h = L.ink_open(model.encode(), n_ctx, chunk, kv_bits)
+        os.environ.pop("INK_RESERVE_MB", None)
         if not self.h:
             raise RuntimeError("engine: " + L.ink_error().decode())
         self.n_ctx = n_ctx
@@ -99,6 +110,17 @@ class Engine:
             self.has_dspark = True
             self._dlogits = np.zeros(self.n_vocab, dtype=np.float32)
             self._dlp = self._dlogits.ctypes.data_as(f32p)
+        self.has_dflash2 = False
+        if dflash2_dir:
+            if not hasattr(L, "ink_dflash2_open"):
+                raise RuntimeError("libinkling.so does not support --spec-dflash2")
+            mib = L.ink_dflash2_open(self.h, str(dflash2_dir).encode())
+            if mib < 0:  # e.g. too little VRAM next to this context: serve without it
+                print(f"DFlash2 drafter: not loaded ({L.ink_error().decode()}); speculative decoding without it", flush=True)
+            else:
+                print(f"DFlash2 drafter: {mib} MiB ({dflash2_dir})", flush=True)
+                self.has_dflash2 = True
+                self._d2tok = (ctypes.c_int32 * 7)()
         self.tokens = []  # what the engine has processed, in order
         # Host RAM per stashed prompt token: 8 full-attention slots x K and V x 8 heads x 128 dims,
         # plus the f16 scale per 32 values. Sliding-window slots add a fixed cost per stash.
@@ -153,8 +175,29 @@ class Engine:
     def commit(self, keep):
         self.check(self.lib.ink_commit(self.h, keep))
 
-    def dspark_inject(self, n, pos0):
-        self.check(self.lib.ink_dspark_inject(self.h, n, pos0))
+    def step_sample(self, tok, pos, temp, seed):
+        return self.check(self.lib.ink_step_sample(self.h, tok, pos, temp, seed))
+
+    def verify_sample(self, toks, pos0, temp, seed):
+        """Check toks[1:] as drafts with sampling on the GPU: (accepted count, next token)."""
+        arr = (ctypes.c_int32 * len(toks))(*toks)
+        nxt = ctypes.c_int32(0)
+        a = self.check(self.lib.ink_verify_sample(self.h, arr, len(toks), pos0, temp, seed, ctypes.byref(nxt)))
+        return a, int(nxt.value)
+
+    def dflash2_draft(self, last_tok, pos, max_k):
+        """DFlash2 draft after last_tok and the number of its tokens worth checking (the engine's policy)."""
+        rec = self.tokens[-7:]
+        arr = (ctypes.c_int32 * max(1, len(rec)))(*rec)
+        n = self.check(self.lib.ink_dflash2_draft(self.h, last_tok, pos, max_k, arr, len(rec), self._d2tok, None))
+        return [int(self._d2tok[i]) for i in range(n)]
+
+    def drafter_inject(self, n, pos0):
+        """Give the draft model (DSpark or DFlash2) the target's hidden states of the n tokens just committed at pos0."""
+        if self.has_dspark:
+            self.check(self.lib.ink_dspark_inject(self.h, n, pos0))
+        if self.has_dflash2:
+            self.check(self.lib.ink_dflash2_inject(self.h, n, pos0))
 
     def dspark_draft_greedy(self, last_tok, pos0, k):
         out = (ctypes.c_int32 * k)()
@@ -526,17 +569,23 @@ class Server:
         self.eos_id = self.tok.token_to_id("<|endoftext|>")
         lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
         dspark_path = getattr(args, "spec_dspark", None)
+        dflash2_dir = None if getattr(args, "no_spec_dflash2", False) else getattr(args, "spec_dflash2", None)
         if dspark_path and bool(getattr(args, "spec_copy", False)):
             raise ValueError("--spec-dspark and --spec-copy are mutually exclusive")
+        if dspark_path and dflash2_dir:
+            raise ValueError("--spec-dspark and --spec-dflash2 are mutually exclusive")
         # The fast batched verify does not run with offloaded (CPU) experts, and the prompt-path fallback costs
         # more than speculation saves: turn it off rather than run slower than plain decoding.
-        if (dspark_path or getattr(args, "spec_copy", False)) and os.environ.get("INK_OFFLOAD", "none") not in ("", "none"):
+        if (dspark_path or dflash2_dir or getattr(args, "spec_copy", False)) and os.environ.get("INK_OFFLOAD", "none") not in ("", "none"):
             print("speculative decoding: off (not supported with expert offloading, INK_OFFLOAD)", flush=True)
             dspark_path = None
+            dflash2_dir = None
+            args.spec_dflash2 = None
             args.spec_copy = False
             args.spec_dspark = None
         t0 = time.time()
-        self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path)
+        self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
+                          dflash2_dir=dflash2_dir)
         print(f"engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {self.eng.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}", flush=True)
         self.model_info = {
             "id": args.name,
@@ -582,7 +631,9 @@ class Server:
         eos_id = self.eos_id
         spec_copy = bool(getattr(self.args, "spec_copy", False))
         spec_dspark = bool(getattr(self.args, "spec_dspark", None)) or bool(getattr(self.eng, "has_dspark", False))
+        spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
+        copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
         min_match = int(getattr(self.args, "spec_min_match", 8))
         drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None
         spec_steps = spec_drafted = spec_accepted = 0
@@ -590,6 +641,8 @@ class Server:
         n_gen, finish = 0, "length"
         gen = []
         next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
+        # sampling on the GPU (temperature only): only token ids cross to the host
+        gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
         while n_gen < max_new:
             t = next_tok
             n_gen += 1
@@ -611,9 +664,13 @@ class Server:
             draft_q = None
             if drafter is not None:
                 drafter.append(t)
-                max_draft = min(draft_k, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                max_draft = min(copy_k, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 draft = drafter.propose(max_draft)
-            elif spec_dspark:
+            if not draft and spec_dflash2:
+                max_draft = min(7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                if max_draft >= 1:
+                    draft = self.eng.dflash2_draft(t, pos, max_draft)
+            elif not draft and spec_dspark:
                 max_draft = min(draft_k, 7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 if max_draft >= 1:
                     if temp <= 0:
@@ -631,11 +688,12 @@ class Server:
             if not draft:
                 if temp <= 0:
                     next_tok = self.eng.step_argmax(t, pos)
+                elif gpu:
+                    next_tok = self.eng.step_sample(t, pos, temp, int(rng.integers(1 << 63)))
                 else:
                     self.eng.step(t, pos)
                     next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
-                if spec_dspark:
-                    self.eng.dspark_inject(1, pos)
+                self.eng.drafter_inject(1, pos)
                 self.eng.tokens.append(t)
                 pos += 1
             else:
@@ -643,6 +701,8 @@ class Server:
                 if temp <= 0:
                     pred = self.eng.verify_argmax(batch, pos)
                     a, next_tok = verify_accept_greedy(draft, pred)
+                elif gpu:
+                    a, next_tok = self.eng.verify_sample(batch, pos, temp, int(rng.integers(1 << 63)))
                 else:
                     vlogits = self.eng.verify(batch, pos)
                     if spec_dspark:
@@ -655,8 +715,7 @@ class Server:
                 stop_i = next((i for i, dt in enumerate(draft[:a]) if dt == stop_id or dt == eos_id), None)
                 if stop_i is not None:
                     self.eng.commit(stop_i + 1)
-                    if spec_dspark:
-                        self.eng.dspark_inject(stop_i + 1, pos)
+                    self.eng.drafter_inject(stop_i + 1, pos)
                     self.eng.tokens.extend(batch[:stop_i + 1])
                     pos += stop_i + 1
                     for dt in draft[:stop_i]:
@@ -672,8 +731,7 @@ class Server:
                     finish = "stop"
                     break
                 self.eng.commit(a + 1)
-                if spec_dspark:
-                    self.eng.dspark_inject(a + 1, pos)
+                self.eng.drafter_inject(a + 1, pos)
                 self.eng.tokens.extend(batch[:a + 1])
                 pos += a + 1
                 for dt in draft[:a]:
@@ -697,12 +755,15 @@ class Server:
         timing = {"prompt_tokens": len(toks), "prompt_processed": processed, "prompt_s": round(t1 - t0, 3),
                   "completion_tokens": n_gen, "gen_s": round(t2 - t1, 3),
                   "gen_tok_s": round(n_gen / max(t2 - t1, 1e-9), 2)}
-        if spec_copy or spec_dspark:
+        if spec_copy or spec_dspark or spec_dflash2:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
             timing["spec_accepted"] = spec_accepted
+        spec_note = ""
+        if spec_steps:
+            spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         print(f"request: prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
-              f"at {timing['gen_tok_s']} tok/s, finish {finish}", flush=True)
+              f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
 
 
@@ -842,9 +903,20 @@ def main():
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--max-tokens", type=int, default=8192)
-    ap.add_argument("--spec-copy", action="store_true", help="enable prompt-lookup copy-drafting speculative decoding")
-    ap.add_argument("--spec-dspark", default=None, help="path to dspark-Inkling-2-Mini GGUF for native speculative decoding")
-    ap.add_argument("--spec-draft-k", type=int, default=3, choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
+    # speculative decoding defaults from the environment (ARCANGEL_SPEC: copy or a DSpark GGUF; ARCANGEL_DFLASH2: the
+    # drafter's folder or off), so a container's env file can set them; run.sh passes them as flags
+    env_spec = os.environ.get("ARCANGEL_SPEC", "")
+    env_d2 = os.environ.get("ARCANGEL_DFLASH2", "")
+    env_d2 = None if env_d2.lower() in ("", "off", "none", "0", "no", "false") else env_d2
+    ap.add_argument("--spec-copy", action="store_true", default=env_spec == "copy",
+                    help="enable prompt-lookup copy-drafting speculative decoding (default: ARCANGEL_SPEC=copy)")
+    ap.add_argument("--spec-dspark", default=env_spec if env_spec.endswith(".gguf") else None,
+                    help="path to dspark-Inkling-2-Mini GGUF for native speculative decoding")
+    ap.add_argument("--spec-dflash2", default=env_d2,
+                    help="folder with the DFlash2 drafter (config.json + model.safetensors of incoai/Inkling-2-Mini-DFlash2); "
+                         "combines with --spec-copy (copy matches first); default: ARCANGEL_DFLASH2")
+    ap.add_argument("--no-spec-dflash2", action="store_true", help="do not use the DFlash2 drafter (overrides --spec-dflash2)")
+    ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
     args = ap.parse_args()
     server = Server(args)

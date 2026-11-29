@@ -237,7 +237,7 @@ int main(int argc, char ** argv) {
         // 4. End-to-end throughput & acceptance benchmark on natural repetitive text & structured code pattern
         ink::DsparkModel dm(q, df, target, true);
         ink::DsparkEngine dspark(q, target, dm, n_ctx, 4);
-        eng.enable_taps([&](const float * fdev, int cap, int n, int pos0) { dspark.inject(fdev, cap, n, pos0); });
+        eng.enable_taps([&](const float * fdev, int cap, int n, int pos0, int) { dspark.inject(fdev, cap, n, pos0); });
 
         // Structured code-like sequence repeated across context (>= 150 tokens) to measure real prediction
         std::vector<int> code_prompt = {1, 2, 3};
