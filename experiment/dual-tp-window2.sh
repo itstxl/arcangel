@@ -18,6 +18,24 @@ LOG=/tmp/arcangel-experiment2.log
 PORT=8093
 ARC=/home/paul/arcangel
 BASE=~/.config/arcangel/arcangel.env
+LLM_UP() { curl -sf --max-time 5 http://127.0.0.1:7570/gw/pi/8082/v1/models >/dev/null 2>&1; }
+LLM_RESTARTED=0
+restart_llm() {
+  [ "$LLM_RESTARTED" = 1 ] && return
+  LLM_RESTARTED=1
+  nohup bash /home/paul/b70-launcher/launch-qwen38-27b.sh > /tmp/b70-restart-trap.log 2>&1 &
+}
+# safety net: no matter how this script dies, the LLM must come back
+on_exit() {
+  rc=$?
+  if ! LLM_UP; then
+    echo "TRAP: LLM not up on script exit (rc=$rc) - restarting" | tee -a "$LOG"
+    restart_llm
+    for i in $(seq 1 60); do LLM_UP && { echo "TRAP: LLM back after ~$((i*2))s" | tee -a "$LOG"; break; }; sleep 2; done
+  fi
+  exit $rc
+}
+trap on_exit EXIT
 : > "$LOG"
 say() { echo "=== $* ===" | tee -a "$LOG"; }
 
@@ -39,7 +57,7 @@ mkconf() {
       -e "s|^ARCANGEL_SPEC=.*|ARCANGEL_SPEC=$2|" \
       -e "s|^ARCANGEL_DFLASH2=.*|ARCANGEL_DFLASH2=$3|" \
       "$BASE" > "/tmp/arcangel-conf-$1.env"
-  [ -n "$4" ] && echo "ARCANGEL_TP_DEVS=$4" >> "/tmp/arcangel-conf-$1.env"
+  if [ -n "${4:-}" ]; then echo "ARCANGEL_TP_DEVS=$4" >> "/tmp/arcangel-conf-$1.env"; fi
 }
 
 MODEL=""
@@ -130,7 +148,7 @@ sudo dmesg 2>/dev/null | tail -n +"$((DMARK + 1))" | tee -a "$LOG"
 b70 status 2>&1 | tee -a "$LOG" | head -14
 
 say "RESTART LLM (unconditional)"
-nohup bash /home/paul/b70-launcher/launch-qwen38-27b.sh > /tmp/b70-restart2.log 2>&1 &
+restart_llm
 up=0
 for i in $(seq 1 450); do
   if curl -sf --max-time 5 http://127.0.0.1:7570/gw/pi/8082/v1/models >/dev/null 2>&1; then
