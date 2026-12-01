@@ -50,7 +50,7 @@ systemctl --user stop arcangel 2>/dev/null || true
 sleep 10
 vram() { sudo cat /sys/kernel/debug/dri/0000:04:00.0/tile0/vram_mm 2>/dev/null | head -2 | tr '\n' ' '; }
 vram_free() { # $1=pci: e.g. 0000:04:00.0 -> free MiB on that card
-  sudo cat "/sys/kernel/debug/dri/$1/tile0/vram_mm" 2>/dev/null | grep -m1 'chunk_size' | grep -o 'free: [0-9]*MiB' | grep -o '[0-9]*'
+  sudo cat "/sys/kernel/debug/dri/$1/tile0/vram_mm" 2>/dev/null | grep -m1 'chunk_size' | grep -om1 'free: [0-9]*MiB' | grep -o '[0-9]*'
 }
 # cards must be free before a phase: wait until both show >20000 MiB free (or 120s give up)
 wait_cards_free() {
