@@ -1,0 +1,17 @@
+[Unit]
+Description=ArcAngel: Inkling 2 Mini on Intel Arc, OpenAI API slot %i (one B70 per slot)
+# Drop-in replacement for the b70 vLLM setup: arcangel@8081 (B70 04:00.0) and arcangel@8082 (B70 09:00.0)
+# listen on the same ports as the vLLM containers, so the 7570 gateway and all clients keep working.
+# Per-slot config: ~/.config/arcangel/arcangel-<port>.env (context, KV bits, card pin, spec decoding).
+# Managed with: experiment/flip.sh arcangel | vllm | status
+# Deliberately NOT enabled at boot (the vLLM engines are the boot default); flip.sh starts/stops the slots.
+
+[Service]
+Type=simple
+Environment=ARCANGEL_CONFIG=%h/.config/arcangel/arcangel-%i.env
+ExecStart=/home/paul/arcangel/server/run.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
