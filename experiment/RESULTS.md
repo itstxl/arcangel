@@ -103,3 +103,47 @@ Interim numbers (pending clean re-run tomorrow for the full ladders):
 - Mark benchmark prompts with a distinctive token (BENCHMARKER) so they are
   findable in the server log even if live traffic interleaves.
 - Log curl HTTP codes per request; treat connection failure as phase failure.
+
+---
+
+## Production cutover: vLLM -> ArcAngel (Dec 2026, live)
+
+Goal: switch the production backend (2x Qwen3.8-27B vLLM, ports 8081+8082) to ArcAngel/Inkling on both GPUs,
+with the ability to flip back and forth.
+
+### What was set up
+- Repo: `experiment/flip.sh` (one-command switcher, idempotent, persists boot state, rollback to vLLM)
+  and `experiment/arcangel-slot/` (unit template + per-port env configs).
+- Service: static `arcangel.service` (TP=2, both B70s, port 8082, 1M ctx, 8-bit KV, spec + DFlash2)
+  - was already enabled; enabled + started during the flip.
+- Boot default: ArcAngel (arcangel.service enabled). vLLM never auto-starts (`restart=no` containers).
+  Flip state persists: each flip re-enables/disables arcangel accordingly.
+- 2-slot mode available via `flip.sh arcangel-slots` (2x TP=1, ports 8081+8082) for parallel sessions.
+
+### Flip as executed (2026-12-01 13:54)
+```
+stop vLLM (b70 stop --all)  -> cards free (32614 MiB each)
+enable --now arcangel.service -> up in ~30 s, health OK
+```
+Post-flip: 8081 free; 8082 serving `inkling-2-mini` at 1048576 context (direct completion OK).
+
+### Caveat (b70-launcher gateway)
+The local 7570 gateway routes via a model registry that only knows vLLM engines (route `gw/pi/8082`);
+after the flip it reports `No ready model on port 8082. Start it in B70 Launcher first.`
+Everything else is unaffected: the caddy-fronted public routes (llm-gpu1.greidan.us -> 8082,
+llm-gpu0.greidan.us -> 8081) serve ArcAngel unchanged (OpenAI-compatible), and the launcher
+registry does NOT know about ArcAngel - by design, since ArcAngel is not a launcher engine.
+
+### Tunables (context per session / parallel sessions)
+| Knob | Scope | Effect |
+|---|---|---|
+| `ARCANGEL_CTX` / `--n-ctx` | per engine instance | total context (prompt+completion); per-slot in the 2-slot mode |
+| `ARCANGEL_KV_BITS` (8\|4) | per engine instance | 8 = ~16.6 GiB VRAM per 1M tokens (fits one B70); 4 doubles max context per GiB |
+| `--max-tokens` (default 32768) | per request | default completion cap (overridable per-request via max_tokens) |
+| `ARCANGEL_STASH_RAM_GB` | per engine instance | host RAM for stashed conversations (default: 1/4 RAM = 16 GiB here) |
+| server concurrency | per instance | 1 request at a time (serialized); /stats `busy` shows it |
+| number of parallel sessions | per machine | number of ArcAngel server instances: 1 (TP=2) or 2 (2x TP=1, one card each) |
+
+One TP=2 server = 1 session at full speed (~118-157 tok/s measured). 2x TP=1 = 2 sessions,
+smaller per-stream. Both modes serve 1M context on this hardware. To run 2 full-TP streams,
+that would need 2x TP=2 instances (~20 GiB per card) and contention - not recommended as default.
