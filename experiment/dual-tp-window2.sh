@@ -49,6 +49,22 @@ echo "stop rc=${PIPESTATUS[0]}" | tee -a "$LOG"
 systemctl --user stop arcangel 2>/dev/null || true
 sleep 10
 vram() { sudo cat /sys/kernel/debug/dri/0000:04:00.0/tile0/vram_mm 2>/dev/null | head -2 | tr '\n' ' '; }
+vram_free() { # $1=pci: e.g. 0000:04:00.0 -> free MiB on that card
+  sudo cat "/sys/kernel/debug/dri/$1/tile0/vram_mm" 2>/dev/null | grep -m1 'chunk_size' | grep -o 'free: [0-9]*MiB' | grep -o '[0-9]*'
+}
+# cards must be free before a phase: wait until both show >20000 MiB free (or 120s give up)
+wait_cards_free() {
+  local ok=0
+  for i in $(seq 1 120); do
+    local f1=$(vram_free 0000:04:00.0) f2=$(vram_free 0000:09:00.0)
+    [ "${f1:-0}" -gt 20000 ] && [ "${f2:-0}" -gt 20000 ] && { ok=1; break; }
+    sleep 2
+  done
+  [ "$ok" = 1 ] || { echo "WARNING: cards not free (f1=${f1:-?} f2=${f2:-?} MiB)" | tee -a "$LOG"; return 1; }
+  echo "cards free (f1=${f1}MiB f2=${f2}MiB)" | tee -a "$LOG"
+}
+# ArcAngel liveness: covers both the run.sh bootstrap and the final python process
+alive() { pgrep -f 'inkling_server\.py|server/run\.sh' >/dev/null 2>&1; }
 echo "VRAM card1: $(vram)" | tee -a "$LOG"
 
 # conf for a phase: $1=name $2=SPEC value ("copy" or empty) $3=DFLASH2 value $4=TP_DEVS (optional)
@@ -73,15 +89,16 @@ ask() { # max_tokens
 run_phase() {
   local name=$1; shift
   local fl=/tmp/arcangel-w2-$name.log
-  say "PHASE $name: start server ($*)"
+  say "PHASE $name: start server ($*) $(date +%T)"
+  alive && { echo "PHASE $name: ABORT - stray ArcAngel process still running" | tee -a "$LOG"; return; }
   ( cd "$ARC" && env ARCANGEL_CONFIG="/tmp/arcangel-conf-$name.env" "$@" nohup ./server/run.sh > "$fl" 2>&1 & )
-  PHASE_RESULT=STARTFAIL
+  sleep 3
   local up=0
   for i in $(seq 1 240); do
     if grep -q 'not enough free' "$fl" 2>/dev/null; then PHASE_RESULT=BUSY; return; fi
     if grep -q 'listening' "$fl" 2>/dev/null; then up=1; break; fi
     if grep -q 'Abort was called' "$fl" 2>/dev/null; then return; fi
-    [ -n "$(pgrep -f inkling_server.py)" ] || return
+    alive || return
     sleep 1
   done
   [ "$up" = 1 ] || return
@@ -94,7 +111,7 @@ run_phase() {
     out=$(ask "$mt")
     echo "PHASE $name: req mt=$mt took $(( $(date +%s) - t0 ))s: ${out:0:200}" | tee -a "$LOG"
     sleep 10
-    if [ -z "$(pgrep -f inkling_server.py)" ]; then
+    if ! alive; then
       echo "PHASE $name: DEAD after mt=$mt" | tee -a "$LOG"
       PHASE_RESULT=UP_DEAD; return
     fi
@@ -104,38 +121,39 @@ run_phase() {
 }
 
 kill_server() {
-  pkill -f 'inkling_server.py' 2>/dev/null
-  for i in $(seq 1 30); do [ -z "$(pgrep -f inkling_server.py)" ] && return; sleep 1; done
-  pkill -9 -f 'inkling_server.py' 2>/dev/null
+  pkill -f 'inkling_server\.py|server/run\.sh' 2>/dev/null
+  for i in $(seq 1 30); do alive || return; sleep 1; done
+  pkill -9 -f 'inkling_server\.py|server/run\.sh' 2>/dev/null
   sleep 5
 }
 
 PHASE_RESULT=STARTFAIL
+wait_cards_free || PHASE_RESULT=BUSY
 mkconf A1 copy /home/paul/.local/share/arcangel/dflash2
-run_phase A1
-echo "A1 result: $PHASE_RESULT" | tee -a "$LOG"; kill_server
+[ "$PHASE_RESULT" = BUSY ] || run_phase A1
+echo "A1 result: $PHASE_RESULT" | tee -a "$LOG"; kill_server; wait_cards_free
 
 if [ "$PHASE_RESULT" = UP_DEAD ] || [ "$PHASE_RESULT" = STARTFAIL ]; then
   say "VRAM before A2: $(vram)"
   PHASE_RESULT=STARTFAIL
   mkconf A2 "" off
-  run_phase A2
-  echo "A2 result: $PHASE_RESULT" | tee -a "$LOG"; kill_server
+  wait_cards_free && run_phase A2
+  echo "A2 result: $PHASE_RESULT" | tee -a "$LOG"; kill_server; wait_cards_free
 fi
 
 if [ "$PHASE_RESULT" = UP_DEAD ] || [ "$PHASE_RESULT" = STARTFAIL ]; then
   say "VRAM before A3: $(vram)"
   PHASE_RESULT=STARTFAIL
   mkconf A3 "" off 0,0
-  run_phase A3
-  echo "A3 result: $PHASE_RESULT" | tee -a "$LOG"; kill_server
+  wait_cards_free && run_phase A3
+  echo "A3 result: $PHASE_RESULT" | tee -a "$LOG"; kill_server; wait_cards_free
 fi
 
 say "PHASE B: HOST mode, full real config"
 PHASE_RESULT=STARTFAIL
 mkconf B copy /home/paul/.local/share/arcangel/dflash2
-run_phase B ARCANGEL_TP_MODE=host
-echo "B result: $PHASE_RESULT" | tee -a "$LOG"; kill_server
+wait_cards_free && run_phase B ARCANGEL_TP_MODE=host
+echo "B result: $PHASE_RESULT" | tee -a "$LOG"; kill_server; wait_cards_free
 
 say "collect"
 for f in /tmp/arcangel-w2-A1.log /tmp/arcangel-w2-A2.log /tmp/arcangel-w2-A3.log /tmp/arcangel-w2-B.log; do
