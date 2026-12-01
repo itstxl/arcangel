@@ -614,7 +614,7 @@ ARCANGEL_KV_BITS=$kv
 ARCANGEL_SETUP=$setup
 ARCANGEL_OFFLOAD=$offload
 $([ "$setup" != dual ] || printf '%s\n' "# EXPERIMENTAL: the model split across two cards (tensor parallel). ARCANGEL_TP_DEVS=0,1 picks the cards" \
-  "# (Level Zero numbering, as ARCANGEL_DEVICE); unset: the two with the most memory." "ARCANGEL_TP=2")
+  "# (Level Zero numbering, as ARCANGEL_DEVICE); unset: the two discrete cards with the most memory." "ARCANGEL_TP=2")
 # speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580). With
 # offloading too (ARCANGEL_OFFLOAD_SPEC=0 turns it off there). Or a DSpark draft GGUF path (full VRAM only; slower than
 # plain on discrete cards).

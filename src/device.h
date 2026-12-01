@@ -27,7 +27,8 @@ DeviceInfo describe(const sycl::device & dev);
 // The Level Zero GPUs in ARCANGEL_DEVICE numbering, and an in-order queue on one of them in a given context
 // (tensor parallel: one context holding both cards, so pinned host memory is visible to both).
 std::vector<sycl::device> level_zero_gpus();
-// tensor parallel without ARCANGEL_TP_DEVS: the two GPUs with the most memory, preferring two of the same model
+// tensor parallel without ARCANGEL_TP_DEVS: the two discrete GPUs with the most memory (an integrated GPU's global
+// memory is the system's RAM, so it is skipped when two cards exist), preferring two of the same model
 // (throws with fewer than two)
 std::vector<int> tp_pick_devices();
 sycl::queue make_queue_in(const sycl::context & ctx, const sycl::device & dev, bool profiling = false);

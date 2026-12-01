@@ -65,8 +65,15 @@ std::vector<int> tp_pick_devices() {
     if (gpus.size() < 2)
         throw std::runtime_error("tensor parallel needs two GPUs, Level Zero lists " + std::to_string(gpus.size()) +
                                  " (ARCANGEL_TP_DEVS=0,0 runs both halves on one card, a test mode)");
-    std::vector<int> order(gpus.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+    // Prefer a pair of discrete cards. An integrated GPU's global memory is the system's RAM (host unified), so
+    // "the two with the most memory" alone would rank it above any card and split the model across iGPU + card.
+    std::vector<int> order;
+    for (size_t i = 0; i < gpus.size(); ++i)
+        if (!gpus[i].get_info<sycl::info::device::host_unified_memory>()) order.push_back((int) i);
+    if (order.size() < 2) {
+        order.clear();  // fewer than two discrete cards: fall back to everything, as before
+        for (size_t i = 0; i < gpus.size(); ++i) order.push_back((int) i);
+    }
     auto mem = [&](int i) { return gpus[i].get_info<sycl::info::device::global_mem_size>(); };
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return mem(a) > mem(b); });
     const std::string name = gpus[order[0]].get_info<sycl::info::device::name>();
@@ -90,10 +97,14 @@ sycl::queue make_queue(bool profiling) {
         if (pick >= gpus.size()) throw std::runtime_error("ARCANGEL_DEVICE=" + std::string(e) + ": only " +
                                                           std::to_string(gpus.size()) + " Level Zero GPU(s)");
     } else {
-        for (size_t i = 1; i < gpus.size(); ++i)
-            if (gpus[i].get_info<sycl::info::device::global_mem_size>() >
-                gpus[pick].get_info<sycl::info::device::global_mem_size>())
+        for (size_t i = 1; i < gpus.size(); ++i) {
+            const bool u_i = gpus[i].get_info<sycl::info::device::host_unified_memory>();
+            const bool u_p = gpus[pick].get_info<sycl::info::device::host_unified_memory>();
+            if (u_p && !u_i) pick = i;  // any discrete card beats the integrated GPU (whose memory is the system's RAM)
+            else if (!u_i && !u_p && gpus[i].get_info<sycl::info::device::global_mem_size>() >
+                                 gpus[pick].get_info<sycl::info::device::global_mem_size>())
                 pick = i;
+        }
     }
     const sycl::device & dev = gpus[pick];
     if (profiling) return sycl::queue(dev, {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
