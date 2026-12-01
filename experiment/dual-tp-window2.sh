@@ -15,7 +15,7 @@
 set -u
 export PATH=/home/paul/.local/bin:$PATH
 LOG=/tmp/arcangel-experiment2.log
-PORT=8093
+PORT=8081
 ARC=/home/paul/arcangel
 BASE=~/.config/arcangel/arcangel.env
 LLM_UP() { curl -sf --max-time 5 http://127.0.0.1:7570/gw/pi/8082/v1/models >/dev/null 2>&1; }
