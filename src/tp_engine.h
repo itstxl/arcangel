@@ -25,8 +25,8 @@ namespace ink {
 class TpEngine {
 public:
     // devs: the Level Zero GPUs of the two shards (ARCANGEL_DEVICE numbering; the same twice = both shards on one
-    // card, a test mode). mode: EVENT (normal) or HOST (debugging: host barriers, no command graphs).
-    TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits, const std::vector<int> & devs, TpLink::Mode mode,
+    // card, a test mode). use_graph: the decode step as command-graph segments (else submitted directly).
+    TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits, const std::vector<int> & devs,
              bool use_graph = true);
     ~TpEngine();
     TpEngine(const TpEngine &) = delete;
@@ -36,7 +36,6 @@ public:
     FastEngine & shard(int i) { return *eng_[i]; }
     const Model & lead_model() const { return *model_[0]; }
     sycl::queue & lead_queue() { return q_[0]; }
-    TpLink::Mode mode() const { return link_.mode; }
     std::string describe() const;
 
     const std::vector<float> & step(int token, int pos);

@@ -1829,7 +1829,11 @@ void FastEngine::init_verify() {
         hyv_ = (float *) pin((size_t) VFAST * D * sizeof(float));
         hwv_ = (float *) pin((size_t) VFAST * h.n_used * sizeof(float));
         hidv_ = (int32_t *) pin((size_t) VFAST * h.n_used * sizeof(int32_t));
+        hallv_ = (int32_t *) pin((size_t) VFAST * h.n_used * sizeof(int32_t));
         vgids_ = dev<int32_t>((size_t) VFAST * h.n_used);
+        if (!getenv("INK_VPCIE") || std::string(getenv("INK_VPCIE")) != "0") {
+            vgids2_ = (int32_t *) pin((size_t) VFAST * h.n_used * sizeof(int32_t));
+        }
         if (cache_slots_ > 0) {
             cslot_gs_ = dev<float>((size_t) h.n_layer * cache_slots_);
             cslot_ds_ = dev<float>((size_t) h.n_layer * cache_slots_);
@@ -2152,7 +2156,7 @@ void FastEngine::vvisit(const Visit & v) {
         const int32_t * cmap = cache_slots_ > 0 ? cmap_ + (size_t) v.ip * h.n_expert : nullptr;
         const int32_t * ids = vids_, * ntokp = vntok_;
         const float * wts = vwts_;
-        int32_t * vg = vgids_, * hid = hidv_;
+        int32_t * vg = vgids_, * hid = hidv_, * hall = hallv_, * vg2 = vgids2_;
         float * hw = hwv_;
         const int np = VB * h.n_used, nu = h.n_used;
         P("v_cpu_split", q_.parallel_for(sycl::range<1>(np), [=](sycl::id<1> id) {
@@ -2160,11 +2164,13 @@ void FastEngine::vvisit(const Visit & v) {
             const bool live = p < (*ntokp) * nu;
             const int e = ids[p], sl = live && cmap ? cmap[e] : -1;
             vg[p] = sl;
+            if (vg2) vg2[p] = -1;  // the host picks the PCIe experts (vhost)
             hid[p] = live && sl < 0 ? e : -1;
+            hall[p] = live ? e : -1;
             hw[p] = wts[p];
         }));
-        P("v_cpu_x", q_.memcpy(hxv_, vf_, (size_t) vnh_ * D * sizeof(float)));
-        q_.wait();
+        P("v_cpu_x", q_.memcpy(hxv_, vf_, (size_t) (vrec_ ? VB : vnh_) * D * sizeof(float)));
+        vcut(0, v.ip, VB);
         gpu_experts = cache_slots_ > 0;
         if (gpu_experts) {
             const ExpertCache & c = ecache_[v.ip];
@@ -2177,7 +2183,7 @@ void FastEngine::vvisit(const Visit & v) {
         }
     }
     P("v_zero", q_.memset(vo_, 0, (size_t) VB * D * sizeof(float)));
-    if (gpu_experts) {
+    auto gpu_pass = [&]() {
     P("v_group", (k_vgroup<VB>(q_, gids, vntok_, gne, h.n_used, vpairs_, vtiles_)));
 
     // 12a: grouped gate-up
@@ -2214,18 +2220,134 @@ void FastEngine::vvisit(const Visit & v) {
             P("v_down", stage_tabs ? k_vdown_fp<T, VB, true>(q_, da) : k_vdown_fp<T, VB, false>(q_, da));
         });
     }
+    };
+    if (gpu_experts) gpu_pass();
+    if (cpu_layer && vgids2_) {  // the uncached experts picked for the GPU (vpcie_pick), their weights read over PCIe
+        gids = vgids2_;
+        gne = h.n_expert;
+        gu = L.gate_up;
+        dn = L.down;
+        gsc = L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr;
+        dsc = L.down_s.ok() ? L.down_s.f32() : nullptr;
+        gpu_pass();
     }
     if (cpu_layer) {  // the CPU's experts (while the GPU runs the cached ones), then added into vo_
-        cpu_->run_batch(L.gate_up, cpu_gs_[v.ip].empty() ? nullptr : cpu_gs_[v.ip].data(), L.down,
-                        cpu_ds_[v.ip].empty() ? nullptr : cpu_ds_[v.ip].data(), hxv_, hidv_, hwv_, vnh_, h.n_used, h.n_ff, D,
-                        h.situ_beta, h.situ_lb, hyv_);
+        vcut(1, v.ip, VB);
         float * vo = vo_;
         const float * hy = hyv_;
-        P("v_cpu_add", q_.parallel_for(sycl::range<1>((size_t) vnh_ * D), [=](sycl::id<1> i) { vo[i] += hy[i]; }));
+        P("v_cpu_add", q_.parallel_for(sycl::range<1>((size_t) (vrec_ ? VB : vnh_) * D), [=](sycl::id<1> i) { vo[i] += hy[i]; }));
     }
     if (link_) xchg("vx_down", vo_, (size_t) VB * D);
     P("v_conv_ffn", (k_vconv_res<VB>(q_, vo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, vxb_, vxa_,
                                      vraw_slot + 2 * kvw + D, vntok_, hc, false)));
+}
+
+// The host's part of a check at a CPU-expert layer: 0 = wait for the GPU (the router's pairs, split), count the routing
+// for the hot-expert cache; 1 = the CPU's experts for all the check's tokens (the GPU runs the cached ones meanwhile)
+void FastEngine::vhost(int kind, int ip, int vb) {
+    const Hparams & h = hp_;
+    static const bool tm = getenv("INK_CPU_TIME") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (kind == 0) {
+        q_.wait();
+        if (tm) vt_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (cache_slots_ > 0) {  // the checks' routing counts for the hot-expert cache too (most tokens come from checks)
+            const int lp = vnh_ * h.n_used;
+            for (int p = 0; p < lp; ++p) {
+                if (hallv_[p] < 0) continue;
+                ecache_[ip].count[hallv_[p]] += 1.0;
+                if (tm) { ++vt_pairs_; vt_hits_ += hidv_[p] < 0; }
+            }
+        }
+        if (vgids2_) vpcie_pick();
+        return;
+    }
+    const LayerW & L = m_.layers[ip];
+    cpu_->run_batch(L.gate_up, cpu_gs_[ip].empty() ? nullptr : cpu_gs_[ip].data(), L.down, cpu_ds_[ip].empty() ? nullptr : cpu_ds_[ip].data(),
+                    hxv_, hidv_, hwv_, vnh_, h.n_used, h.n_ff, D, h.situ_beta, h.situ_lb, hyv_);
+    if (vb > vnh_) std::fill(hyv_ + (size_t) vnh_ * D, hyv_ + (size_t) vb * D, 0.0f);  // the padding rows (graphs add VB rows)
+    if (tm) vt_cpu_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The uncached experts shared by the most tokens run on the GPU too, its kernels reading their weights from pinned RAM
+// over PCIe (~0.45 ms an expert on a B580, whatever its token count), while the CPU does the rest (~0.07 ms a
+// (token, expert) pair): move the busiest experts to the GPU while its estimated time stays below the CPU's.
+// Costs in CPU-pair units: vR_ per PCIe expert (calibrated as checks run: vadapt), 0.5 per CPU expert on top of its
+// pairs. INK_VPCIE=0 turns it off.
+void FastEngine::vpcie_pick() {
+    const Hparams & h = hp_;
+    const double R = vR_, E = 0.5;
+    const int lp = vnh_ * h.n_used;
+    int cnt[256] = {}, order[256], ne = 0;
+    for (int p = 0; p < lp; ++p)
+        if (hidv_[p] >= 0 && cnt[hidv_[p]]++ == 0) order[ne++] = hidv_[p];
+    std::sort(order, order + ne, [&](int a, int b) { return cnt[a] > cnt[b]; });
+    double cpu = 0, gpu = 0;
+    for (int i = 0; i < ne; ++i) cpu += E + cnt[order[i]];
+    bool pick[256] = {};
+    for (int i = 0; i < ne; ++i) {
+        const double c = E + cnt[order[i]];
+        if (gpu + R > cpu - c) break;
+        gpu += R, cpu -= c;
+        pick[order[i]] = true;
+    }
+    for (int p = 0; p < lp; ++p) {
+        const int e = hidv_[p];
+        vgids2_[p] = e >= 0 && pick[e] ? e : -1;
+        if (e >= 0 && pick[e]) hidv_[p] = -1;
+    }
+    vt_pcie_ += (long) (gpu / R + 0.5);
+}
+
+// After the CPU's experts of a layer: had the GPU finished its part (the cached and PCIe experts) by then? If so it can
+// take more, else less. Keeps the split balanced whatever the PCIe link and the RAM's speed.
+void FastEngine::vadapt(const sycl::event & gpu_part) {
+    const bool done = gpu_part.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+    vR_ = std::clamp(vR_ * (done ? 0.98 : 1.02), 2.0, 40.0);
+}
+
+// recording a check's graph: end the segment here (the host's part runs between segments at replay); else run it now
+void FastEngine::vcut(int kind, int ip, int vb) {
+    if (!vrec_) {
+        vhost(kind, ip, vb);
+        return;
+    }
+    vrec_->end_recording(q_);
+    vsegs_[vrec_bi_].push_back(std::make_unique<ExecGraph>(vrec_->finalize()));
+    vsegk_[vrec_bi_].push_back({kind, ip});
+    vrec_ = std::make_unique<ModGraph>(q_.get_context(), q_.get_device());
+    vrec_->begin_recording(q_);
+}
+
+// a check with CPU experts as command-graph segments split at the host's parts
+template <int VB>
+void FastEngine::build_vsegs(int bi) {
+    if (vjob_cache_.empty()) {
+        vjobs_only_ = true;
+        vrecord<VB>();
+        vjobs_only_ = false;
+    }
+    vsegs_[bi].clear();
+    vsegk_[bi].clear();
+    try {
+        vrec_bi_ = bi;
+        vrec_ = std::make_unique<ModGraph>(q_.get_context(), q_.get_device());
+        vrec_->begin_recording(q_);
+        vrecord<VB>();
+        vrec_->end_recording(q_);
+        vsegs_[bi].push_back(std::make_unique<ExecGraph>(vrec_->finalize()));
+        vsegk_[bi].push_back({-1, -1});
+        vrec_.reset();
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "fast verify: segmented graph unavailable for VB=%d (%s), submitting directly\n", VB, e.what());
+        if (vrec_) {
+            try { vrec_->end_recording(q_); } catch (...) {}
+        }
+        vrec_.reset();
+        vsegs_[bi].clear();
+        vsegk_[bi].clear();
+        vseg_fail_ = true;
+    }
 }
 
 template <int VB>
@@ -2288,6 +2410,26 @@ bool FastEngine::can_fast_verify(int n) const {
     return on && n >= 1 && n <= VFAST;  // with CPU experts (offload) too: checks are then submitted directly
 }
 
+// after a check with CPU experts: the time split (INK_CPU_TIME) and the hot-expert cache refresh, which plain steps
+// would otherwise be the only ones to trigger
+void FastEngine::vdone(std::chrono::steady_clock::time_point t0, int n) {
+    if (!cpu_) return;
+    static const bool tm = getenv("INK_CPU_TIME") != nullptr;
+    if (tm) {
+        vt_tot_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        vt_tok_ += n;
+        if (++vt_n_ % 32 == 0)
+            std::fprintf(stderr, "per check (%.1f tokens): %.2f ms, GPU waits %.2f, CPU experts %.2f, other %.2f; cache hits %.0f%%, PCIe experts %.1f (R %.1f)\n",
+                         (double) vt_tok_ / vt_n_, vt_tot_ / vt_n_, vt_wait_ / vt_n_, vt_cpu_ / vt_n_,
+                         (vt_tot_ - vt_wait_ - vt_cpu_) / vt_n_, 100.0 * vt_hits_ / std::max(1L, vt_pairs_), (double) vt_pcie_ / vt_n_, vR_);
+    }
+    if (cache_slots_ > 0 && (tokens_since_refresh_ += n) >= (cache_warm_ ? 256 : 32)) {
+        refresh_cache();
+        tokens_since_refresh_ = 0;
+        cache_warm_ = true;
+    }
+}
+
 int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
     const int n = (int) tokens.size();
     if (n < 1 || n > VFAST) throw std::runtime_error("fast verify: n out of range");
@@ -2301,7 +2443,24 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
     q_.memcpy(vpos0_, &pos0, sizeof(int32_t));
     q_.memcpy(vntok_, &n, sizeof(int32_t));
     vnh_ = n;
-    if (vuse_graph_ && !profile && !cpu_) {  // the CPU-expert layers wait on the host mid-check: no graph
+    if (vuse_graph_ && !profile && cpu_ && !vseg_fail_) {  // CPU experts: graph segments, the host's parts between
+        if (vsegs_[bi].empty()) {
+            if (bi == 0) build_vsegs<2>(0);
+            else if (bi == 1) build_vsegs<4>(1);
+            else build_vsegs<8>(2);
+        }
+        if (!vsegs_[bi].empty()) {
+            for (size_t i = 0; i < vsegs_[bi].size(); ++i) {
+                const sycl::event e = q_.ext_oneapi_graph(*vsegs_[bi][i]);
+                const int kind = vsegk_[bi][i][0];
+                if (kind >= 0) vhost(kind, vsegk_[bi][i][1], vb);
+                if (kind == 1 && vgids2_) vadapt(e);  // the segment before the CPU's part ends with the GPU's experts
+            }
+            vn_ = n;
+            return vb;
+        }
+    }
+    if (vuse_graph_ && !profile && !cpu_) {
         if (!vgraphs_[bi]) {
             if (bi == 0) build_vgraph<2>(0);
             else if (bi == 1) build_vgraph<4>(1);
@@ -2323,9 +2482,11 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
 const std::vector<float> & FastEngine::verify(const std::vector<int> & tokens, int pos0) {
     const int n = (int) tokens.size();
     if (!can_fast_verify(n)) return verify_prefill(tokens, pos0);
+    const auto t0 = std::chrono::steady_clock::now();
     run_fast_verify(tokens, pos0);
     vlogits_host_.resize((size_t) n * hp_.n_vocab);
     q_.memcpy(vlogits_host_.data(), vlogits_, vlogits_host_.size() * sizeof(float)).wait();
+    vdone(t0, n);
     collect_profile();
     return vlogits_host_;
 }
@@ -2342,12 +2503,14 @@ std::vector<int32_t> FastEngine::verify_argmax(const std::vector<int> & tokens, 
         }
         return out;
     }
+    const auto t0 = std::chrono::steady_clock::now();
     const int vb = run_fast_verify(tokens, pos0);
     if (vb == 2) k_vargmax<2>(q_, vlogits_, (int) V, vargmax_val_, vargmax_idx_, vargmax_out_);
     else if (vb == 4) k_vargmax<4>(q_, vlogits_, (int) V, vargmax_val_, vargmax_idx_, vargmax_out_);
     else k_vargmax<8>(q_, vlogits_, (int) V, vargmax_val_, vargmax_idx_, vargmax_out_);
     std::vector<int32_t> out(n);
     q_.memcpy(out.data(), vargmax_out_, (size_t) n * sizeof(int32_t)).wait();
+    vdone(t0, n);
     return out;
 }
 

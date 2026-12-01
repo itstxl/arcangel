@@ -177,9 +177,9 @@ decode steps. Copy drafting and DFlash2 as in the full-VRAM setups, measured thr
 
 | | speculation off | copy drafting + DFlash2 |
 |---|---|---|
-| Short answer (prose) | 44.2 tok/s | 46.2 tok/s |
-| New code (1,200 tokens) | 42.8 | 51.9 |
-| Rewriting a file (2,300 tokens) | 44.9 | 73.4 |
+| Short answer (prose) | 44.2 tok/s | 51.4 tok/s |
+| New code (1,200 tokens) | 42.8 | 59.3 |
+| Rewriting a file (2,300 tokens) | 44.9 | 87.0 |
 
 ### Arc Pro B60 (24 GB)
 
@@ -288,13 +288,13 @@ in [cards.tsv](cards.tsv): on two B580s, UD-Q4_K_XL with a 192k context. By hand
 ```bash
 # ~/.config/arcangel/arcangel.env
 ARCANGEL_TP=2
-# ARCANGEL_TP_DEVS=0,1      # the two cards, in ARCANGEL_DEVICE numbering (default: the two with the most memory)
+# ARCANGEL_TP_DEVS=0,1      # the two cards, in ARCANGEL_DEVICE numbering (default: the two discrete cards with the most memory)
 ```
 
-It is new and has been checked with both halves on one B580 (the answers match the single-card engine's), not yet
-on two cards. If you try it, please report the server's `tensor parallel` log line, `tok/s` and any errors in an
-issue. `ARCANGEL_TP_P2P=0` turns off peer-to-peer copies between the cards; `ARCANGEL_TP_MODE=host` uses slower,
-host-synchronised exchanges for debugging.
+It is new: checked with both halves on one B580 (the answers match the single-card engine's), and by a user on two
+Arc Pro B70s (151 tok/s with speculative decoding, with an earlier exchange scheme). If you try it, please report the
+server's `tensor parallel` log line, `tok/s` and any errors in an issue. `ARCANGEL_TP_P2P=0` turns off
+peer-to-peer copies between the cards.
 
 The installer adds this provider to `~/.config/opencode/opencode.json` (a backup is kept):
 

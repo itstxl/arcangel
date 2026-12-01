@@ -960,6 +960,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     bids_ = dev<int32_t>((size_t) TB_ * h.n_used);
     bpairs_ = dev<int32_t>((size_t) TB_ * h.n_used);
     btiles_ = dev<int32_t>(1 + 3 * ((size_t) TB_ * h.n_used / 8 + h.n_expert + 1));
+    btiles2_ = dev<int32_t>(1 + 3 * ((size_t) TB_ * h.n_used / 8 + h.n_expert + 1));  // one expert range's tiles
     bxa_ = dev<float>(TD);
     bxb_ = dev<float>(TD);
     bprelude_ = dev<float>(TD);
@@ -1254,6 +1255,8 @@ void FastEngine::enable_taps(TapCallback prefill_cb) {
     }
     if (!graphs_.empty()) build_graph();
     for (auto & g : vgraphs_) g.reset();
+    for (auto & g : vsegs_) g.clear();
+    for (auto & k : vsegk_) k.clear();
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -2001,16 +2004,8 @@ void FastEngine::run_step(int token, int pos) {
     if (!graphs_.empty() && xseg_) {  // tensor parallel: each segment after the other card's previous one
         const int me = m_.shard.index, ot = 1 - me;
         for (size_t i = 0; i < graphs_.size(); ++i) {
-            sycl::event e;
-            if (i == 0) {
-                e = q_.ext_oneapi_graph(*graphs_[i]);
-            } else {
-                const sycl::event peer = link_->take(ot, mb_n_++);
-                e = q_.submit([&](sycl::handler & h) {
-                    h.depends_on(peer);
-                    h.ext_oneapi_graph(*graphs_[i]);
-                });
-            }
+            if (i > 0) link_->take(ot, mb_n_++);
+            const sycl::event e = q_.ext_oneapi_graph(*graphs_[i]);
             if (i + 1 < graphs_.size()) link_->put(me, mb_n_, e);  // the segment ends with this card's copy
         }
         return;
@@ -2208,8 +2203,10 @@ void FastEngine::set_link(TpLink * link, bool use_graph) {
     xn_ = mb_n_ = 0;
     graphs_.clear();
     for (auto & g : vgraphs_) g.reset();
+    for (auto & g : vsegs_) g.clear();
+    for (auto & k : vsegk_) k.clear();
     vuse_graph_ = false;  // verify: direct submission (its graphs are not split at the exchanges yet)
-    xseg_ = use_graph && link->mode == TpLink::EVENT;
+    xseg_ = use_graph;
     if (xseg_) {
         build_graph();
         xseg_ = !graphs_.empty();
@@ -2229,13 +2226,6 @@ void FastEngine::xchg(const char * label, float * buf, size_t n) {
             buf[i] = first ? buf[i] + o : o + buf[i];  // p0 + p1 on both shards
         });
     };
-    if (L.mode == TpLink::HOST) {
-        P(label, q_.memcpy(L.wr[me][pp], buf, n * sizeof(float)));
-        q_.wait();
-        L.bar->arrive_and_wait();
-        P(label, q_.submit(add));
-        return;
-    }
     sycl::event copy = q_.memcpy(L.wr[me][pp], buf, n * sizeof(float));
     P(label, copy);
     if (rec_) {
@@ -2251,19 +2241,16 @@ void FastEngine::xchg(const char * label, float * buf, size_t n) {
         return;
     }
     L.put(me, mb_n_, copy);
-    const sycl::event peer = L.take(ot, mb_n_);
+    L.take(ot, mb_n_);
     ++mb_n_;
-    P(label, q_.submit([&](sycl::handler & h) {
-        h.depends_on(peer);
-        add(h);
-    }));
+    P(label, q_.submit(add));
 }
 
 // Decode exchanges, fused: the producing kernel (wo, the expert down) wrote this shard's partial to xbuf_ and, in
 // event mode, straight to where the other shard reads it (xpart2); the kernel after the exchange adds the other's
 // partial inside the convolution and residual. Two kernels fewer per exchange than xchg + conv.
 float * FastEngine::xpart2() const {
-    if (!link_ || link_->mode != TpLink::EVENT) return nullptr;
+    if (!link_) return nullptr;
     return link_->wr[m_.shard.index][xn_ & 1];
 }
 
@@ -2287,13 +2274,6 @@ void FastEngine::xconv_res(const char * label, const float * conv, float * hist,
             out[i] = (drop ? 0.0f : res[i]) + (yy + cv) * 0.44721359549995793f;  // 1/sqrt(5)
         });
     };
-    if (L.mode == TpLink::HOST) {
-        P(label, q_.memcpy(L.wr[me][pp], xbuf_, D * sizeof(float)));
-        q_.wait();
-        L.bar->arrive_and_wait();
-        P(label, q_.submit(kern));
-        return;
-    }
     if (rec_) {  // recording the decode graph: the segment ends with the producing kernel
         rec_->end_recording(q_);
         graphs_.push_back(std::make_unique<ExecGraph>(rec_->finalize()));
@@ -2305,12 +2285,9 @@ void FastEngine::xconv_res(const char * label, const float * conv, float * hist,
         return;
     }
     L.put(me, mb_n_, last_ev_);
-    const sycl::event peer = L.take(ot, mb_n_);
+    L.take(ot, mb_n_);
     ++mb_n_;
-    P(label, q_.submit([&](sycl::handler & h) {
-        h.depends_on(peer);
-        kern(h);
-    }));
+    P(label, q_.submit(kern));
 }
 
 void FastEngine::verify_only(const std::vector<int> & tokens, int pos0) {

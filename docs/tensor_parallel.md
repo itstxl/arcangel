@@ -56,18 +56,34 @@ peer-to-peer access (`ARCANGEL_TP_P2P=0` turns it off), otherwise pinned, uncach
 other's, in shard order (p0 + p1 on both cards, so the replicated state stays bit-identical and both cards route to
 the same experts). Ping-pong halves keep a card that runs ahead from overwriting a buffer the other is still reading.
 
-- **Event mode (normal, `src/tp.h`).** The add is submitted with a dependency on the other shard's copy: a Level
-  Zero event across the two queues, handed between the shards' host threads through a small mailbox. Nothing waits
-  on the host. The decode command graph is recorded in 97 segments that end at the exchanges, and each segment is
-  launched after the other card's previous one. Measured on the B580 (`tests/test_link.cpp`): 3.3 us per hop between
-  kernels on two queues, 5.3 us between graph segments, so about 0.5 ms of a token's time. Two queues on one card
-  do run at the same time, so this path is tested with both shards on one card.
-- **Host mode (`ARCANGEL_TP_MODE=host`, debugging).** Each shard waits for its queue and the two meet at a barrier.
-  No command graphs.
+Waiting for the other card (`src/tp.h`): no event of one card is ever waited on by the other card's queue. A
+shard's host thread waits for its own copy, publishes it in a small mailbox, and launches its next work once the
+other shard has published too. The decode command graph is recorded in ~97 segments that end at the exchanges, one
+graph launch per segment; the producing kernels (wo, the expert downs) write the partial straight to where the other
+card reads it, and the kernel after the exchange adds it, so an exchange costs no extra commands. This is how
+GRIMOIRE's two-card Inkling engine works on B70s without peer-to-peer (`tools/inkling2_gpu.cpp`: launch a segment,
+wait for its own event, meet the other card's host thread, launch the next); its two-card decode step is ~24 ms
+against ~30 on one B70.
+
+History (2026-12-01). The first version made the GPU wait instead: the add was submitted depending on the other
+card's copy event, and nothing waited on the host (3.3-5.3 us a hop on one B580). On two Arc Pro B70s on an Arrow
+Lake board (PR #10; xe refuses peer-to-peer between the slots, different root ports) it crashed on the first request:
+copy / compute engine page faults on both cards (CAT errors), a Level Zero abort, with and without speculative
+decoding. The likely cause: with the default (v2) Level Zero adapter an in-order queue's events are the driver's
+counter-based events, so a GPU waiting on the other card's event reads that card's memory, which without
+peer-to-peer is not mapped. A host-synchronised fallback (wait for the queue, a barrier, no graphs) served fine there,
+151 tok/s with speculative decoding; it and the GPU-side waits are gone now, the scheme above replacing both.
+`test-tp` on one B580 (both shards, 1,500-token prompt, two runs each): all three matched the single-card engine
+within its noise (decode 23.0 / 22.4 / 21.3 ms: with both shards on one GPU the work runs one after the other in
+every case, so these timings do not rank them for two cards). Ruled out on the way: the classic adapter
+(`SYCL_UR_USE_LEVEL_ZERO_V2=0`) loses the device on this engine even on one card (a weight upload from file-backed
+memory faults on the copy engine), and the driver's `InOrderDuplicatedCounterStorageEnabled` key hangs. Not yet run
+on two cards.
+
 - **Tried and dropped: a kernel spinning on a flag in host memory.** On this driver (compute-runtime 26.35, xe) a
   kernel's polls of host memory did not reliably see the CPU's or the other device's writes (plain atomic loads and
   read-modify-writes each failed in some runs), and a GPU -> CPU -> GPU round trip took ~30 ms because the GPU's
-  stores reached host memory late. Events avoid both.
+  stores reached host memory late. (GRIMOIRE saw the same: its device-side poll hung an engine.)
 
 ## Scope of v1
 

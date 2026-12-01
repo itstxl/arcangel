@@ -62,18 +62,19 @@ std::vector<sycl::device> level_zero_gpus() {
 
 std::vector<int> tp_pick_devices() {
     const std::vector<sycl::device> gpus = level_zero_gpus();
-    if (gpus.size() < 2)
-        throw std::runtime_error("tensor parallel needs two GPUs, Level Zero lists " + std::to_string(gpus.size()) +
-                                 " (ARCANGEL_TP_DEVS=0,0 runs both halves on one card, a test mode)");
-    // Prefer a pair of discrete cards. An integrated GPU's global memory is the system's RAM (host unified), so
-    // "the two with the most memory" alone would rank it above any card and split the model across iGPU + card.
+    // Only discrete cards when there are any. An integrated GPU's global memory is the system's RAM (host unified),
+    // so "the two with the most memory" would rank it above any card and split the model across iGPU + card; and the
+    // engine is not built for desktop iGPUs anyway. Integrated GPUs count only on a machine with no card.
     std::vector<int> order;
     for (size_t i = 0; i < gpus.size(); ++i)
         if (!gpus[i].get_info<sycl::info::device::host_unified_memory>()) order.push_back((int) i);
-    if (order.size() < 2) {
-        order.clear();  // fewer than two discrete cards: fall back to everything, as before
+    const bool cards = !order.empty();
+    if (!cards)
         for (size_t i = 0; i < gpus.size(); ++i) order.push_back((int) i);
-    }
+    if (order.size() < 2)
+        throw std::runtime_error("tensor parallel needs two " + std::string(cards ? "discrete cards" : "GPUs") + ", Level Zero lists " +
+                                 std::to_string(order.size()) + (cards && order.size() < gpus.size() ? " (and an integrated GPU, not used)" : "") +
+                                 " (ARCANGEL_TP_DEVS=0,0 runs both halves on one card, a test mode)");
     auto mem = [&](int i) { return gpus[i].get_info<sycl::info::device::global_mem_size>(); };
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return mem(a) > mem(b); });
     const std::string name = gpus[order[0]].get_info<sycl::info::device::name>();

@@ -45,6 +45,6 @@ esac
 [ -n "$ARCANGEL_OFFLOAD" ] && export INK_OFFLOAD=$ARCANGEL_OFFLOAD
 [ -n "$ARCANGEL_OFFLOAD_SPEC" ] && export ARCANGEL_OFFLOAD_SPEC  # 0: no speculative decoding with offloading
 # tensor parallel across two cards (EXPERIMENTAL, docs/tensor_parallel.md): ARCANGEL_TP=2, ARCANGEL_TP_DEVS=0,1
-for v in ARCANGEL_TP ARCANGEL_TP_DEVS ARCANGEL_TP_MODE ARCANGEL_TP_P2P; do [ -n "${!v}" ] && export "$v"; done
+for v in ARCANGEL_TP ARCANGEL_TP_DEVS ARCANGEL_TP_P2P; do [ -n "${!v}" ] && export "$v"; done
 [ -n "$ARCANGEL_STASH_RAM_GB" ] && args+=(--stash-ram-gb "$ARCANGEL_STASH_RAM_GB")
 exec "$here/.venv/bin/python" -u "$here/inkling_server.py" "${args[@]}" "$@"

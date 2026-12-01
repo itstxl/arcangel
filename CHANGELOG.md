@@ -19,16 +19,27 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - **Two cards (experimental)**: `ARCANGEL_TP=2` splits the model across two Xe2 cards (tensor parallel), and the
   installer offers it with two of the same card (`--setup dual`; on two B580s, UD-Q4_K_XL with a 192k context).
   Checked with both halves on one B580, not yet on two cards. See docs/tensor_parallel.md.
+- Two cards: the device pick no longer takes an integrated GPU (its memory is the system's RAM, so it outranked any
+  card; this also hit single-card machines with an iGPU enabled) (thanks [prg3](https://github.com/prg3), PR #10).
+- Two cards: one way to exchange, and no GPU waits on the other card any more (each card's host thread waits for
+  its own copy, as in GRIMOIRE's two-card engine). The GPU-side waits crashed on two Arc Pro B70s without
+  peer-to-peer; `ARCANGEL_TP_MODE` (event / host) is gone. Not yet run on two cards.
 - **Faster unpacking**: NVFP4 experts (most of every Q4 recipe) and IQ2_XXS / IQ2_XS: UD-Q2_K_XL +1.3%, the
   UD-Q4_K_XL offload recipe +2% on a B580; more on the full-VRAM Q4 cards (not measured here).
 - **Speculative decoding with offloading**: copy drafting and DFlash2 now run in the offload setups too. A check runs
   the CPU's experts for all its tokens at once (each distinct expert read once; a new batched AVX2 kernel), next to the
-  cached experts on the GPU. B580, UD-Q4_K_XL offload: +5% prose, +21% new code, +64% rewriting a file.
+  cached experts on the GPU; the GPU also takes the uncached experts most of a check's tokens share, reading them from
+  RAM over PCIe (the split calibrates itself); checks run as command-graph segments; and they feed the hot-expert
+  cache's counts. B580, UD-Q4_K_XL offload: +16% prose, +39% new code, +94% rewriting a file.
   `ARCANGEL_OFFLOAD_SPEC=0` turns it off.
 - **Longer answers**: the default output limit is 32768 tokens (was 8192), in the server and the installer's
   opencode settings.
 - Releases: the nightly pre-release and stable releases are published only after their image builds; a quick CI
   build and the CPU-only tests run on every push and pull request (the server tests' mocks updated to pass again).
+- Fix: with expert offloading and a small hot-expert cache (the offload recipes with a drafter, or cards with little
+  VRAM to spare), the prompt path read the largest expert tensors straight from RAM because they did not fit its
+  staging area; it now stages them in expert ranges. Prompt reading 25% faster there (B580 offload recipe with
+  speculation: 55k tokens in 107 s, was 135 s).
 - Fix: the prompt path saved part of the K/V convolution history from the wrong place whenever K and V were not
   contiguous (only with tensor parallel; single-card results were unaffected).
 

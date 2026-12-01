@@ -167,12 +167,14 @@ std::array<int, 2> FastEngine::verify_sample(const std::vector<int> & tokens, in
         return {a, bi};
     }
     ensure_sampler();
+    const auto t0 = std::chrono::steady_clock::now();
     run_fast_verify(tokens, pos0);
     k_lse(q_, vlogits_, V, n, inv_t, smp_lse_);
     k_accept(q_, vlogits_, V, n, vtok_, smp_lse_, inv_t, seed, smp_io_);
     k_gumbel(q_, vlogits_, V, n, vtok_, smp_io_, inv_t, seed, smp_tv_, smp_ti_, smp_io_ + 1);
     int32_t r[2];
     q_.memcpy(r, smp_io_, sizeof(r)).wait();
+    vdone(t0, n);
     return {r[0], r[1]};
 }
 

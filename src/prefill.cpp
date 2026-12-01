@@ -1103,28 +1103,57 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
     const int max_tiles = n * h.n_used / (use_xmx ? GT : B) + h.n_expert;
     static const int gx_dbg = getenv("INK_EXP_SKIP") ? atoi(getenv("INK_EXP_SKIP")) : 0;  // 1: skip decode, 2: skip XMX  // A/B switch for the transposed expert kernel
     if (use_xmx) {
-        // gate-up on XMX into a scratch [pair][2 n_ff], then SITU; down on XMX weighted per pair; per-token sum
-        const W wg = stage(L.gate_up, v.ip);  // offloaded: streamed to VRAM by the copy engine first
+        // gate-up on XMX into a scratch [pair][2 n_ff], then SITU; down on XMX weighted per pair; per-token sum.
+        // Offloaded: each tensor streamed to VRAM by the copy engine first, in expert ranges when it is larger than the
+        // staging pool (the hot-expert cache's memory, smaller when a drafter takes VRAM), each range on its own tiles
         const int nff = h.n_ff, nu = h.n_used;
-        if ((int) wg.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("prefill: gate-up shape does not fit the fused kernel");
+        auto ranges = [&](const W & src, auto && run) {
+            const int parts = stage_parts(src, v.ip);
+            if (parts <= 1) {
+                run(stage(src, v.ip), (const int32_t *) btiles_);
+                return;
+            }
+            for (int k = 0; k < parts; ++k) {
+                const int e0 = h.n_expert * k / parts, e1 = h.n_expert * (k + 1) / parts;
+                const int32_t * t = btiles_;
+                int32_t * t2 = btiles2_;
+                P("b_tiles", q_.single_task([=]() {  // the tiles of experts e0..e1-1 (tiles are in expert order)
+                    int m = 0;
+                    for (int i = 0; i < t[0]; ++i) {
+                        const int e = t[1 + 3 * i];
+                        if (e < e0 || e >= e1) continue;
+                        t2[1 + 3 * m] = e;
+                        t2[2 + 3 * m] = t[2 + 3 * i];
+                        t2[3 + 3 * m] = t[3 + 3 * i];
+                        ++m;
+                    }
+                    t2[0] = m;
+                }));
+                run(stage_range(src, e0, e1), (const int32_t *) btiles2_);
+            }
+        };
+        if ((int) L.gate_up.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("prefill: gate-up shape does not fit the fused kernel");
         GxOut og;
         og.act = bact_;
         og.nff = nff;
         og.beta = h.situ_beta;
         og.lb = h.situ_lb;
-        dispatch_type(wg.ktype, [&](auto tag) {
-            P("b_gate_up", k_gxmm<decltype(tag)::value, GX_SITU, float>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
-                                                                        max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg));
+        ranges(L.gate_up, [&](const W & wg, const int32_t * tl) {
+            dispatch_type(wg.ktype, [&](auto tag) {
+                P("b_gate_up", k_gxmm<decltype(tag)::value, GX_SITU, float>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, tl,
+                                                                            max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg));
+            });
         });
-        const W wd = stage(L.down, v.ip);
         GxOut od;
         od.y = bo_;
         od.ys = D;
         od.tdiv = nu;
         P("b_down", q_.memset(bo_, 0, (size_t) n * D * sizeof(float)));
-        dispatch_type(wd.ktype, [&](auto tag) {
-            P("b_down", k_gxmm<decltype(tag)::value, GX_ADD, sycl::half>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_, max_tiles,
-                                                                         L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg));
+        ranges(L.down, [&](const W & wd, const int32_t * tl) {
+            dispatch_type(wd.ktype, [&](auto tag) {
+                P("b_down", k_gxmm<decltype(tag)::value, GX_ADD, sycl::half>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, tl, max_tiles,
+                                                                             L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg));
+            });
         });
         if (link_) xchg("bx_down", bo_, (size_t) n * D);
         P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
@@ -1247,6 +1276,38 @@ W FastEngine::stage(const W & w, int ip) {
     if (b2) {
         P("b_stage", q_.memcpy(d + b0 + b1, w.aux2, b2));
         s.aux2 = d + b0 + b1;
+    }
+    staged_ = true;
+    return s;
+}
+
+// how many expert ranges an offloaded tensor needs to fit the staging pool (1: whole, or not staged at all)
+int FastEngine::stage_parts(const W & w, int ip) const {
+    if (ip >= (int) m_.offloaded.size() || !m_.offloaded[ip] || !stage_pool_) return 1;
+    const size_t per = (size_t) w.ne[1] * (w.row_bytes + (w.aux ? w.aux_row_bytes : 0) + (w.aux2 ? w.aux2_row_bytes : 0));
+    const size_t ne = (size_t) w.ne[2];
+    if (per * ne <= stage_bytes_) return 1;
+    const size_t fit = stage_bytes_ / per;
+    if (fit < 8) return 1;  // too small to be worth it: read RAM directly
+    return (int) ((ne + fit - 1) / fit);
+}
+
+// experts e0..e1-1 of an offloaded tensor into the staging pool; the returned W indexes experts as the original does
+W FastEngine::stage_range(const W & w, int e0, int e1) {
+    const size_t r = (size_t) w.ne[1], m = (size_t) (e1 - e0);
+    const size_t b0 = m * r * w.row_bytes, b1 = w.aux ? m * r * w.aux_row_bytes : 0, b2 = w.aux2 ? m * r * w.aux2_row_bytes : 0;
+    if (b0 + b1 + b2 > stage_bytes_) throw std::runtime_error("prefill: expert range does not fit the staging pool");
+    W s = w;
+    uint8_t * d = stage_pool_;
+    P("b_stage", q_.memcpy(d, w.p + e0 * r * w.row_bytes, b0));
+    s.p = d - e0 * r * w.row_bytes;
+    if (b1) {
+        P("b_stage", q_.memcpy(d + b0, w.aux + e0 * r * w.aux_row_bytes, b1));
+        s.aux = d + b0 - e0 * r * w.aux_row_bytes;
+    }
+    if (b2) {
+        P("b_stage", q_.memcpy(d + b0 + b1, w.aux2 + e0 * r * w.aux2_row_bytes, b2));
+        s.aux2 = d + b0 + b1 - e0 * r * w.aux2_row_bytes;
     }
     staged_ = true;
     return s;

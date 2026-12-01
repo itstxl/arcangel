@@ -1,4 +1,4 @@
-// test-tp MODEL.gguf [PROMPT_LEN] [N_CTX] [DEVS] [event|host]
+// test-tp MODEL.gguf [PROMPT_LEN] [N_CTX] [DEVS]
 //
 // Tensor parallel (docs/tensor_parallel.md) against the single-card engine. The same work runs on both: a prompt
 // (several prompt chunks), greedy decode steps, speculative checks of n = 2, 4, 8 and 12 drafts with commit, a
@@ -139,13 +139,12 @@ template <typename E> Trace script(E & eng, int L, size_t V) {
 int main(int argc, char ** argv) {
     try {
         if (argc < 2) {
-            std::fprintf(stderr, "usage: %s MODEL.gguf [PROMPT_LEN] [N_CTX] [DEVS] [event|host]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s MODEL.gguf [PROMPT_LEN] [N_CTX] [DEVS]\n", argv[0]);
             return 2;
         }
         const int L = argc > 2 ? std::atoi(argv[2]) : 1500;
         const int n_ctx = argc > 3 ? std::atoi(argv[3]) : 8192;
         const std::string devs_s = argc > 4 ? argv[4] : "0,0";
-        const std::string mode_s = argc > 5 ? argv[5] : "event";
         std::vector<int> devs;
         for (size_t i = 0; i < devs_s.size();) {
             size_t j = devs_s.find(',', i);
@@ -167,7 +166,7 @@ int main(int argc, char ** argv) {
                 eng.prefill(p2, 0);
                 eng.step(1000, L);
             }
-            ink::TpEngine tp(f, n_ctx, chunk, kv, devs, mode_s == "host" ? ink::TpLink::HOST : ink::TpLink::EVENT);
+            ink::TpEngine tp(f, n_ctx, chunk, kv, devs);
             V = tp.lead().hp().n_vocab;
             std::vector<int> prompt(L);
             for (int i = 0; i < L; ++i) prompt[i] = 1000 + (i * 7919) % 50000;
@@ -236,8 +235,7 @@ int main(int argc, char ** argv) {
             } w{eng};
             b = script(w, L, V);
         } else {
-            const ink::TpLink::Mode mode = mode_s == "host" ? ink::TpLink::HOST : ink::TpLink::EVENT;
-            ink::TpEngine tp(f, n_ctx, chunk, kv, devs, mode);
+            ink::TpEngine tp(f, n_ctx, chunk, kv, devs);
             struct W {
                 ink::TpEngine & e;
                 using Snapshot = ink::TpEngine::Snapshot;

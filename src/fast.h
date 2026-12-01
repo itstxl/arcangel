@@ -12,6 +12,7 @@
 #include <string>
 #include <utility>
 #include <array>
+#include <chrono>
 #include <vector>
 
 #include "cpu_experts.h"
@@ -140,7 +141,7 @@ private:
     TpLink * link_ = nullptr;
     uint64_t xn_ = 0;               // exchanges in the current operation (ping-pong half; reset at each operation)
     uint64_t mb_n_ = 0;             // exchanges so far (the link's mailbox index; equal on both shards)
-    bool xseg_ = false;             // the decode graph is in segments that end at the exchanges (EVENT mode)
+    bool xseg_ = false;             // tensor parallel: the decode graph is in segments that end at the exchanges
     float * xbuf_ = nullptr;        // decode: the partial sum of wo / the expert downs
     // makes buf (n floats, this shard's partial) the sum over the shards
     void xchg(const char * label, float * buf, size_t n);
@@ -237,6 +238,8 @@ private:
     std::vector<char> seg_cache_;    // per graph segment: 1 = the cached-experts segment (runs during the CPU)
     void split_cache();
     W stage(const W & w, int ip);   // prompt path: offloaded expert tensor streamed into stage_pool_
+    int stage_parts(const W & w, int ip) const;   // ... in this many expert ranges when it is larger than the pool
+    W stage_range(const W & w, int e0, int e1);
     void reload_cache();            // after staging overwrote the cache: copy its experts back
     uint8_t * stage_pool_ = nullptr;  // = the hot-expert cache's memory (one allocation)
     size_t stage_bytes_ = 0;
@@ -245,7 +248,9 @@ private:
     // speculative checks with CPU experts (offload): pinned inputs / results of the check's tokens for the CPU, the
     // cached experts' slot per (token, expert) pair, and the per-slot scales the verify kernels read
     float * hxv_ = nullptr, * hwv_ = nullptr, * hyv_ = nullptr;
-    int32_t * hidv_ = nullptr, * vgids_ = nullptr;
+    int32_t * hidv_ = nullptr, * vgids_ = nullptr, * hallv_ = nullptr, * vgids2_ = nullptr;  // hallv_: every pair's expert (cache counts)
+    double vt_wait_ = 0, vt_cpu_ = 0, vt_tot_ = 0;  // INK_CPU_TIME: per-check time split
+    long vt_pcie_ = 0, vt_pairs_ = 0, vt_hits_ = 0, vt_n_ = 0, vt_tok_ = 0;
     float * cslot_gs_ = nullptr, * cslot_ds_ = nullptr;  // device [n_layer][cache_slots_]
     void fill_cslot_scales();
     int vnh_ = 0;  // tokens in the check being run (host side)
@@ -259,6 +264,7 @@ private:
     // prompt chunks: token-major [TB_][...] arrays (prefill.cpp)
     int TB_ = 256;
     int32_t * btok_ = nullptr, * bids_ = nullptr, * bpairs_ = nullptr, * btiles_ = nullptr;
+    int32_t * btiles2_ = nullptr;
     float * bxa_ = nullptr, * bxb_ = nullptr, * bprelude_ = nullptr;
     sycl::half * bstore_ = nullptr;  // prompt path: the depth-mix states, f16
     float * bin_ = nullptr, * binn_ = nullptr, * bnin_ = nullptr, * bctl_ = nullptr, * bmsg_ = nullptr, * bmsgn_ = nullptr;
@@ -287,6 +293,7 @@ private:
     template <int VB> void vrecord();
     template <int VB> void build_vgraph(int bi);
     bool can_fast_verify(int n) const;
+    void vdone(std::chrono::steady_clock::time_point t0, int n);
     int run_fast_verify(const std::vector<int> & tokens, int pos0);
     const std::vector<float> & verify_prefill(const std::vector<int> & tokens, int pos0);
 
@@ -311,6 +318,17 @@ private:
     size_t vjob_next_ = 0;
     bool vjobs_only_ = false;
     std::unique_ptr<ExecGraph> vgraphs_[3];
+    std::vector<std::unique_ptr<ExecGraph>> vsegs_[3];  // offload: each check size's graph segments
+    std::vector<std::array<int, 2>> vsegk_[3];          // after each segment: the host's part (kind, layer) or -1
+    std::unique_ptr<ModGraph> vrec_;
+    int vrec_bi_ = 0;
+    bool vseg_fail_ = false;
+    void vhost(int kind, int ip, int vb);
+    void vpcie_pick();
+    void vadapt(const sycl::event & gpu_part);
+    double vR_ = getenv("INK_VPCIE_R") ? atof(getenv("INK_VPCIE_R")) : 5.5;  // PCIe expert cost (vpcie_pick)
+    void vcut(int kind, int ip, int vb);
+    template <int VB> void build_vsegs(int bi);
 
     float * tgt_feats_ = nullptr;  // [4][tap_cap_][D] when taps are enabled
     int tap_cap_ = 0;

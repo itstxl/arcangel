@@ -76,7 +76,7 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         const char * tpe = getenv("ARCANGEL_TP");
         if (tpe && std::string(tpe) != "0" && std::string(tpe) != "1" && *tpe) {
             if (std::string(tpe) != "2") throw std::runtime_error("ARCANGEL_TP: only 2 cards are supported");
-            // ARCANGEL_TP_DEVS=a,b (default 0,1; "0,0" = both shards on one card, a test mode); ARCANGEL_TP_MODE=host
+            // ARCANGEL_TP_DEVS=a,b (default: tp_pick_devices; "0,0" = both shards on one card, a test mode)
             // for host-synchronised exchanges (debugging)
             const char * de = getenv("ARCANGEL_TP_DEVS");
             std::vector<int> devs;
@@ -88,9 +88,7 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             } else {
                 devs = ink::tp_pick_devices();
             }
-            const char * me = getenv("ARCANGEL_TP_MODE");
-            const ink::TpLink::Mode mode = me && std::string(me) == "host" ? ink::TpLink::HOST : ink::TpLink::EVENT;
-            h->tp = std::make_unique<ink::TpEngine>(*h->file, n_ctx, prompt_chunk, kv_bits, devs, mode);
+            h->tp = std::make_unique<ink::TpEngine>(*h->file, n_ctx, prompt_chunk, kv_bits, devs);
             h->q = h->tp->lead_queue();
             h->model = &h->tp->lead_model();
             h->eng = &h->tp->lead();
