@@ -57,3 +57,49 @@ Note: the b70 LLM and ArcAngel dual-TP cannot run at the same time (both need
 both B70s; LLM alone uses 59.6/64 GiB). Use the window script to swap.
 
 Logs: /tmp/arcangel-experiment2.log, /tmp/arcangel-w2-{A1,A2,A3,B}.log, /tmp/b70-restart-trap.log
+
+---
+
+## Benchmarks (2026-12-01 00:44 window, partial — see incident note)
+
+Planned ladders (1-card B1, 2-card 65k B2, 2-card 1M-production B3) did not
+complete cleanly (script exited early; see incident below), but the B1 phase
+produced a strong real-world datapoint: while the b70 LLM was stopped, ArcAngel
+single-card (TP=0) on 8081 was probed by a live agent client (the port's usual
+resident) and **served ~40 minutes of real 44k–53k-context tool-calling
+conversations without a crash**:
+
+- Long-context decode: **71–140 tok/s** across ~20 requests (44k–52k prompt
+  context, 8-bit KV, spec on: e.g. 355/423, 283/560, 216/402 drafted tokens
+  kept — 54–88% acceptance).
+- Fresh 23,111-token prefill: **19.30 s ≈ 1,198 tok/s**; cached-prompt
+  increments: 536 new tok in 0.77 s (≈696 tok/s), 681 new in 0.89 s (≈765 tok/s).
+- Small fresh prompts: 16 tok at 94–163 tok/s (cold, single card).
+
+Combined with the v2 window's B phase (2-card HOST, production config):
+256 tok @ **151 tok/s**, spec 182/205 accepted (89%).
+
+Interim numbers (pending clean re-run tomorrow for the full ladders):
+
+| config | decode tok/s | prefill tok/s (fresh) | spec acceptance |
+|---|---|---|---|
+| 1 card, 44–53k ctx, live agent traffic | 71–140 | ~1,198 (23k prompt) | 54–88% |
+| 2 cards HOST, 1M ctx, 256-tok request | 151 | (0.185 s / 24 tok ≈ 130, tiny) | 89% (182/205) |
+
+### Incident: bench window exited early (rc=1 during B1 warmup)
+
+- The window ran from my tool call with a 40-minute foreground timeout; the
+  script died right after B1 warmup with rc=1 and its EXIT trap's LLM restart
+  was blocked because the orphaned ArcAngel B1 python (PID 1847206) still held
+  the GPU. Killed manually, LLM restarted by hand (~7 min), all healthy.
+- The outer 40-minute tool timeout is the prime suspect for killing the
+  window (signal order produced rc=1). Tomorrow: launch the script detached
+  (`nohup ... &` + setsid), poll from separate short calls.
+- B2/B3 never ran; phase logs empty.
+
+### Bench script fixes queued for tomorrow
+
+- Run detached so tool-call timeouts can't kill the window.
+- Mark benchmark prompts with a distinctive token (BENCHMARKER) so they are
+  findable in the server log even if live traffic interleaves.
+- Log curl HTTP codes per request; treat connection failure as phase failure.

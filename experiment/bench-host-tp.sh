@@ -82,8 +82,10 @@ mkconf() {
 }
 
 MODEL=""
+# distinctive marker so bench requests are findable in the server log even when
+# live traffic (the 8081 port's usual residents) interleaves
 ask() { # $1=max_tokens $2=prompt text
-  local mt=$1 pt=${2:-Count from 1 to $mt slowly.}
+  local mt=$1 pt=${2:-BENCHMARKER count from 1 to $mt slowly.}
   curl -sf --max-time 300 "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$pt\"}],\"max_tokens\":$mt}" \
@@ -91,7 +93,7 @@ ask() { # $1=max_tokens $2=prompt text
 }
 long_prompt() { # $1=approx token target (~11 tokens per sentence)
   local n=$(( $1 / 11 ))
-  awk -v n="$n" 'BEGIN{for(i=0;i<n;i++) printf "The quick brown fox jumps over the lazy dog. "}'
+  { echo -n "BENCHMARKER long-context probe. "; awk -v n="$n" 'BEGIN{for(i=0;i<n;i++) printf "The quick brown fox jumps over the lazy dog. "}'; }
 }
 
 # start_server NAME [ENV=VAL ...] -> 0 if it reached 'listening'
@@ -151,6 +153,9 @@ run_phase() { # $1=name $2=TP $3=CTX $4=TP_MODE(optional) $5=prefill(optional)
   wait_cards_free
 }
 
+# run detached so a foreground/tool timeout can never kill the window:
+#   nohup setsid bash experiment/bench-host-tp.sh </dev/null >/dev/null 2>&1 &
+# then poll: tail -n 30 /tmp/arcangel-bench.log
 run_phase B1 0 65536
 run_phase B2 2 65536 host
 run_phase B3 2 1048576 host prefill
