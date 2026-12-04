@@ -1,4 +1,6 @@
 **
+# Compose Watch also applies this allowlist to its rebuild rules.
+!Dockerfile
 !CMakeLists.txt
 !src/
 !src/**
