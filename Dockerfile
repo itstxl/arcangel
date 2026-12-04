@@ -9,6 +9,7 @@ ARG ONEMKL_VERSION=2026.1.0-236
 
 RUN test "$TARGETARCH" = amd64 || { echo 'ArcAngel requires linux/amd64' >&2; exit 1; }
 # Keep downloaded .debs in BuildKit's cache instead of letting the base image purge them.
+# Require fresh PPA indexes so APT cannot silently install Noble's pre-Battlemage toolchain.
 RUN --mount=type=cache,id=arcangel-noble-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=arcangel-noble-apt-lists,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -20,7 +21,7 @@ RUN --mount=type=cache,id=arcangel-noble-apt-cache,target=/var/cache/apt,sharing
     && curl -fsSL 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x0C0E6AF955CE463C03FC51574D098D70AFBE5E1F' > /etc/apt/keyrings/intel-graphics.asc \
     && echo 'deb [signed-by=/etc/apt/keyrings/intel-oneapi.asc] https://apt.repos.intel.com/oneapi all main' > /etc/apt/sources.list.d/intel-oneapi.list \
     && echo 'deb [signed-by=/etc/apt/keyrings/intel-graphics.asc,0C0E6AF955CE463C03FC51574D098D70AFBE5E1F] https://ppa.launchpadcontent.net/kobuk-team/intel-graphics/ubuntu noble main' > /etc/apt/sources.list.d/intel-graphics.list \
-    && apt-get update \
+    && apt-get --error-on=any -o Acquire::Retries=3 update \
     && apt-get install -y --no-install-recommends \
         "intel-oneapi-compiler-dpcpp-cpp-runtime-2026.1=$ONEAPI_VERSION" libhwloc15 libze-intel-gpu1 libze1 python3
 
@@ -35,7 +36,7 @@ FROM runtime-base AS build
 
 RUN --mount=type=cache,id=arcangel-noble-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=arcangel-noble-apt-lists,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
     && apt-get install -y --no-install-recommends \
         build-essential cmake "intel-oneapi-compiler-dpcpp-cpp-2026.1=$ONEAPI_VERSION" intel-ocloc ninja-build python3-venv \
         "intel-oneapi-mkl-sycl-devel-2026.1=$ONEMKL_VERSION"

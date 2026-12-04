@@ -33,6 +33,7 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   - The n-gram table is read with `MADV_RANDOM` and every row's page requested before decoding (removes the 30%
     swings on 32 GB machines, where the table does not stay in the page cache), on a helper thread with the pass.
 - `docker compose up --build --watch arcangel` rebuilds and restarts the server when image inputs change.
+- Docker builds retry failed GPU package index downloads and stop instead of falling back to Ubuntu 24.04's older GPU compiler.
 
 ## v1.2.0
 
