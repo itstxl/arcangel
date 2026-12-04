@@ -16,8 +16,8 @@ RUN --mount=type=cache,id=arcangel-noble-apt-cache,target=/var/cache/apt,sharing
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && mkdir -p /etc/apt/keyrings \
-    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB -o /etc/apt/keyrings/intel-oneapi.asc \
-    && curl -fsSL 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x0C0E6AF955CE463C03FC51574D098D70AFBE5E1F' -o /etc/apt/keyrings/intel-graphics.asc \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB > /etc/apt/keyrings/intel-oneapi.asc \
+    && curl -fsSL 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x0C0E6AF955CE463C03FC51574D098D70AFBE5E1F' > /etc/apt/keyrings/intel-graphics.asc \
     && echo 'deb [signed-by=/etc/apt/keyrings/intel-oneapi.asc] https://apt.repos.intel.com/oneapi all main' > /etc/apt/sources.list.d/intel-oneapi.list \
     && echo 'deb [signed-by=/etc/apt/keyrings/intel-graphics.asc,0C0E6AF955CE463C03FC51574D098D70AFBE5E1F] https://ppa.launchpadcontent.net/kobuk-team/intel-graphics/ubuntu noble main' > /etc/apt/sources.list.d/intel-graphics.list \
     && apt-get update \
@@ -49,8 +49,8 @@ COPY server/chat_template.sha256 server/tokenizer.sha256 /assets/
 WORKDIR /assets
 # Both assets come from the same Hugging Face revision. The GGUF is mounted at runtime.
 RUN base=https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195 \
-    && curl -fsSL --retry 3 "$base/tokenizer.json" -o tokenizer.json \
-    && curl -fsSL --retry 3 "$base/chat_template.jinja" -o chat_template.jinja \
+    && curl -fsSL --retry 3 "$base/tokenizer.json" > tokenizer.json \
+    && curl -fsSL --retry 3 "$base/chat_template.jinja" > chat_template.jinja \
     && printf '%s  %s\n' "$(cat tokenizer.sha256)" tokenizer.json "$(cat chat_template.sha256)" chat_template.jinja | sha256sum -c
 
 WORKDIR /src
