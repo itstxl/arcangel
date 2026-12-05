@@ -55,6 +55,17 @@ recipe keys (`MODELS_DIR`, `MODEL`, `N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_
    answers. Keep `HOST` unset (or `127.0.0.1`): the API does not authenticate requests. An exported shell
    variable takes precedence over `.env`.
 
+**Develop with Compose Watch.** With `.env` set up and Docker Compose, build the checkout and watch for edits:
+
+```fish
+docker compose up --build --watch arcangel
+```
+
+Edits to image inputs (such as the engine, Python server, or Dockerfile) rebuild the image and recreate the container.
+The server reloads the model and loses any conversation state held in memory.
+The models directory stays mounted read-only and is not watched.
+Stop and rerun the command after changing `.env`, `compose.yaml`, or `.dockerignore`.
+
 **Diagnostics.** The optional `diagnostics` image adds `ink-probe`, `bench-decode` and `bench-prefill`, with
 the same Intel runtime as the server:
 

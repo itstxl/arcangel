@@ -7,6 +7,21 @@ services:
       args:
         INK_AOT_TARGETS: '${INK_AOT_TARGETS:-bmg_g21}'
 
+    develop:
+      watch:
+        - action: rebuild
+          path: Dockerfile
+        - action: rebuild
+          path: CMakeLists.txt
+        - action: rebuild
+          path: src
+        - action: rebuild
+          path: tools
+        - action: rebuild
+          path: tests
+        - action: rebuild
+          path: server
+
     user: '${RUN_UID:?Set RUN_UID}:${RUN_GID:?Set RUN_GID}'
     group_add: ['${RENDER_GID:?Set RENDER_GID}']
     devices:
