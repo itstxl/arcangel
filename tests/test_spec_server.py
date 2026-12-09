@@ -419,3 +419,28 @@ def test_dspark_server_loop_greedy_stop_and_prob():
     assert res2["timing"]["spec_steps"] >= 2
     assert eng2.dspark_injected_until == len(eng2.committed_hist)
     assert not eng2.uncommitted_verify
+
+
+@pytest.mark.parametrize("max_check", [8, 16])
+def test_copy_checks_stay_within_engine_max_check(max_check):
+    # With expert offload the engine reports max_check 8 (CpuExperts::run_batch takes at most 8 tokens): copy drafts
+    # accepted whole must not grow the check past it ("cpu experts: at most 8 tokens per batch"). Without offload: 16.
+    seg = list(range(200, 260))  # a long stretch the answer copies verbatim, so every copy draft is kept whole
+    prompt = [1, 3] + seg + [5]
+    desired = [1, 3] + seg + [6]
+
+    def oracle(seq):
+        gen_len = len(seq) - len(prompt)
+        return desired[gen_len] if gen_len < len(desired) else 6
+
+    eng = MockEngine(400, 512, oracle)
+    eng.max_check = max_check
+    sizes = []
+    verify = eng.verify
+    eng.verify = lambda toks, pos0: (sizes.append(len(toks)), verify(toks, pos0))[1]
+    s = make_server(eng, StubTokenizer({}, make_specials()), spec_copy=True, spec_draft_k=7, spec_min_match=8)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    res = s.generate({"messages": [], "temperature": 0.0, "max_tokens": 128}, lambda k, v: None)
+    assert res["finish"] == "stop" and res["timing"]["spec_accepted"] > 0
+    assert max(sizes) <= max_check
+    assert max(sizes) == max_check  # long checks are still used up to the limit

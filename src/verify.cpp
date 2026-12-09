@@ -2874,7 +2874,7 @@ void FastEngine::prebuild_vsegs() {
 
 bool FastEngine::can_fast_verify(int n) const {
     static const bool on = !getenv("INK_FAST_VERIFY") || std::string(getenv("INK_FAST_VERIFY")) != "0";
-    return on && n >= 1 && n <= VFAST;  // with CPU experts (offload) too: checks are then submitted directly
+    return on && n >= 1 && n <= max_check();  // with CPU experts (offload) too (up to 8): submitted directly
 }
 
 // after a check with CPU experts: the time split (INK_CPU_TIME) and the hot-expert cache refresh, which plain steps

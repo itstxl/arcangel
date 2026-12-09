@@ -63,6 +63,9 @@ public:
     const std::vector<float> & draft(int token, int pos, int n_pass);
     static constexpr int VMAX = 16;
     static constexpr int VFAST = 16;
+    // the longest check the fast path runs: VFAST, or with CPU experts (offload) what CpuExperts::run_batch takes (a
+    // 16-token check there failed with "cpu experts: at most 8 tokens per batch"); ink_max_check() reports it
+    int max_check() const { return cpu_ ? CpuExperts::MAX_BATCH : VFAST; }
     const std::vector<float> & verify(const std::vector<int> & tokens, int pos0);
     std::vector<int32_t> verify_argmax(const std::vector<int> & tokens, int pos0);
 

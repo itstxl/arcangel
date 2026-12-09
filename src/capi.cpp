@@ -171,7 +171,8 @@ int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
-    return h && h->q4 ? h->q4->spec_max() : ink::FastEngine::VFAST;
+    if (h && h->q4) return h->q4->spec_max();
+    return h && h->eng ? h->eng->max_check() : ink::FastEngine::VFAST;  // 8 with CPU experts (offload)
 }
 
 // Speculative decoding: run n tokens (<= 16) from pos0, logits after each of them into logits[n][vocab]; then
