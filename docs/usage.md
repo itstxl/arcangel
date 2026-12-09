@@ -8,7 +8,8 @@ journalctl --user -u arcangel -f       # logs
 
 The API is at `http://127.0.0.1:8082/v1` with the model name `inkling-2-mini`. It has no authentication, so it
 listens on localhost only. `GET /stats` gives running totals: requests, tokens, tok/s, the last answer's
-timings and how much of the context is in use.
+timings and how much of the context is in use. `GET /metrics` gives the same and more for Prometheus (see
+[Monitoring](#monitoring)).
 
 ## Settings
 
@@ -18,6 +19,7 @@ timings and how much of the context is in use.
 |---|---|
 | `ARCANGEL_MODEL`, `ARCANGEL_CTX`, `ARCANGEL_KV_BITS` | the model file, context length and K/V cache precision (4 or 8) |
 | `ARCANGEL_PORT` | API port (default 8082) |
+| `ARCANGEL_METRICS_PORT`, `ARCANGEL_METRICS_HOST` | a second listener that serves only Prometheus `/metrics` and `/health` (off by default; see [Monitoring](#monitoring)) |
 | `ARCANGEL_REASONING` | default reasoning effort: `low` (the model's own default, `high`, is slow); requests can pass `reasoning_effort` |
 | `ARCANGEL_OFFLOAD` | offload setup: the layers whose experts stay in RAM |
 | `ARCANGEL_SPEC`, `ARCANGEL_SPEC_K` | speculative decoding: `copy` (the default) or the path of a DSpark GGUF; guesses per step (default 3) |
@@ -29,6 +31,53 @@ timings and how much of the context is in use.
 | `ARCANGEL_CHUNK` | prompt chunk in tokens (default: the largest that fits, 2048 on the Pro B70 and 1024 elsewhere; bigger reads prompts faster on big chips, at some VRAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
 | `ARCANGEL_TP`, `ARCANGEL_TP_DEVS` | **experimental**: `ARCANGEL_TP=2` splits the model across two cards (the two discrete cards with the most memory, or `ARCANGEL_TP_DEVS=0,1`); see [Two cards](usage.md#two-cards-experimental) |
+
+## Monitoring
+
+`GET /metrics` serves Prometheus metrics on the API port. The API listens on localhost and has no authentication, so
+for a Prometheus on another machine, set `ARCANGEL_METRICS_PORT` (or `--metrics-port`). It opens a second listener
+that serves only `/metrics` and `/health`, and you can publish that one on the network while the API stays local
+(in Docker: add the port to `ports:`; `ARCANGEL_METRICS_HOST` / `--metrics-host` picks its address).
+
+```yaml
+scrape_configs:
+  - job_name: arcangel
+    static_configs:
+      - targets: ["arcangel-host:9464"]   # ARCANGEL_METRICS_PORT=9464
+```
+
+All names start with `arcangel_`:
+
+| Metric | What it counts |
+|---|---|
+| `requests_total{finish}` | chat completions, by `stop`, `length`, `tool_calls`, `cancelled` (client went away), `error` |
+| `prompt_tokens_total`, `prompt_tokens_processed_total` | prompt tokens, and those the engine actually ran (the rest came from the cache) |
+| `completion_tokens_total` | tokens generated |
+| `prompt_seconds_total`, `generation_seconds_total` | time in prefill and in decode |
+| `spec_checks_total`, `spec_drafted_tokens_total`, `spec_accepted_tokens_total` | speculative decoding |
+| `http_requests_total{method,path,code}` | every HTTP response (`method` is `GET`, `POST` or `other`, unknown paths are `other`) |
+| `queue_wait_seconds`, `time_to_first_token_seconds`, `prompt_seconds`, `request_duration_seconds` | histograms, per chat completion; one request runs at a time, so the others wait in the queue |
+| `generation_tokens_per_second`, `prefill_tokens_per_second` | histograms of each request's speed |
+| `prompt_tokens`, `completion_tokens` | histograms of request sizes |
+| `requests_running`, `requests_waiting` | gauges: the request generating now (0 or 1) and those queued behind it |
+| `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: engine state |
+| `build_info{version,model}`, `last_request_timestamp_seconds`, `process_start_time_seconds` | the running server (the last without the prefix) |
+
+Useful queries:
+
+```promql
+# decode speed (tok/s) and output throughput (tok/s of wall time)
+rate(arcangel_completion_tokens_total[5m]) / rate(arcangel_generation_seconds_total[5m])
+rate(arcangel_completion_tokens_total[5m])
+# prefill speed and prompt-cache hit rate
+rate(arcangel_prompt_tokens_processed_total[5m]) / rate(arcangel_prompt_seconds_total[5m])
+1 - rate(arcangel_prompt_tokens_processed_total[5m]) / rate(arcangel_prompt_tokens_total[5m])
+# p95 time to first token, and speculative decoding's acceptance rate
+histogram_quantile(0.95, sum by (le) (rate(arcangel_time_to_first_token_seconds_bucket[5m])))
+rate(arcangel_spec_accepted_tokens_total[5m]) / rate(arcangel_spec_drafted_tokens_total[5m])
+# share of time the engine is busy
+rate(arcangel_prompt_seconds_total[5m]) + rate(arcangel_generation_seconds_total[5m])
+```
 
 ## Good to know
 

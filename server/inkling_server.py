@@ -3,8 +3,8 @@
 
     inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082] [--reasoning-effort low]
 
-Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (streaming and not, reasoning in
-`reasoning_content`, OpenAI tool calls). One request at a time; the engine keeps the last conversation, so a
+Endpoints: GET /health, GET /stats, GET /metrics (Prometheus), GET /v1/models, POST /v1/chat/completions (streaming
+and not, reasoning in `reasoning_content`, OpenAI tool calls). One request at a time; the engine keeps the last conversation, so a
 request that extends it only processes the new tokens. When a request diverges from what the engine holds
 (for example the previous answer re-sent without its reasoning), the engine rolls back to the snapshot taken
 at the end of the last prompt and continues from there.
@@ -779,10 +779,151 @@ class Qwen4Parser:
 
 
 # --------------------------------------------------------------------------------------------------
+# metrics
+
+class Metrics:
+    """Counters and histograms for GET /metrics, written in the Prometheus text format (0.0.4) here so the server
+    needs no prometheus_client. Thread-safe: scrapes run on their own threads while a request generates."""
+
+    SECONDS = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600, 1800)
+    DECODE_TOK_S = (1, 2.5, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200, 300)
+    PREFILL_TOK_S = (25, 50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000)
+    TOKENS = (16, 64, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144)
+    FINISH = ("stop", "length", "tool_calls", "cancelled", "error")
+
+    # name (without the arcangel_ prefix) -> (type, help, histogram buckets)
+    FAMILIES = {
+        "requests_total": ("counter", "Chat completions finished, by finish reason.", None),
+        "prompt_tokens_total": ("counter", "Prompt tokens of finished requests, including those reused from the cache.", None),
+        "prompt_tokens_processed_total": ("counter", "Prompt tokens the engine had to run (the rest came from the cache).", None),
+        "completion_tokens_total": ("counter", "Tokens generated.", None),
+        "prompt_seconds_total": ("counter", "Time spent reading prompts (prefill).", None),
+        "generation_seconds_total": ("counter", "Time spent generating (decode); completion_tokens_total over this is decode tok/s.", None),
+        "spec_checks_total": ("counter", "Speculative decoding: checks of drafted tokens run.", None),
+        "spec_drafted_tokens_total": ("counter", "Speculative decoding: tokens drafted.", None),
+        "spec_accepted_tokens_total": ("counter", "Speculative decoding: drafted tokens kept.", None),
+        "http_requests_total": ("counter", "HTTP responses, by method, path and status code.", None),
+        "queue_wait_seconds": ("histogram", "Time a chat completion waited for the engine (one request runs at a time).", SECONDS),
+        "time_to_first_token_seconds": ("histogram", "From the request's arrival to its first generated token: queue wait plus prefill.", SECONDS),
+        "prompt_seconds": ("histogram", "Prefill time per request.", SECONDS),
+        "request_duration_seconds": ("histogram", "From the request's arrival to its last token.", SECONDS),
+        "generation_tokens_per_second": ("histogram", "Decode speed per request.", DECODE_TOK_S),
+        "prefill_tokens_per_second": ("histogram", "Prefill speed per request (requests that ran at least 64 prompt tokens).", PREFILL_TOK_S),
+        "prompt_tokens": ("histogram", "Prompt length per request.", TOKENS),
+        "completion_tokens": ("histogram", "Tokens generated per request.", TOKENS),
+    }
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._counters = {}  # (name, ((label, value), ...)) -> value
+        self._hists = {name: [[0] * len(b), 0.0, 0] for name, (kind, _, b) in self.FAMILIES.items() if kind == "histogram"}
+        self.waiting = 0
+        self.last_request_at = None
+        for f in self.FINISH:  # present from the start, so rate() and increase() see the first request
+            self._counters[("requests_total", (("finish", f),))] = 0
+
+    def inc(self, name, value=1, **labels):
+        key = (name, tuple(sorted(labels.items())))
+        with self._lock:
+            self._counters[key] = self._counters.get(key, 0) + value
+
+    def observe(self, name, value):
+        buckets = self.FAMILIES[name][2]
+        with self._lock:
+            h = self._hists[name]
+            for i, le in enumerate(buckets):
+                if value <= le:
+                    h[0][i] += 1
+            h[1] += value
+            h[2] += 1
+
+    def queue_enter(self):
+        with self._lock:
+            self.waiting += 1
+
+    def queue_leave(self, waited):
+        with self._lock:
+            self.waiting -= 1
+        self.observe("queue_wait_seconds", waited)
+
+    def request_done(self, timing, finish, arrived, t_first, t_end):
+        """Record a finished chat completion (timing as Server.generate returns it)."""
+        self.inc("requests_total", finish=finish)
+        self.inc("prompt_tokens_total", timing["prompt_tokens"])
+        self.inc("prompt_tokens_processed_total", timing["prompt_processed"])
+        self.inc("completion_tokens_total", timing["completion_tokens"])
+        self.inc("prompt_seconds_total", timing["prompt_s"])
+        self.inc("generation_seconds_total", timing["gen_s"])
+        if "spec_steps" in timing:
+            self.inc("spec_checks_total", timing["spec_steps"])
+            self.inc("spec_drafted_tokens_total", timing["spec_drafted"])
+            self.inc("spec_accepted_tokens_total", timing["spec_accepted"])
+        self.observe("time_to_first_token_seconds", t_first - arrived)
+        self.observe("prompt_seconds", timing["prompt_s"])
+        self.observe("request_duration_seconds", t_end - arrived)
+        self.observe("prompt_tokens", timing["prompt_tokens"])
+        self.observe("completion_tokens", timing["completion_tokens"])
+        if timing["completion_tokens"] > 1 and timing["gen_s"] > 0:
+            self.observe("generation_tokens_per_second", timing["completion_tokens"] / timing["gen_s"])
+        if timing["prompt_processed"] >= 64 and timing["prompt_s"] > 0:
+            self.observe("prefill_tokens_per_second", timing["prompt_processed"] / timing["prompt_s"])
+        self.last_request_at = t_end
+
+    @staticmethod
+    def _labels(pairs):
+        if not pairs:
+            return ""
+        esc = lambda v: str(v).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        return "{" + ",".join(f'{k}="{esc(v)}"' for k, v in pairs) + "}"
+
+    @staticmethod
+    def _num(v):
+        if isinstance(v, float):
+            if v != v:
+                return "NaN"
+            if abs(v) == float("inf"):
+                return "+Inf" if v > 0 else "-Inf"
+            return repr(v)
+        return str(int(v))
+
+    def render(self, gauges=()):
+        """The exposition text. gauges: (name, help, value, labels dict) read at scrape time by the caller."""
+        out = []
+        with self._lock:
+            counters = dict(self._counters)
+            hists = {k: ([*v[0]], v[1], v[2]) for k, v in self._hists.items()}
+        for name, (kind, help_, buckets) in self.FAMILIES.items():
+            full = "arcangel_" + name
+            out.append(f"# HELP {full} {help_}")
+            out.append(f"# TYPE {full} {kind}")
+            if kind == "counter":
+                samples = sorted((k[1], v) for k, v in counters.items() if k[0] == name)
+                if not samples and name != "http_requests_total":
+                    samples = [((), 0)]
+                out.extend(f"{full}{self._labels(lb)} {self._num(v)}" for lb, v in samples)
+            else:
+                counts, total, n = hists[name]
+                for le, c in zip(buckets, counts):
+                    out.append(f'{full}_bucket{{le="{le}"}} {c}')
+                out.append(f'{full}_bucket{{le="+Inf"}} {n}')
+                out.append(f"{full}_sum {self._num(float(total))}")
+                out.append(f"{full}_count {n}")
+        seen = set()
+        for name, help_, value, labels in gauges:
+            if name not in seen:
+                seen.add(name)
+                out.append(f"# HELP {name} {help_}")
+                out.append(f"# TYPE {name} gauge")
+            out.append(f"{name}{self._labels(sorted(labels.items()))} {self._num(value)}")
+        return "\n".join(out) + "\n"
+
+
+# --------------------------------------------------------------------------------------------------
 # HTTP
 
 class Server:
     qwen4 = False  # set by __init__ for a Qwen4 GGUF (tests build a Server without it)
+    metrics = None  # set by __init__ (tests build a Server without it)
 
     def __init__(self, args):
         self.args = args
@@ -845,6 +986,7 @@ class Server:
         # running totals for GET /stats (the Omarchy panel's speed line); written only under self.lock
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
+        self.metrics = Metrics()
 
     def render(self, body):
         kw = dict(body.get("chat_template_kwargs") or {})
@@ -864,9 +1006,11 @@ class Server:
                                   reasoning_effort=effort, add_generation_prompt=True)
         return prompt
 
-    def generate(self, body, emit, gone=None):
+    def generate(self, body, emit, gone=None, arrived=None):
         """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
-        gone(): True when the client has disconnected (checked every 16 tokens; generation stops)."""
+        gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
+        arrived: time.time() when the request came in (before waiting for the engine), for the metrics."""
+        arrived = time.time() if arrived is None else arrived
         prompt = self.render(body)
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
@@ -900,6 +1044,7 @@ class Server:
         n_gen, finish = 0, "length"
         gen = []
         next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
+        t_first = time.time()
         # sampling on the GPU (temperature only): only token ids cross to the host
         gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "commit": 0.0}
@@ -1051,15 +1196,46 @@ class Server:
         st["gen_s"] += t2 - t1
         st["last"] = dict(timing, finish=finish)
         st["last_at"] = int(t2)
+        if self.metrics is not None:
+            self.metrics.request_done(timing, finish, arrived, t_first, t2)
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
 
 
-def make_handler(server):
+def make_handler(server, metrics_only=False):
+    """The HTTP handler. metrics_only: serve only GET /metrics and /health (for --metrics-port, a listener that can be
+    reachable from the network while the API, which has no authentication, stays on localhost)."""
+    mx = server.metrics if server.metrics is not None else Metrics()
+    known_paths = {"/health", "/stats", "/metrics", "/v1/models", "/v1/chat/completions", "/tokenize", "/v1/tokenize"}
+
+    def gauges():
+        g = "arcangel_"
+        eng = server.eng
+        return [
+            (g + "build_info", "The running server: version and model name.", 1,
+             {"version": server.version, "model": server.args.name}),
+            (g + "requests_running", "Chat completions generating now (0 or 1: one runs at a time).", int(server.lock.locked()), {}),
+            (g + "requests_waiting", "Chat completions waiting for the engine.", mx.waiting, {}),
+            (g + "context_size_tokens", "The engine's context length.", eng.n_ctx, {}),
+            (g + "context_used_tokens", "Tokens of the context the engine holds (the last conversation).", len(eng.tokens), {}),
+            (g + "kv_cache_bits", "K/V cache precision.", server.args.kv_bits, {}),
+            (g + "stashed_conversations", "Conversations stashed in host RAM for a later switch back.", len(getattr(eng, "stash", None) or []), {}),
+            (g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
+            ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {}),
+        ]
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *a):
             pass
+
+        def send_response(self, code, message=None):
+            # path and command are unset when the request line itself is bad (400, 414); both labels stay bounded
+            path = (getattr(self, "path", None) or "").split("?", 1)[0].rstrip("/") or "/"
+            method = getattr(self, "command", None)
+            mx.inc("http_requests_total", method=method if method in ("GET", "POST") else "other",
+                   path=path if path in known_paths else "other", code=str(code))
+            super().send_response(code, message)
 
         def gone(self):
             """The client closed the connection (readable with no data = EOF)."""
@@ -1078,8 +1254,18 @@ def make_handler(server):
             self.wfile.write(data)
 
         def do_GET(self):
+            if self.path.split("?", 1)[0].rstrip("/") == "/metrics":
+                data = mx.render(gauges()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if self.path == "/health":
                 return self._json(200, {"status": "ok", "version": server.version})
+            if metrics_only:
+                return self._json(404, {"error": {"message": "not found"}})
             if self.path.rstrip("/") == "/v1/models":
                 return self._json(200, {"object": "list", "data": [server.model_info]})
             if self.path.rstrip("/") == "/stats":
@@ -1093,6 +1279,8 @@ def make_handler(server):
 
         def do_POST(self):
             path = self.path.rstrip("/")
+            if metrics_only:
+                return self._json(404, {"error": {"message": "not found"}})
             if path not in ("/v1/chat/completions", "/tokenize", "/v1/tokenize"):
                 return self._json(404, {"error": {"message": "not found"}})
             try:
@@ -1110,7 +1298,11 @@ def make_handler(server):
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
+            arrived = time.time()
+            res = None  # set once generate returns (it records its own metrics)
+            mx.queue_enter()
             with server.lock:
+                mx.queue_leave(time.time() - arrived)
                 if stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -1142,7 +1334,7 @@ def make_handler(server):
 
                     try:
                         chunk({"role": "assistant", "content": ""})
-                        res = server.generate(body, emit, self.gone)
+                        res = server.generate(body, emit, self.gone, arrived)
                         if res["finish"] == "cancelled":
                             print("client went away: generation stopped", flush=True)
                             return
@@ -1154,8 +1346,12 @@ def make_handler(server):
                         self.wfile.write(b"0\r\n\r\n")
                     except (BrokenPipeError, ConnectionResetError):
                         print("client went away", flush=True)
+                        if res is None:
+                            mx.inc("requests_total", finish="cancelled")
                     except Exception as e:  # report inside the stream
                         print(f"error: {e}", flush=True)
+                        if res is None:
+                            mx.inc("requests_total", finish="error")
                         try:
                             send({"error": {"message": str(e)}})
                             self.wfile.write(b"0\r\n\r\n")
@@ -1169,11 +1365,12 @@ def make_handler(server):
                         parts[kind].append(val)
 
                 try:
-                    res = server.generate(body, emit, self.gone)
+                    res = server.generate(body, emit, self.gone, arrived)
                     if res["finish"] == "cancelled":
                         print("client went away: generation stopped", flush=True)
                         return
                 except Exception as e:
+                    mx.inc("requests_total", finish="error")
                     return self._json(500, {"error": {"message": str(e)}})
                 msg = {"role": "assistant", "content": "".join(parts["content"]) or None}
                 if parts["reasoning"]:
@@ -1202,6 +1399,12 @@ def main():
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8082)
+    ap.add_argument("--metrics-port", type=int, default=int(os.environ.get("ARCANGEL_METRICS_PORT", "0") or 0),
+                    help="also serve GET /metrics (and /health) alone on this port, e.g. for a Prometheus on another "
+                         "machine while the API stays on localhost; 0: off (default: ARCANGEL_METRICS_PORT). "
+                         "/metrics is always on the API port too")
+    ap.add_argument("--metrics-host", default=os.environ.get("ARCANGEL_METRICS_HOST") or None,
+                    help="address for --metrics-port (default: --host; default: ARCANGEL_METRICS_HOST)")
     ap.add_argument("--name", default="inkling-2-mini")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -1231,6 +1434,11 @@ def main():
 
     httpd = Quiet((args.host, args.port), make_handler(server))
     print(f"listening on http://{args.host}:{args.port}", flush=True)
+    if args.metrics_port:
+        mhost = args.metrics_host or args.host
+        mhttpd = Quiet((mhost, args.metrics_port), make_handler(server, metrics_only=True))
+        threading.Thread(target=mhttpd.serve_forever, name="metrics", daemon=True).start()
+        print(f"metrics on http://{mhost}:{args.metrics_port}/metrics", flush=True)
     httpd.serve_forever()
 
 
