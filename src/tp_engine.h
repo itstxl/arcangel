@@ -37,6 +37,8 @@ public:
     const Model & lead_model() const { return *model_[0]; }
     sycl::queue & lead_queue() { return q_[0]; }
     std::string describe() const;
+    // True once a shard died and the engine is broken for good (every call now throws "restart the engine")
+    bool broken() const { return broken_; }
 
     const std::vector<float> & step(int token, int pos);
     int step_argmax(int token, int pos);
