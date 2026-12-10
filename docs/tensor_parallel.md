@@ -111,6 +111,12 @@ B70s it then ran clean: ~118-132 tok/s with speculative decoding at short contex
   `verify_sample` run on both cards (each keeps its own convolution history); logits come from card 0.
 - DSpark (opt-in) is left out with TP for now.
 - No CPU expert offload with TP.
+- A failed shard breaks the engine for good (the two are out of step): every later call throws
+  "a shard failed earlier; restart the engine". The server treats that as fatal: `GET /health` answers
+  503 from then on, and the first request to hit the broken engine exits with status 70 so a supervisor
+  (`Restart=on-failure` in the bundled service file, an init container, ...) restarts it. The engine
+  exposes it over the C API as `ink_alive()` (1 serving, 0 broken), which older `.so` pairs with older
+  servers simply do not call.
 
 ## How it is checked
 

@@ -184,6 +184,20 @@ def make_server(eng, tok, spec_copy=False, spec_dspark=None, spec_draft_k=3, spe
     return s
 
 
+def test_engine_broken_flag():
+    """Engine.broken(): the live flag from the library's ink_alive(); libraries without it are never "broken"."""
+    eng = srv.Engine.__new__(srv.Engine)
+    eng.h = object()
+    eng.has_alive = True
+    eng.lib = SimpleNamespace(ink_alive=lambda h: 0)
+    assert eng.broken()
+    eng.lib = SimpleNamespace(ink_alive=lambda h: 1)
+    assert not eng.broken()
+    eng.has_alive = False  # a library predating ink_alive keeps the previous behaviour
+    eng.lib = object()
+    assert not eng.broken()
+
+
 def test_prompt_lookup_drafter_invariants():
     prompt = [10, 11, 12, 13, 14, 15, 16, 17, 99, 98, 97]
     d = srv.PromptLookupDrafter(prompt, min_match=4)
