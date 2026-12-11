@@ -114,6 +114,9 @@ public:
     virtual int restore_pos_probe() const = 0;
     virtual const Hp & hp() const = 0;
     virtual void reset() = 0;
+    // False once the engine is permanently broken and every later call throws (nothing a retry heals): a
+    // single engine is always alive; TpPair turns false when one of its shards dies (src/qwen4_tp.h).
+    virtual bool alive() const { return true; }
 };
 
 // Tensor parallel options of one shard's engine

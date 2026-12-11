@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Unit tests for copy-drafting speculative decoding in server/inkling_server.py (no GPU/.so required)."""
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "server"))
 
-import inkling_server as srv  # noqa: E402
+import inkling_server as srv  # type: ignore[import-not-found]  # noqa: E402
 
 
 class StubTokenizer:
@@ -75,10 +75,10 @@ class MockEngine:
         self.kv_slots = {}        # pos -> tok (simulates speculative KV overwrite + rollback)
         self.uncommitted_verify = False
         self.calls = {"prefill": 0, "step": 0, "verify": 0, "commit": 0, "dspark_inject": 0, "dspark_draft": 0}
+        self.tok_override: list | None = None  # tests force exact tokens through the drafter
+        self.dspark_draft_fn: Callable | None = None
+        self.dspark_logits_fn: Callable | None = None
         self.has_dspark = False
-        self.dspark_injected_until = 0
-        self.dspark_draft_fn = None
-        self.dspark_logits_fn = None
 
     def _fill_logits(self, seq):
         if self.logits_fn is not None:
@@ -151,6 +151,7 @@ class MockEngine:
     def dspark_draft_greedy(self, last_tok, pos0, k):
         assert self.dspark_injected_until == pos0, f"draft pos0={pos0} != injected={self.dspark_injected_until}"
         self.calls["dspark_draft"] += 1
+        assert self.dspark_draft_fn is not None, "no drafter drafted through this engine"
         return list(self.dspark_draft_fn(last_tok, pos0, k))
 
     def dspark_backbone(self, last_tok, pos0, k):
@@ -159,6 +160,7 @@ class MockEngine:
         self._dspark_pos0 = pos0
 
     def dspark_markov_step(self, slot, prev_tok):
+        assert self.dspark_logits_fn is not None, "no drafter logits through this engine"
         return self.dspark_logits_fn(self._dspark_pos0 + slot, prev_tok)
 
 
@@ -182,6 +184,20 @@ def make_server(eng, tok, spec_copy=False, spec_dspark=None, spec_draft_k=3, spe
     s.render = lambda body: ""
     s.stats = {"started": 0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "gen_s": 0.0, "last": None, "last_at": None}
     return s
+
+
+def test_engine_broken_flag():
+    """Engine.broken(): the live flag from the library's ink_alive(); libraries without it are never "broken"."""
+    eng = srv.Engine.__new__(srv.Engine)
+    eng.h = object()
+    eng.has_alive = True
+    eng.lib = SimpleNamespace(ink_alive=lambda h: 0)
+    assert eng.broken()
+    eng.lib = SimpleNamespace(ink_alive=lambda h: 1)
+    assert not eng.broken()
+    eng.has_alive = False  # a library predating ink_alive keeps the previous behaviour
+    eng.lib = object()
+    assert not eng.broken()
 
 
 def test_prompt_lookup_drafter_invariants():
@@ -228,14 +244,14 @@ def test_greedy_equivalence_full_partial_and_zero_accept():
     eng_base = MockEngine(400, 512, oracle)
     eng_base.tok_override = prompt
     s_base = make_server(eng_base, tok, spec_copy=False)
-    s_base.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    s_base.tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
     events_base = []
     res_base = s_base.generate(body, lambda k, v: events_base.append((k, v)))
 
     for k in (1, 3, 7):
         eng_spec = MockEngine(400, 512, oracle)
         s_spec = make_server(eng_spec, tok, spec_copy=True, spec_draft_k=k, spec_min_match=8)
-        s_spec.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+        s_spec.tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
         events_spec = []
         res_spec = s_spec.generate(body, lambda kind, v: events_spec.append((kind, v)))
 
@@ -259,7 +275,7 @@ def test_mid_draft_stop_and_max_new_boundaries():
         return desired[len(seq) - len(prompt)]
 
     tok = StubTokenizer({}, make_specials())
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
 
     eng = MockEngine(1024, 512, oracle)
     s = make_server(eng, tok, spec_copy=True, spec_draft_k=3, spec_min_match=8)
@@ -268,7 +284,7 @@ def test_mid_draft_stop_and_max_new_boundaries():
     # Test explicit mid-draft stop by ending prompt with `prefix[:-1]` and generating `prefix[-1]` first.
     prompt2 = [1, 3] + prefix + [101, 102, 6, 103] + prefix[:-1]
     desired2 = [prefix[-1], 101, 102, 6, 999]
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt2))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt2))
     eng = MockEngine(1024, 512, lambda seq: desired2[len(seq) - len(prompt2)])
     s = make_server(eng, tok, spec_copy=True, spec_draft_k=3, spec_min_match=8)
     ev = []
@@ -313,7 +329,7 @@ def test_multibyte_utf8_and_tool_call_burst_streaming():
     desired = [1, 3] + prefix + emoji_toks + [5, 1, 4] + tool_toks + [5, 6]
 
     tok = StubTokenizer(id_to_bytes, make_specials())
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
 
     eng = MockEngine(600, 512, lambda seq: desired[len(seq) - len(prompt)] if len(seq) - len(prompt) < len(desired) else 6)
     s = make_server(eng, tok, spec_copy=True, spec_draft_k=7, spec_min_match=8)
@@ -391,7 +407,7 @@ def test_dspark_server_loop_greedy_stop_and_prob():
     prompt = [1, 3, 10, 11]
     desired = [12, 13, 14, 15, 16, 6]  # ends cleanly at T_STOP (6) inside second verify round
     tok = StubTokenizer({}, make_specials())
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
 
     eng = MockEngine(20, 128, lambda seq: desired[len(seq) - len(prompt)] if len(seq) - len(prompt) < len(desired) else 6)
     eng.has_dspark = True

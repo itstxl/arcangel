@@ -114,6 +114,12 @@ class Engine:
         if hasattr(L, "ink_arch"):
             L.ink_arch.argtypes = [ctypes.c_void_p]
             self.arch = L.ink_arch(self.h)
+        # ink_alive (newer libraries): 1 while the engine can still serve, 0 once a failure has broken it
+        # for good (tensor parallel: a shard failed, every later call throws). Older .so files lack the symbol.
+        self.has_alive = hasattr(L, "ink_alive")
+        if self.has_alive:
+            L.ink_alive.restype = ctypes.c_int
+            L.ink_alive.argtypes = [ctypes.c_void_p]
         self.has_mtp = False
         if self.arch == 1:
             L.ink_mtp_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
@@ -167,6 +173,16 @@ class Engine:
         if rc < 0:
             raise RuntimeError("engine: " + self.lib.ink_error().decode())
         return rc
+
+    def broken(self):
+        """True once the engine reports it is permanently broken ("tensor parallel: a shard failed earlier;
+        restart the engine" -- no retry heals it). Libraries without ink_alive are never "broken" (old behavior)."""
+        if not self.has_alive:
+            return False
+        try:
+            return self.lib.ink_alive(self.h) <= 0
+        except Exception:
+            return False
 
     def prefill(self, toks, pos0):
         arr = (ctypes.c_int32 * len(toks))(*toks)
@@ -245,7 +261,7 @@ class Engine:
     # (opencode's titles and summaries) does not cost the main conversation a full re-read.
     STASH_MIN = 1024  # only conversations with prompts at least this long are worth stashing
     STASH_MAX = 2
-    stash = None
+    stash: list | None = None  # [(id, prompt tokens)], made on first stash (see _stash_active)
     prompt_len = 0
 
     @staticmethod
@@ -273,6 +289,8 @@ class Engine:
     def _trim_stash(self, keep=0):
         """Keep at most STASH_MAX stashes and within the host RAM budget (oldest go first); never drops the
         newest `keep` entries."""
+        if not self.stash:
+            return
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
                               sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
             old, _ = self.stash.pop(0)
@@ -288,7 +306,7 @@ class Engine:
             l = self.lcp(ptoks, toks)
             if l > best_l:
                 best, best_l = i, l
-        if best is not None and best_l > lcp and best_l >= self.STASH_MIN:
+        if best is not None and self.stash is not None and best_l > lcp and best_l >= self.STASH_MIN:
             # an earlier conversation fits better: stash the live one, bring that one back
             sid, ptoks = self.stash.pop(best)  # take it out first so stashing cannot evict it
             self._stash_active()
@@ -846,6 +864,15 @@ class Server:
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
 
+    def exit_if_broken(self):
+        """The engine declares itself permanently broken ("tensor parallel: a shard failed earlier; restart
+        the engine" -- no retry heals it): exit non-zero so a supervisor (Restart=on-failure, an init
+        container) restarts us, instead of answering /health 200 and 500ing every request forever."""
+        if self.eng.broken():
+            print("engine: permanently broken (a shard failed earlier); exiting 70 so the supervisor restarts us",
+                  flush=True)
+            os._exit(70)
+
     def render(self, body):
         kw = dict(body.get("chat_template_kwargs") or {})
         effort = body.get("reasoning_effort") or kw.get("reasoning_effort") or self.args.reasoning_effort
@@ -1058,7 +1085,7 @@ def make_handler(server):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, fmt, *a):
+        def log_message(self, format, *a):
             pass
 
         def gone(self):
@@ -1079,6 +1106,10 @@ def make_handler(server):
 
         def do_GET(self):
             if self.path == "/health":
+                if server.eng.broken():  # honest, even between requests: a dead engine says so here too
+                    return self._json(503, {"status": "engine-broken",
+                                            "message": "tensor parallel: a shard failed earlier; restart the engine",
+                                            "version": server.version})
                 return self._json(200, {"status": "ok", "version": server.version})
             if self.path.rstrip("/") == "/v1/models":
                 return self._json(200, {"object": "list", "data": [server.model_info]})
@@ -1161,6 +1192,7 @@ def make_handler(server):
                             self.wfile.write(b"0\r\n\r\n")
                         except Exception:
                             pass
+                        server.exit_if_broken()
                     return
                 parts = {"content": [], "reasoning": []}
 
@@ -1174,7 +1206,9 @@ def make_handler(server):
                         print("client went away: generation stopped", flush=True)
                         return
                 except Exception as e:
-                    return self._json(500, {"error": {"message": str(e)}})
+                    self._json(500, {"error": {"message": str(e)}})
+                    server.exit_if_broken()
+                    return
                 msg = {"role": "assistant", "content": "".join(parts["content"]) or None}
                 if parts["reasoning"]:
                     msg["reasoning_content"] = "".join(parts["reasoning"])

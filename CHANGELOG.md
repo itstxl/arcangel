@@ -16,6 +16,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **The server now exits on a dead tensor-parallel engine:** a failed shard breaks the engine for good ("a shard
+  failed earlier; restart the engine"), but the process kept serving `GET /health` 200 and 500ing every request, so
+  a supervisor with `Restart=on-failure` never saw a failure -- the slot sat dead until someone noticed. The engine
+  now exposes its state over the C API (`ink_alive()`: 1 serving, 0 broken, both TP engines), `/health` answers 503
+  once an engine is broken, and the first request to hit one exits 70 after reporting the error, so systemd / an init
+  container restarts it (docs/tensor_parallel.md).
+
 - **Qwen4-35B-A3B Q4: prompt reading +29-34%** (B580, server): 1,045 / 1,075 / 1,074 -> 1,348 / 1,424 / 1,436 tok/s
   at 4k / 30k / 90k. The next layer's experts now stream in without a copy queue waiting on the compute queue (that
   wait slowed the next kernel ~6 ms a layer); 4096-token prompt chunks when the lent cache slots hold them (half the
