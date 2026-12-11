@@ -29,6 +29,14 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   experts (`ink_max_check`), and longer checks take the prompt path instead of failing. Without offloading checks stay
   16 tokens. Since 2861fc4 (16-token checks).
 
+
+- **Prometheus metrics**: `GET /metrics` (on the API port) has throughput (tokens and the time spent reading prompts
+  and generating, so decode and prefill tok/s and the prompt-cache hit rate), histograms of queue wait, time to first
+  token, prefill and request duration, per-request speeds and sizes, requests by finish reason, HTTP responses,
+  speculative decoding's drafted and kept tokens, and gauges for running and queued requests, context in use and
+  stashed conversations. `ARCANGEL_METRICS_PORT` (`--metrics-port`) adds a listener that serves only `/metrics` and
+  `/health`, for a Prometheus on another machine while the API, which has no authentication, stays on localhost.
+  No new dependency. See docs/usage.md, Monitoring.
 - **Qwen4-35B-A3B Q4: prompt reading +29-34%** (B580, server): 1,045 / 1,075 / 1,074 -> 1,348 / 1,424 / 1,436 tok/s
   at 4k / 30k / 90k. The next layer's experts now stream in without a copy queue waiting on the compute queue (that
   wait slowed the next kernel ~6 ms a layer); 4096-token prompt chunks when the lent cache slots hold them (half the

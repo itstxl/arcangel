@@ -81,6 +81,9 @@ class MockEngine:
         self.dspark_logits_fn: Callable | None = None
         self.has_dspark = False
 
+    def broken(self):
+        return False
+
     def _fill_logits(self, seq):
         if self.logits_fn is not None:
             self.logits[:] = self.logits_fn(seq)
@@ -461,3 +464,226 @@ def test_copy_checks_stay_within_engine_max_check(max_check):
     assert res["finish"] == "stop" and res["timing"]["spec_accepted"] > 0
     assert max(sizes) <= max_check
     assert max(sizes) == max_check  # long checks are still used up to the limit
+
+# --------------------------------------------------------------------------------------------------
+# GET /metrics
+
+def parse_metrics(text):
+    """Prometheus text format -> {'name{labels}': value}; checks every sample has HELP and TYPE first."""
+    samples, typed = {}, set()
+    for line in text.splitlines():
+        if line.startswith("# TYPE "):
+            typed.add(line.split()[2])
+        elif line and not line.startswith("#"):
+            key, val = line.rsplit(" ", 1)
+            base = key.split("{", 1)[0]
+            assert base in typed or base.rsplit("_", 1)[0] in typed, f"sample before its TYPE: {line}"
+            samples[key] = float(val)
+    return samples
+
+
+def test_metrics_render_format():
+    m = srv.Metrics()
+    m.observe("generation_tokens_per_second", 12.0)
+    m.observe("generation_tokens_per_second", 70.0)
+    m.inc("http_requests_total", method="GET", path='/we"ird\\', code="200")
+    s = parse_metrics(m.render([("x_gauge", "A gauge.", 3, {"a": "b"})]))
+    assert s['arcangel_generation_tokens_per_second_bucket{le="10"}'] == 0
+    assert s['arcangel_generation_tokens_per_second_bucket{le="15"}'] == 1
+    assert s['arcangel_generation_tokens_per_second_bucket{le="80"}'] == 2
+    assert s['arcangel_generation_tokens_per_second_bucket{le="+Inf"}'] == 2
+    assert s["arcangel_generation_tokens_per_second_sum"] == 82.0
+    assert s['arcangel_requests_total{finish="error"}'] == 0  # present before any request
+    assert s["arcangel_completion_tokens_total"] == 0
+    assert s['arcangel_http_requests_total{code="200",method="GET",path="/we\\"ird\\\\"}'] == 1
+    assert s['x_gauge{a="b"}'] == 3
+
+
+def test_generate_records_metrics():
+    prompt = [1, 3, 10, 11, 12]
+    desired = [1, 3, 20, 21, 22, 6]  # T_STOP is id 6
+    tok = StubTokenizer({}, make_specials())
+    eng = MockEngine(400, 512, lambda seq: desired[len(seq) - len(prompt)])
+    s = make_server(eng, tok)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    s.metrics = srv.Metrics()
+    res = s.generate({"messages": [], "temperature": 0.0}, lambda k, v: None, arrived=srv.time.time() - 2.0)
+    m = parse_metrics(s.metrics.render())
+    assert res["finish"] == "stop"
+    assert m['arcangel_requests_total{finish="stop"}'] == 1
+    assert m["arcangel_prompt_tokens_total"] == len(prompt)
+    assert m["arcangel_prompt_tokens_processed_total"] == len(prompt)
+    assert m["arcangel_completion_tokens_total"] == res["timing"]["completion_tokens"] == len(desired)
+    assert m["arcangel_time_to_first_token_seconds_count"] == 1
+    assert m["arcangel_time_to_first_token_seconds_sum"] >= 2.0  # counts from arrival
+    assert m['arcangel_request_duration_seconds_bucket{le="1"}'] == 0
+
+
+def test_metrics_endpoint_over_http():
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    prompt = [1, 3, 10]
+    desired = [1, 3, 20, 6]
+    tok = StubTokenizer({}, make_specials())
+    eng = MockEngine(400, 512, lambda seq: desired[len(seq) - len(prompt)])
+    s = make_server(eng, tok)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    s.args.name, s.args.kv_bits = "test-model", 8
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps({"messages": [], "temperature": 0}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        assert urllib.request.urlopen(req).status == 200
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(base + "/nope")
+        r = urllib.request.urlopen(base + "/metrics")
+        assert r.headers["Content-Type"].startswith("text/plain; version=0.0.4")
+        m = parse_metrics(r.read().decode())
+    finally:
+        httpd.shutdown()
+    assert m['arcangel_requests_total{finish="stop"}'] == 1
+    assert m["arcangel_queue_wait_seconds_count"] == 1
+    assert m["arcangel_requests_running"] == 0
+    assert m["arcangel_requests_waiting"] == 0
+    assert m["arcangel_context_size_tokens"] == 512
+    assert m['arcangel_build_info{model="test-model",version="9.9.9"}'] == 1
+    assert m['arcangel_http_requests_total{code="200",method="POST",path="/v1/chat/completions"}'] == 1
+    assert m['arcangel_http_requests_total{code="404",method="GET",path="other"}'] == 1
+
+
+def test_metrics_only_listener_serves_no_api():
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(MockEngine(400, 512, lambda seq: 6), tok)
+    s.args.name, s.args.kv_bits = "test-model", 8
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=True))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        assert urllib.request.urlopen(base + "/metrics").status == 200
+        assert urllib.request.urlopen(base + "/health").status == 200
+        for path, data in (("/stats", None), ("/v1/models", None), ("/v1/chat/completions", b"{}"), ("/tokenize", b"{}")):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(base + path, data=data))
+            assert e.value.code == 404, path
+    finally:
+        httpd.shutdown()
+
+
+def test_metrics_bad_requests_get_answers_and_bounded_labels():
+    # a bad request line reaches send_response before path and command are set; made-up methods must not add series
+    import socket
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    s = make_server(MockEngine(400, 512, lambda seq: 6), StubTokenizer({}, make_specials()))
+    s.args.name, s.args.kv_bits = "test-model", 8
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=True))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+
+    def status(raw):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            c.sendall(raw)
+            return c.recv(64).split(b"\r\n")[0]
+
+    try:
+        assert b" 400 " in status(b"GET / extra HTTP/1.1\r\n\r\n")
+        assert b" 414 " in status(b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n")
+        for i in range(3):
+            assert b" 501 " in status(f"FOO{i} / HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        m = parse_metrics(urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics").read().decode())
+    finally:
+        httpd.shutdown()
+    assert m['arcangel_http_requests_total{code="501",method="other",path="other"}'] == 3
+    assert m['arcangel_http_requests_total{code="400",method="other",path="other"}'] == 1
+    assert m['arcangel_http_requests_total{code="414",method="other",path="other"}'] == 1
+    assert not any("FOO" in k for k in m)
+
+
+@pytest.mark.parametrize("metrics_only", [False, True])
+def test_metrics_integration_reports_broken_engine(metrics_only):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    eng = MockEngine(400, 512, lambda seq: 6)
+    eng.broken = lambda: True
+    s = make_server(eng, StubTokenizer({}, make_specials()))
+    s.version, s.metrics = "9.9.9", srv.Metrics()
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=metrics_only)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/health"
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(url, timeout=5)
+            with exc.value as response:
+                assert response.code == 503
+                assert json.load(response)["status"] == "engine-broken"
+            assert parse_metrics(s.metrics.render())['arcangel_http_requests_total{code="503",method="GET",path="/health"}'] == 1
+        finally:
+            httpd.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_metrics_integration_counts_error_before_dead_engine_exit(stream):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    eng = MockEngine(400, 512, lambda seq: 6)
+    eng.broken = lambda: True
+    s = make_server(eng, StubTokenizer({}, make_specials()))
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics()
+    s.args.name = "test-model"
+    observed = []
+    exited = threading.Event()
+
+    def fail(*args):
+        raise RuntimeError("test shard failure")
+
+    def record_exit():
+        observed.append(parse_metrics(s.metrics.render())['arcangel_requests_total{finish="error"}'])
+        exited.set()
+
+    s.generate = fail
+    s.exit_if_broken = record_exit
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+            req = urllib.request.Request(url, data=json.dumps({"stream": stream}).encode())
+            if stream:
+                with urllib.request.urlopen(req, timeout=5) as res:
+                    assert res.status == 200 and b"test shard failure" in res.read()
+            else:
+                with pytest.raises(urllib.error.HTTPError) as exc:
+                    urllib.request.urlopen(req, timeout=5)
+                with exc.value as res:
+                    assert res.code == 500 and b"test shard failure" in res.read()
+            assert exited.wait(5)
+            assert observed == [1]
+        finally:
+            httpd.shutdown()
+            worker.join()

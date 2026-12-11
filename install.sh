@@ -883,6 +883,8 @@ ARCANGEL_REASONING=low
 # ARCANGEL_STASH_RAM_GB=8   # host RAM for stashed conversations (default: a quarter of RAM)
 # ARCANGEL_DEVICE=1          # pick another Level Zero GPU (default: the one with the most memory)
 # ARCANGEL_CHUNK=2048        # prompt chunk in tokens (default: the largest that fits, 2048 on a Pro B70, else 1024)
+# ARCANGEL_METRICS_PORT=9464 # Prometheus /metrics alone on this port (GET /metrics is on the API port too)
+# ARCANGEL_METRICS_HOST=0.0.0.0 # its address (default: the API's, 127.0.0.1); the API itself stays local
 EOF
 ok "$CONF_DIR/arcangel.env"
 
