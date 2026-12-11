@@ -23,6 +23,12 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   once an engine is broken, and the first request to hit one exits 70 after reporting the error, so systemd / an init
   container restarts it (docs/tensor_parallel.md).
 
+- Fix: with expert offloading (`ARCANGEL_OFFLOAD` / `INK_OFFLOAD`, Inkling 2 Mini) and speculative decoding, a request
+  could fail with HTTP 500 "cpu experts: at most 8 tokens per batch" once a copy draft was kept whole: the next check
+  was allowed 16 tokens, and the CPU expert kernel takes 8. The engine now reports 8 as its longest check with CPU
+  experts (`ink_max_check`), and longer checks take the prompt path instead of failing. Without offloading checks stay
+  16 tokens. Since 2861fc4 (16-token checks).
+
 - **Qwen4-35B-A3B Q4: prompt reading +29-34%** (B580, server): 1,045 / 1,075 / 1,074 -> 1,348 / 1,424 / 1,436 tok/s
   at 4k / 30k / 90k. The next layer's experts now stream in without a copy queue waiting on the compute queue (that
   wait slowed the next kernel ~6 ms a layer); 4096-token prompt chunks when the lent cache slots hold them (half the

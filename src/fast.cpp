@@ -2855,7 +2855,7 @@ void FastEngine::set_link(TpLink * link, bool use_graph) {
     // the checks' segments are built before the first check (prepare_checks, one shard after the other), not here: at
     // load they and the check buffers took VRAM the drafter loaded next needed (issue #15: no DFlash2 at 192k on two
     // B580s); now the drafter goes first and the graphs fall back to direct submission if they no longer fit
-    vseg_pending_ = vuse_graph_ && can_fast_verify(VFAST);
+    vseg_pending_ = vuse_graph_ && can_fast_verify(max_check());
 }
 
 void FastEngine::prepare_checks() {
