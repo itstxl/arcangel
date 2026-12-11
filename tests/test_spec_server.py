@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for copy-drafting speculative decoding in server/inkling_server.py (no GPU/.so required)."""
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "server"))
 
-import inkling_server as srv  # noqa: E402
+import inkling_server as srv  # type: ignore[import-not-found]  # noqa: E402
 
 
 class StubTokenizer:
@@ -75,10 +76,13 @@ class MockEngine:
         self.kv_slots = {}        # pos -> tok (simulates speculative KV overwrite + rollback)
         self.uncommitted_verify = False
         self.calls = {"prefill": 0, "step": 0, "verify": 0, "commit": 0, "dspark_inject": 0, "dspark_draft": 0}
+        self.tok_override: list | None = None  # tests force exact tokens through the drafter
+        self.dspark_draft_fn: Callable | None = None
+        self.dspark_logits_fn: Callable | None = None
         self.has_dspark = False
-        self.dspark_injected_until = 0
-        self.dspark_draft_fn = None
-        self.dspark_logits_fn = None
+
+    def broken(self):
+        return False
 
     def _fill_logits(self, seq):
         if self.logits_fn is not None:
@@ -151,6 +155,7 @@ class MockEngine:
     def dspark_draft_greedy(self, last_tok, pos0, k):
         assert self.dspark_injected_until == pos0, f"draft pos0={pos0} != injected={self.dspark_injected_until}"
         self.calls["dspark_draft"] += 1
+        assert self.dspark_draft_fn is not None, "no drafter drafted through this engine"
         return list(self.dspark_draft_fn(last_tok, pos0, k))
 
     def dspark_backbone(self, last_tok, pos0, k):
@@ -159,6 +164,7 @@ class MockEngine:
         self._dspark_pos0 = pos0
 
     def dspark_markov_step(self, slot, prev_tok):
+        assert self.dspark_logits_fn is not None, "no drafter logits through this engine"
         return self.dspark_logits_fn(self._dspark_pos0 + slot, prev_tok)
 
 
@@ -182,6 +188,20 @@ def make_server(eng, tok, spec_copy=False, spec_dspark=None, spec_draft_k=3, spe
     s.render = lambda body: ""
     s.stats = {"started": 0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "gen_s": 0.0, "last": None, "last_at": None}
     return s
+
+
+def test_engine_broken_flag():
+    """Engine.broken(): the live flag from the library's ink_alive(); libraries without it are never "broken"."""
+    eng = srv.Engine.__new__(srv.Engine)
+    eng.h = object()
+    eng.has_alive = True
+    eng.lib = SimpleNamespace(ink_alive=lambda h: 0)
+    assert eng.broken()
+    eng.lib = SimpleNamespace(ink_alive=lambda h: 1)
+    assert not eng.broken()
+    eng.has_alive = False  # a library predating ink_alive keeps the previous behaviour
+    eng.lib = object()
+    assert not eng.broken()
 
 
 def test_prompt_lookup_drafter_invariants():
@@ -228,14 +248,14 @@ def test_greedy_equivalence_full_partial_and_zero_accept():
     eng_base = MockEngine(400, 512, oracle)
     eng_base.tok_override = prompt
     s_base = make_server(eng_base, tok, spec_copy=False)
-    s_base.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    s_base.tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
     events_base = []
     res_base = s_base.generate(body, lambda k, v: events_base.append((k, v)))
 
     for k in (1, 3, 7):
         eng_spec = MockEngine(400, 512, oracle)
         s_spec = make_server(eng_spec, tok, spec_copy=True, spec_draft_k=k, spec_min_match=8)
-        s_spec.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+        s_spec.tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
         events_spec = []
         res_spec = s_spec.generate(body, lambda kind, v: events_spec.append((kind, v)))
 
@@ -259,7 +279,7 @@ def test_mid_draft_stop_and_max_new_boundaries():
         return desired[len(seq) - len(prompt)]
 
     tok = StubTokenizer({}, make_specials())
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
 
     eng = MockEngine(1024, 512, oracle)
     s = make_server(eng, tok, spec_copy=True, spec_draft_k=3, spec_min_match=8)
@@ -268,7 +288,7 @@ def test_mid_draft_stop_and_max_new_boundaries():
     # Test explicit mid-draft stop by ending prompt with `prefix[:-1]` and generating `prefix[-1]` first.
     prompt2 = [1, 3] + prefix + [101, 102, 6, 103] + prefix[:-1]
     desired2 = [prefix[-1], 101, 102, 6, 999]
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt2))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt2))
     eng = MockEngine(1024, 512, lambda seq: desired2[len(seq) - len(prompt2)])
     s = make_server(eng, tok, spec_copy=True, spec_draft_k=3, spec_min_match=8)
     ev = []
@@ -313,7 +333,7 @@ def test_multibyte_utf8_and_tool_call_burst_streaming():
     desired = [1, 3] + prefix + emoji_toks + [5, 1, 4] + tool_toks + [5, 6]
 
     tok = StubTokenizer(id_to_bytes, make_specials())
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
 
     eng = MockEngine(600, 512, lambda seq: desired[len(seq) - len(prompt)] if len(seq) - len(prompt) < len(desired) else 6)
     s = make_server(eng, tok, spec_copy=True, spec_draft_k=7, spec_min_match=8)
@@ -391,7 +411,7 @@ def test_dspark_server_loop_greedy_stop_and_prob():
     prompt = [1, 3, 10, 11]
     desired = [12, 13, 14, 15, 16, 6]  # ends cleanly at T_STOP (6) inside second verify round
     tok = StubTokenizer({}, make_specials())
-    tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
 
     eng = MockEngine(20, 128, lambda seq: desired[len(seq) - len(prompt)] if len(seq) - len(prompt) < len(desired) else 6)
     eng.has_dspark = True
@@ -420,6 +440,30 @@ def test_dspark_server_loop_greedy_stop_and_prob():
     assert eng2.dspark_injected_until == len(eng2.committed_hist)
     assert not eng2.uncommitted_verify
 
+
+@pytest.mark.parametrize("max_check", [8, 16])
+def test_copy_checks_stay_within_engine_max_check(max_check):
+    # With expert offload the engine reports max_check 8 (CpuExperts::run_batch takes at most 8 tokens): copy drafts
+    # accepted whole must not grow the check past it ("cpu experts: at most 8 tokens per batch"). Without offload: 16.
+    seg = list(range(200, 260))  # a long stretch the answer copies verbatim, so every copy draft is kept whole
+    prompt = [1, 3] + seg + [5]
+    desired = [1, 3] + seg + [6]
+
+    def oracle(seq):
+        gen_len = len(seq) - len(prompt)
+        return desired[gen_len] if gen_len < len(desired) else 6
+
+    eng = MockEngine(400, 512, oracle)
+    eng.max_check = max_check
+    sizes = []
+    verify = eng.verify
+    eng.verify = lambda toks, pos0: (sizes.append(len(toks)), verify(toks, pos0))[1]
+    s = make_server(eng, StubTokenizer({}, make_specials()), spec_copy=True, spec_draft_k=7, spec_min_match=8)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    res = s.generate({"messages": [], "temperature": 0.0, "max_tokens": 128}, lambda k, v: None)
+    assert res["finish"] == "stop" and res["timing"]["spec_accepted"] > 0
+    assert max(sizes) <= max_check
+    assert max(sizes) == max_check  # long checks are still used up to the limit
 
 # --------------------------------------------------------------------------------------------------
 # GET /metrics
@@ -558,7 +602,7 @@ def test_metrics_bad_requests_get_answers_and_bounded_labels():
             return c.recv(64).split(b"\r\n")[0]
 
     try:
-        assert b" 400 " in status(b"garbage\r\n\r\n")
+        assert b" 400 " in status(b"GET / extra HTTP/1.1\r\n\r\n")
         assert b" 414 " in status(b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n")
         for i in range(3):
             assert b" 501 " in status(f"FOO{i} / HTTP/1.1\r\nHost: x\r\n\r\n".encode())
@@ -569,3 +613,77 @@ def test_metrics_bad_requests_get_answers_and_bounded_labels():
     assert m['arcangel_http_requests_total{code="400",method="other",path="other"}'] == 1
     assert m['arcangel_http_requests_total{code="414",method="other",path="other"}'] == 1
     assert not any("FOO" in k for k in m)
+
+
+@pytest.mark.parametrize("metrics_only", [False, True])
+def test_metrics_integration_reports_broken_engine(metrics_only):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    eng = MockEngine(400, 512, lambda seq: 6)
+    eng.broken = lambda: True
+    s = make_server(eng, StubTokenizer({}, make_specials()))
+    s.version, s.metrics = "9.9.9", srv.Metrics()
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=metrics_only)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/health"
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(url, timeout=5)
+            with exc.value as response:
+                assert response.code == 503
+                assert json.load(response)["status"] == "engine-broken"
+            assert parse_metrics(s.metrics.render())['arcangel_http_requests_total{code="503",method="GET",path="/health"}'] == 1
+        finally:
+            httpd.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_metrics_integration_counts_error_before_dead_engine_exit(stream):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    eng = MockEngine(400, 512, lambda seq: 6)
+    eng.broken = lambda: True
+    s = make_server(eng, StubTokenizer({}, make_specials()))
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics()
+    s.args.name = "test-model"
+    observed = []
+    exited = threading.Event()
+
+    def fail(*args):
+        raise RuntimeError("test shard failure")
+
+    def record_exit():
+        observed.append(parse_metrics(s.metrics.render())['arcangel_requests_total{finish="error"}'])
+        exited.set()
+
+    s.generate = fail
+    s.exit_if_broken = record_exit
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+            req = urllib.request.Request(url, data=json.dumps({"stream": stream}).encode())
+            if stream:
+                with urllib.request.urlopen(req, timeout=5) as res:
+                    assert res.status == 200 and b"test shard failure" in res.read()
+            else:
+                with pytest.raises(urllib.error.HTTPError) as exc:
+                    urllib.request.urlopen(req, timeout=5)
+                with exc.value as res:
+                    assert res.code == 500 and b"test shard failure" in res.read()
+            assert exited.wait(5)
+            assert observed == [1]
+        finally:
+            httpd.shutdown()
+            worker.join()

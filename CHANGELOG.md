@@ -16,6 +16,20 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **The server now exits on a dead tensor-parallel engine:** a failed shard breaks the engine for good ("a shard
+  failed earlier; restart the engine"), but the process kept serving `GET /health` 200 and 500ing every request, so
+  a supervisor with `Restart=on-failure` never saw a failure -- the slot sat dead until someone noticed. The engine
+  now exposes its state over the C API (`ink_alive()`: 1 serving, 0 broken, both TP engines), `/health` answers 503
+  once an engine is broken, and the first request to hit one exits 70 after reporting the error, so systemd / an init
+  container restarts it (docs/tensor_parallel.md).
+
+- Fix: with expert offloading (`ARCANGEL_OFFLOAD` / `INK_OFFLOAD`, Inkling 2 Mini) and speculative decoding, a request
+  could fail with HTTP 500 "cpu experts: at most 8 tokens per batch" once a copy draft was kept whole: the next check
+  was allowed 16 tokens, and the CPU expert kernel takes 8. The engine now reports 8 as its longest check with CPU
+  experts (`ink_max_check`), and longer checks take the prompt path instead of failing. Without offloading checks stay
+  16 tokens. Since 2861fc4 (16-token checks).
+
+
 - **Prometheus metrics**: `GET /metrics` (on the API port) has throughput (tokens and the time spent reading prompts
   and generating, so decode and prefill tok/s and the prompt-cache hit rate), histograms of queue wait, time to first
   token, prefill and request duration, per-request speeds and sizes, requests by finish reason, HTTP responses,

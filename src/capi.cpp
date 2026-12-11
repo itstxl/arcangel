@@ -156,6 +156,15 @@ int ink_chunk(void * hp) {
 }
 // 0: Inkling 2 Mini, 1: Qwen4 (qwen4exp)
 int ink_arch(void * hp) { return ((Handle *) hp)->q4 ? 1 : 0; }
+// 1 while the engine can still serve; 0 once it has failed for good ("tensor parallel: a shard failed
+// earlier; restart the engine": every later call throws). Lets a server exit non-zero, so its supervisor restarts it.
+int ink_alive(void * hp) {
+    auto * h = (Handle *) hp;
+    if (!h) return -1;
+    if (h->q4 && !h->q4->alive()) return 0;
+    if (h->tp && h->tp->broken()) return 0;
+    return 1;
+}
 // Qwen4: k greedy MTP draft tokens after `token` at `pos` (the token the next check starts with); returns k
 int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) {
     return guarded([&] {
@@ -171,7 +180,8 @@ int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
-    return h && h->q4 ? h->q4->spec_max() : ink::FastEngine::VFAST;
+    if (h && h->q4) return h->q4->spec_max();
+    return h && h->eng ? h->eng->max_check() : ink::FastEngine::VFAST;  // 8 with CPU experts (offload)
 }
 
 // Speculative decoding: run n tokens (<= 16) from pos0, logits after each of them into logits[n][vocab]; then

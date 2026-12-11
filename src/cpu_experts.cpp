@@ -335,7 +335,8 @@ void CpuExperts::run(const W & gu, const float * gscale, const W & dn, const flo
 void CpuExperts::run_batch(const W & gu, const float * gscale, const W & dn, const float * dscale, const float * x,
                            const int32_t * ids, const float * wts, int n, int nu, int nff, int D, float beta, float lb, float * y) {
     if (n == 1) return run(gu, gscale, dn, dscale, x, ids, wts, nu, nff, D, beta, lb, y);
-    if (n > 8) throw std::runtime_error("cpu experts: at most 8 tokens per batch");
+    if (n > MAX_BATCH) throw std::runtime_error("cpu experts: at most 8 tokens per batch");
+    static_assert(MAX_BATCH == 8, "the per-token arrays below hold 8");
     const MDotFn gdot = mpick(gu.ktype, avx2_), ddot = mpick(dn.ktype, avx2_);
     const int gcols = (int) gu.ne[0], rows_e = (int) gu.ne[1], dcols = (int) dn.ne[0];
     xq_.resize((size_t) n * gcols);

@@ -42,6 +42,7 @@ public:
     std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) override;
     int spec_max() const override { return eng_[0]->spec_max(); }
     bool has_mtp() const override { return eng_[0]->has_mtp(); }
+    bool alive() const override { return !broken_; }
     void save(int id) override;
     int restore(int id) override;
     void drop(int id) override;
