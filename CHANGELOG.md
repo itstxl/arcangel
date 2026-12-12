@@ -16,6 +16,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Builds ~6x faster:** the GPU code is compiled per kernel by up to 8 `ocloc` processes at once (`INK_DEVICE_SPLIT`,
+  `INK_LINK_JOBS`): the engine's compile step 1,680 -> 258 s on 24 threads, same load time and speed.
 - **Qwen4 on two cards, two requests at once (EXPERIMENTAL):** `ARCANGEL_DEVICES=1,0` (`--devices`) runs one engine on
   each listed card in one process, each with its own context (`ARCANGEL_CTX=262144,98304`), K/V cache and
   conversations; a request goes to the card holding its conversation. The engines share one pinned host copy of the
