@@ -76,3 +76,7 @@ docker build --target diagnostics -t arcangel:diagnostics .
 Run it with `--entrypoint /opt/arcangel/build/ink-probe`, your render node passed through and the model mounted
 as for the server, and the container path of the GGUF after the image name. For a Pro B70, add
 `--build-arg INK_AOT_TARGETS=bmg_g31` to the build.
+
+The build links the GPU code with up to 8 `ocloc` processes at once (one per CPU the builder sees), a few GB of RAM
+each. On a machine with little RAM, `--build-arg INK_LINK_JOBS=2` (or `INK_LINK_JOBS=2` in `.env` for Compose) runs
+fewer; `1` runs one at a time, the slowest.
