@@ -20,7 +20,18 @@
 
 namespace {
 
+// ink_open_shared: engines on several cards in one SYCL context, sharing the lead model's host experts and n-gram
+// table. Every handle holds it, so the handles close in any order; the lead model and the queues go with the last.
+struct Shared {
+    sycl::context ctx;
+    std::vector<std::unique_ptr<sycl::queue>> qs;  // one a card (stable addresses: Model keeps a reference)
+    std::unique_ptr<ink::qwen4::Model> lead;       // the model whose pinned host copies every engine reads
+    explicit Shared(const std::vector<sycl::device> & devs) : ctx(devs) {}
+    ~Shared() { lead.reset(); }
+};
+
 struct Handle {
+    std::shared_ptr<Shared> shared;  // ink_open_shared (declared first: outlives the model and engine below)
     std::unique_ptr<ink::GgufFile> file;
     sycl::queue q;
     std::unique_ptr<ink::Model> own_model;
@@ -142,6 +153,51 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         g_error = e.what();
         return nullptr;
     }
+}
+
+// Qwen4 on n cards in one process (n >= 1): one engine a card (devs: ARCANGEL_DEVICE numbering), each with its own
+// context length and K/V bits, sharing one pinned host copy of the experts and one mapping of the n-gram table (the
+// first card's model loads them; the others load only their VRAM weights). out[i] receives card i's handle, a normal
+// engine handle (every ink_* call, ink_close). Returns n, or -1 (ink_error) with no handle left open.
+int ink_open_shared(const char * path, int n, const int * devs, const int * n_ctx, int prompt_chunk, const int * kv_bits,
+                    void ** out) {
+    return guarded([&] {
+        if (n < 1) throw std::runtime_error("ink_open_shared: no cards");
+        const std::vector<sycl::device> gpus = ink::level_zero_gpus();
+        std::vector<sycl::device> dv;
+        for (int i = 0; i < n; ++i) {
+            if (devs[i] < 0 || devs[i] >= (int) gpus.size())
+                throw std::runtime_error("ink_open_shared: device " + std::to_string(devs[i]) + ": only " +
+                                         std::to_string(gpus.size()) + " Level Zero GPU(s)");
+            for (int j = 0; j < i; ++j)
+                if (devs[j] == devs[i]) throw std::runtime_error("ink_open_shared: device " + std::to_string(devs[i]) + " twice");
+            dv.push_back(gpus[devs[i]]);
+        }
+        {
+            ink::GgufFile f(path);
+            if (!f.find("general.architecture") || f.get("general.architecture").s != "qwen4exp")
+                throw std::runtime_error("ink_open_shared: Qwen4 models only");
+        }
+        auto sh = std::make_shared<Shared>(dv);
+        for (int i = 0; i < n; ++i) sh->qs.push_back(std::make_unique<sycl::queue>(ink::make_queue_in(sh->ctx, dv[i])));
+        sh->lead = std::make_unique<ink::qwen4::Model>(*sh->qs[0], path);
+        std::vector<std::unique_ptr<Handle>> hs;
+        for (int i = 0; i < n; ++i) {
+            auto h = std::make_unique<Handle>();
+            h->shared = sh;
+            h->q = *sh->qs[i];
+            const ink::qwen4::Model * m = sh->lead.get();
+            if (i > 0) {
+                h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path, 0, 1, sh->lead.get());
+                m = h->q4m.get();
+            }
+            const int kb = kv_bits[i] == 8 || kv_bits[i] == 4 ? kv_bits[i] : 16;
+            h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *m, n_ctx[i], prompt_chunk, kb);
+            hs.push_back(std::move(h));
+        }
+        for (int i = 0; i < n; ++i) out[i] = hs[i].release();
+        return n;
+    });
 }
 
 void ink_close(void * hp) { delete (Handle *) hp; }

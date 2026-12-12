@@ -31,6 +31,7 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_CHUNK` | prompt chunk in tokens (default: the largest that fits, 2048 on the Pro B70 and 1024 elsewhere; bigger reads prompts faster on big chips, at some VRAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
 | `ARCANGEL_TP`, `ARCANGEL_TP_DEVS` | **experimental**: `ARCANGEL_TP=2` splits the model across two cards (the two discrete cards with the most memory, or `ARCANGEL_TP_DEVS=0,1`); see [Two cards](usage.md#two-cards-experimental) |
+| `ARCANGEL_DEVICES` | **experimental**, Qwen4: one engine on each listed card (e.g. `1,0`, the main card first), two requests at once, one copy of the experts in RAM; `ARCANGEL_CTX` / `ARCANGEL_KV_BITS` take one value or one a card; see [Two cards, two requests at once](#two-cards-two-requests-at-once-experimental-qwen4) |
 
 ## Monitoring
 
@@ -117,6 +118,32 @@ both halves on one B580 only (the same accuracy as one card); from one half's ke
 ~1.3x and read prompts ~1.5x as fast as one, the hyper-connection mixing, router and head being run on both cards. If you try it, please report the
 server's `tensor parallel` log line, `tok/s` and any errors in an issue. `ARCANGEL_TP_P2P=0` turns off
 peer-to-peer copies between the cards.
+
+## Two cards, two requests at once (experimental, Qwen4)
+
+`ARCANGEL_DEVICES=1,0` (`--devices 1,0`) runs one Qwen4 engine on each listed card in one server process. Each card
+has its own context length, K/V cache, hot-expert cache and conversations, and two requests run at the same time,
+one on each card. All the engines read one pinned copy of the experts in host RAM and one mapping of the n-gram table,
+so the second card costs only its own VRAM weights: two separate servers would each pin their own copy of the experts.
+
+```bash
+# ~/.config/arcangel/arcangel.env: the B50 (device 1) first, the B580 (device 0) second
+ARCANGEL_DEVICES=1,0
+ARCANGEL_CTX=262144,98304   # one for all, or one a card
+ARCANGEL_KV_BITS=8
+```
+
+A request goes to the card that holds the most of its prompt (its conversation, live or stashed), else to an empty
+card, else to the least recently used one; the first card listed wins ties, so list the main card first. A prompt
+too long for a card waits for one it fits. `GET /stats` lists the cards under `cards`; the request log lines name
+the device. The stash RAM (`ARCANGEL_STASH_RAM_GB`) is per card (default: a quarter of RAM split between them).
+`ARCANGEL_DEVICE` numbering: `sycl-ls` lists the Level Zero GPUs in order. Not with `ARCANGEL_TP` (which splits one
+engine over two cards) or the Inkling drafters.
+
+Measured with Qwen4-35B-A3B UD-Q2_K_XL on an Arc Pro B50 (256k context) and an Arc B580 (96k), 8-bit K/V cache,
+copy drafting: two separate servers held 26.6 GiB of host RAM once loaded (27.2 GiB after a few requests on each
+card); one server with `ARCANGEL_DEVICES=1,0` held 13.6 GiB (14.0 GiB), at the same decode speed on each card
+(B50 67-84 tok/s, B580 84-97 tok/s, two requests at once).
 
 The installer adds this provider to `~/.config/opencode/opencode.json` (a backup is kept):
 

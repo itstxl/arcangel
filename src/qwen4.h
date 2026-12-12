@@ -72,7 +72,10 @@ class Model {
 public:
     // path: the first shard; the second (the n-gram table) is found next to it. tp_n > 1: tensor-parallel shard tp_i of
     // tp_n (its part of every split weight; qwen4.cpp Model::Model)
-    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1);
+    // host_from: another (whole) model of the same file in the same SYCL context (one context holding both cards): this
+    // one loads only its VRAM weights and reads the experts (pinned host memory) and the n-gram table through it, so
+    // two engines on two cards hold one copy of them (ink_open_shared). It must outlive this model.
+    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1, const Model * host_from = nullptr);
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
@@ -84,7 +87,8 @@ public:
     const uint8_t * ple_table = nullptr;
     uint32_t ple_type = 0;
     size_t ple_row_bytes = 0;
-    uint64_t device_bytes = 0, host_bytes = 0;
+    uint64_t device_bytes = 0, host_bytes = 0;  // host_bytes: 0 with host_from (the experts are the other model's)
+    const sycl::queue & queue() const { return q_; }
 
 private:
     sycl::queue & q_;

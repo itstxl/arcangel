@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for copy-drafting speculative decoding in server/inkling_server.py (no GPU/.so required)."""
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -806,3 +807,100 @@ def test_the_bench_order_keeps_every_long_prompt_cached():
             e.read = list(e.tokens)
         if rep >= 2:
             assert read == {"code": 3, "edit": 0, "follow": 0, "long": 0, "short": 3}
+
+
+# several cards in one process (--devices): one engine a card, requests side by side
+
+def make_pool_server(engines, tok, max_tokens=40):
+    import threading
+    s = make_server(engines[0], tok, max_tokens=max_tokens)
+    s.engines = engines
+    s.pool = threading.Condition()
+    s.busy = [False] * len(engines)
+    s.used = [0.0] * len(engines)
+    s.stats_lock = threading.Lock()
+    for i, e in enumerate(engines):
+        e.device = i
+    return s
+
+
+def test_card_choice_follows_the_conversation():
+    """A prompt goes to the card holding most of it; a new conversation to an empty card, then the least recently used;
+    a prompt too long for the free card waits for one it fits."""
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 512, lambda seq: 6), MockEngine(400, 512, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    a, b = list(range(10, 200)), list(range(300, 500))
+    assert s.acquire_card(a) == 0  # both empty: the first listed (the main card)
+    e0.tokens = a + [7]
+    assert s.acquire_card(b) == 1  # card 0 busy
+    e1.tokens = b
+    s.release_card(0)
+    s.release_card(1)
+    assert s.acquire_card(b + [1, 2]) == 1  # its follow-up goes back to its card
+    assert s.acquire_card(a + [7, 8]) == 0
+    s.release_card(0)
+    s.release_card(1)
+    s.used = [5.0, 1.0]
+    assert s.acquire_card([3, 4, 5]) == 1  # nothing shared, none empty: the least recently used
+    s.release_card(1)
+    e1.n_ctx = 64  # a long prompt fits only card 0: it waits for that card rather than failing on card 1
+    s.busy[0] = True
+    import threading
+    got = []
+    t = threading.Thread(target=lambda: got.append(s.acquire_card(list(range(100)))))
+    t.start()
+    t.join(0.2)
+    assert t.is_alive() and not got
+    s.release_card(0)
+    t.join(5)
+    assert got == [0]
+
+
+def test_cards_run_requests_side_by_side_with_their_own_answers():
+    import threading
+    # each request's continuation depends only on its own sequence: running on the wrong card changes the output
+    nxt = lambda seq: (seq[-1] * 7 + len(seq)) % 300 + 10
+    prompts = [[1, 2, 3, 4, 5, 6] * 3, [9, 8, 7] * 5]
+    tok = StubTokenizer({}, make_specials())
+    serial = []
+    for p in prompts:
+        eng = MockEngine(400, 512, nxt)
+        s = make_server(eng, tok, max_tokens=40)
+        s.tok.encode = lambda _p, add_special_tokens=False, p=p: SimpleNamespace(ids=list(p))
+        s.generate({"messages": [], "temperature": 0.0}, lambda k, v: None)
+        serial.append(list(eng.committed_hist))
+
+    inside, peak, lk = [0], [0], threading.Lock()
+
+    class SlowEngine(MockEngine):
+        def step(self, tok_, pos):
+            with lk:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            time.sleep(0.002)  # a GPU call: the other card's request runs meanwhile
+            with lk:
+                inside[0] -= 1
+            return super().step(tok_, pos)
+
+    engines = [SlowEngine(400, 512, nxt), SlowEngine(400, 512, nxt)]
+    s = make_pool_server(engines, tok)
+    by_text = {f"p{i}": p for i, p in enumerate(prompts)}
+    s.render = lambda body: body["p"]
+    s.tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(by_text[text]))
+    gate = threading.Barrier(len(prompts))
+    results = [None] * len(prompts)
+
+    def run(i):
+        gate.wait()
+        results[i] = s.generate({"messages": [], "temperature": 0.0, "p": f"p{i}"}, lambda k, v: None)
+
+    th = [threading.Thread(target=run, args=(i,)) for i in range(len(prompts))]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join(timeout=30)
+    assert all(r is not None for r in results)
+    assert sorted(tuple(e.committed_hist) for e in engines) == sorted(tuple(h) for h in serial)
+    assert peak[0] == 2  # both cards were generating at the same time
+    assert not any(s.busy) and s.stats["requests"] == 2
