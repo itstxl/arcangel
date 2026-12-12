@@ -16,6 +16,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Builds ~6x faster:** the GPU code is compiled per kernel by up to 8 `ocloc` processes at once (`INK_DEVICE_SPLIT`,
+  `INK_LINK_JOBS`): the engine's compile step 1,680 -> 258 s on 24 threads, same load time and speed.
 - **Docker / installer: `tokenizers` pinned below 1.0.** tokenizers 1.0 dropped `Tokenizer.token_to_id`, which the
   server uses (Qwen4's stop token, the tool-call parser), so a freshly built image or install crashed at start-up
   (`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'token_to_id'`).
