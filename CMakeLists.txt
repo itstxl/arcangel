@@ -182,6 +182,9 @@ target_link_libraries(bench-prefill PRIVATE inkcore)
 # C API for the serving layer
 add_library(inkling SHARED src/capi.cpp)
 target_link_libraries(inkling PRIVATE inkcore)
+# ink_open_shared against single engines, through the C API (links the library: no device link of its own)
+add_executable(test-shared tests/test_shared.cpp)
+target_link_libraries(test-shared PRIVATE inkling)
 
 add_executable(prefill-logits tools/prefill_logits.cpp)
 target_link_libraries(prefill-logits PRIVATE inkcore)
