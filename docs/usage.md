@@ -47,7 +47,10 @@ scrape_configs:
       - targets: ["arcangel-host:9464"]   # ARCANGEL_METRICS_PORT=9464
 ```
 
-All names start with `arcangel_`:
+All names start with `arcangel_`. With several cards (`ARCANGEL_DEVICES`) every per-request metric and every engine
+gauge also carries `device`, the card that ran the request (its `ARCANGEL_DEVICE` number), so a dashboard can show
+each card on its own (`sum by (device) (...)`); `queue_wait_seconds`, `requests_waiting` and `http_requests_total`
+are the cards' together. With one engine the label is there only when `ARCANGEL_DEVICE` is set.
 
 | Metric | What it counts |
 |---|---|
@@ -57,11 +60,11 @@ All names start with `arcangel_`:
 | `prompt_seconds_total`, `generation_seconds_total` | time in prefill and in decode |
 | `spec_checks_total`, `spec_drafted_tokens_total`, `spec_accepted_tokens_total` | speculative decoding |
 | `http_requests_total{method,path,code}` | every HTTP response (`method` is `GET`, `POST` or `other`, unknown paths are `other`) |
-| `queue_wait_seconds`, `time_to_first_token_seconds`, `prompt_seconds`, `request_duration_seconds` | histograms, per chat completion; one request runs at a time, so the others wait in the queue |
+| `queue_wait_seconds`, `time_to_first_token_seconds`, `prompt_seconds`, `request_duration_seconds` | histograms, per chat completion; one request runs at a time on a card, so the others wait in the queue |
 | `generation_tokens_per_second`, `prefill_tokens_per_second` | histograms of each request's speed |
 | `prompt_tokens`, `completion_tokens` | histograms of request sizes |
-| `requests_running`, `requests_waiting` | gauges: the request generating now (0 or 1) and those queued behind it |
-| `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: engine state |
+| `requests_running`, `requests_waiting` | gauges: the request generating now on each card (0 or 1) and those queued |
+| `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: each card's engine state |
 | `build_info{version,model}`, `last_request_timestamp_seconds`, `process_start_time_seconds` | the running server (the last without the prefix) |
 
 Useful queries:

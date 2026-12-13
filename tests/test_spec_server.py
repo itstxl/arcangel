@@ -561,6 +561,69 @@ def test_metrics_endpoint_over_http():
     assert m['arcangel_http_requests_total{code="404",method="GET",path="other"}'] == 1
 
 
+
+def test_metrics_device_labels():
+    """Several cards: every per-request family has one series a card from the start, and a request counts on its card."""
+    m = srv.Metrics(devices=["1", "0"])
+    s = parse_metrics(m.render())
+    for dev in ("0", "1"):
+        assert s[f'arcangel_requests_total{{device="{dev}",finish="stop"}}'] == 0
+        assert s[f'arcangel_completion_tokens_total{{device="{dev}"}}'] == 0
+        assert s[f'arcangel_generation_tokens_per_second_count{{device="{dev}"}}'] == 0
+    assert "arcangel_completion_tokens_total" not in s  # no unlabelled series beside the cards'
+    assert s["arcangel_queue_wait_seconds_count"] == 0  # the queue is the cards' together
+    timing = {"prompt_tokens": 100, "prompt_processed": 80, "prompt_s": 0.5, "completion_tokens": 40, "gen_s": 0.5}
+    m.request_done(timing, "stop", 0.0, 0.6, 1.1, device="0")
+    s = parse_metrics(m.render())
+    assert s['arcangel_requests_total{device="0",finish="stop"}'] == 1
+    assert s['arcangel_requests_total{device="1",finish="stop"}'] == 0
+    assert s['arcangel_completion_tokens_total{device="0"}'] == 40
+    assert s['arcangel_completion_tokens_total{device="1"}'] == 0
+    assert s['arcangel_generation_tokens_per_second_bucket{device="0",le="80"}'] == 1
+    assert s['arcangel_generation_tokens_per_second_bucket{device="1",le="+Inf"}'] == 0
+    assert s['arcangel_prefill_tokens_per_second_sum{device="0"}'] == 160.0
+
+
+def test_metrics_device_label_one_engine(monkeypatch):
+    """One engine: no device label unless ARCANGEL_DEVICE names its card."""
+    monkeypatch.delenv("ARCANGEL_DEVICE", raising=False)
+    assert srv.device_label(SimpleNamespace()) is None
+    assert "arcangel_completion_tokens_total 0" in srv.Metrics(devices=[None]).render()
+    monkeypatch.setenv("ARCANGEL_DEVICE", "1")
+    assert srv.device_label(SimpleNamespace()) == "1"
+    assert srv.device_label(SimpleNamespace(device=0)) == "0"
+
+
+def test_metrics_gauges_one_series_a_card():
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    tok = StubTokenizer({}, make_specials())
+    e0 = MockEngine(400, 98304, lambda seq: 6)
+    e1 = MockEngine(400, 262144, lambda seq: 6)
+    e0.device, e1.device = 0, 1
+    e1.tokens = list(range(1000))
+    s = make_server(e1, tok)
+    s.engines = [e1, e0]
+    s.pool, s.busy = threading.Condition(), [True, False]
+    s.args.name, s.args.kv_bits, s.args.kv_bits_list = "test-model", 8, [8, 4]
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics(devices=["1", "0"])
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=True))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        m = parse_metrics(urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/metrics").read().decode())
+    finally:
+        httpd.shutdown()
+    assert m['arcangel_requests_running{device="1"}'] == 1
+    assert m['arcangel_requests_running{device="0"}'] == 0
+    assert m['arcangel_context_size_tokens{device="1"}'] == 262144
+    assert m['arcangel_context_size_tokens{device="0"}'] == 98304
+    assert m['arcangel_context_used_tokens{device="1"}'] == 1000
+    assert m['arcangel_context_used_tokens{device="0"}'] == 0
+    assert m['arcangel_kv_cache_bits{device="0"}'] == 4
+    assert m["arcangel_requests_waiting"] == 0
+
 def test_metrics_only_listener_serves_no_api():
     import threading
     import urllib.error

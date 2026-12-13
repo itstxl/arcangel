@@ -828,9 +828,19 @@ class Qwen4Parser:
 # --------------------------------------------------------------------------------------------------
 # metrics
 
+def device_label(eng):
+    """The metrics' device label of an engine: its card (ARCANGEL_DEVICE numbering) with several cards, ARCANGEL_DEVICE
+    with one engine when it is set, else None (no label: the one card the library picked)."""
+    dev = getattr(eng, "device", None)
+    if dev is None:
+        dev = os.environ.get("ARCANGEL_DEVICE") or None
+    return None if dev is None else str(dev)
+
+
 class Metrics:
     """Counters and histograms for GET /metrics, written in the Prometheus text format (0.0.4) here so the server
-    needs no prometheus_client. Thread-safe: scrapes run on their own threads while a request generates."""
+    needs no prometheus_client. Thread-safe: scrapes run on their own threads while a request generates.
+    The per-request families carry a device label (the card that ran it) when the server knows its cards' numbers."""
 
     SECONDS = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600, 1800)
     DECODE_TOK_S = (1, 2.5, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200, 300)
@@ -850,7 +860,7 @@ class Metrics:
         "spec_drafted_tokens_total": ("counter", "Speculative decoding: tokens drafted.", None),
         "spec_accepted_tokens_total": ("counter", "Speculative decoding: drafted tokens kept.", None),
         "http_requests_total": ("counter", "HTTP responses, by method, path and status code.", None),
-        "queue_wait_seconds": ("histogram", "Time a chat completion waited for the engine (one request runs at a time).", SECONDS),
+        "queue_wait_seconds": ("histogram", "Time a chat completion waited for an engine (for a free card with several).", SECONDS),
         "time_to_first_token_seconds": ("histogram", "From the request's arrival to its first generated token: queue wait plus prefill.", SECONDS),
         "prompt_seconds": ("histogram", "Prefill time per request.", SECONDS),
         "request_duration_seconds": ("histogram", "From the request's arrival to its last token.", SECONDS),
@@ -860,24 +870,44 @@ class Metrics:
         "completion_tokens": ("histogram", "Tokens generated per request.", TOKENS),
     }
 
-    def __init__(self):
+    # the families request_done writes, so the ones it labels by device (queue_wait_seconds is shared by the cards)
+    PER_REQUEST = ("requests_total", "prompt_tokens_total", "prompt_tokens_processed_total", "completion_tokens_total",
+                   "prompt_seconds_total", "generation_seconds_total", "spec_checks_total", "spec_drafted_tokens_total",
+                   "spec_accepted_tokens_total", "time_to_first_token_seconds", "prompt_seconds", "request_duration_seconds",
+                   "generation_tokens_per_second", "prefill_tokens_per_second", "prompt_tokens", "completion_tokens")
+
+    def __init__(self, devices=()):
+        """devices: the cards' device labels (device_label), to have every card's series from the start."""
         self._lock = threading.Lock()
         self._counters = {}  # (name, ((label, value), ...)) -> value
-        self._hists = {name: [[0] * len(b), 0.0, 0] for name, (kind, _, b) in self.FAMILIES.items() if kind == "histogram"}
+        self._hists = {}     # (name, ((label, value), ...)) -> [bucket counts, sum, count]
         self.waiting = 0
         self.last_request_at = None
-        for f in self.FINISH:  # present from the start, so rate() and increase() see the first request
-            self._counters[("requests_total", (("finish", f),))] = 0
+        # present from the start, so rate() and increase() see each card's first request
+        for dev in [d for d in devices if d is not None] or [None]:
+            lb = () if dev is None else (("device", dev),)
+            for name in self.PER_REQUEST:
+                kind, _, buckets = self.FAMILIES[name]
+                if name == "requests_total":
+                    for f in self.FINISH:
+                        self._counters[(name, tuple(sorted(lb + (("finish", f),))))] = 0
+                elif kind == "counter":
+                    self._counters[(name, lb)] = 0
+                else:
+                    self._hists[(name, lb)] = [[0] * len(buckets), 0.0, 0]
 
     def inc(self, name, value=1, **labels):
         key = (name, tuple(sorted(labels.items())))
         with self._lock:
             self._counters[key] = self._counters.get(key, 0) + value
 
-    def observe(self, name, value):
+    def observe(self, name, value, **labels):
         buckets = self.FAMILIES[name][2]
+        key = (name, tuple(sorted(labels.items())))
         with self._lock:
-            h = self._hists[name]
+            h = self._hists.get(key)
+            if h is None:
+                h = self._hists[key] = [[0] * len(buckets), 0.0, 0]
             for i, le in enumerate(buckets):
                 if value <= le:
                     h[0][i] += 1
@@ -893,27 +923,28 @@ class Metrics:
             self.waiting -= 1
         self.observe("queue_wait_seconds", waited)
 
-    def request_done(self, timing, finish, arrived, t_first, t_end):
-        """Record a finished chat completion (timing as Server.generate returns it)."""
-        self.inc("requests_total", finish=finish)
-        self.inc("prompt_tokens_total", timing["prompt_tokens"])
-        self.inc("prompt_tokens_processed_total", timing["prompt_processed"])
-        self.inc("completion_tokens_total", timing["completion_tokens"])
-        self.inc("prompt_seconds_total", timing["prompt_s"])
-        self.inc("generation_seconds_total", timing["gen_s"])
+    def request_done(self, timing, finish, arrived, t_first, t_end, device=None):
+        """Record a finished chat completion (timing as Server.generate returns it); device: its card's label."""
+        lb = {} if device is None else {"device": device}
+        self.inc("requests_total", finish=finish, **lb)
+        self.inc("prompt_tokens_total", timing["prompt_tokens"], **lb)
+        self.inc("prompt_tokens_processed_total", timing["prompt_processed"], **lb)
+        self.inc("completion_tokens_total", timing["completion_tokens"], **lb)
+        self.inc("prompt_seconds_total", timing["prompt_s"], **lb)
+        self.inc("generation_seconds_total", timing["gen_s"], **lb)
         if "spec_steps" in timing:
-            self.inc("spec_checks_total", timing["spec_steps"])
-            self.inc("spec_drafted_tokens_total", timing["spec_drafted"])
-            self.inc("spec_accepted_tokens_total", timing["spec_accepted"])
-        self.observe("time_to_first_token_seconds", t_first - arrived)
-        self.observe("prompt_seconds", timing["prompt_s"])
-        self.observe("request_duration_seconds", t_end - arrived)
-        self.observe("prompt_tokens", timing["prompt_tokens"])
-        self.observe("completion_tokens", timing["completion_tokens"])
+            self.inc("spec_checks_total", timing["spec_steps"], **lb)
+            self.inc("spec_drafted_tokens_total", timing["spec_drafted"], **lb)
+            self.inc("spec_accepted_tokens_total", timing["spec_accepted"], **lb)
+        self.observe("time_to_first_token_seconds", t_first - arrived, **lb)
+        self.observe("prompt_seconds", timing["prompt_s"], **lb)
+        self.observe("request_duration_seconds", t_end - arrived, **lb)
+        self.observe("prompt_tokens", timing["prompt_tokens"], **lb)
+        self.observe("completion_tokens", timing["completion_tokens"], **lb)
         if timing["completion_tokens"] > 1 and timing["gen_s"] > 0:
-            self.observe("generation_tokens_per_second", timing["completion_tokens"] / timing["gen_s"])
+            self.observe("generation_tokens_per_second", timing["completion_tokens"] / timing["gen_s"], **lb)
         if timing["prompt_processed"] >= 64 and timing["prompt_s"] > 0:
-            self.observe("prefill_tokens_per_second", timing["prompt_processed"] / timing["prompt_s"])
+            self.observe("prefill_tokens_per_second", timing["prompt_processed"] / timing["prompt_s"], **lb)
         self.last_request_at = t_end
 
     @staticmethod
@@ -939,6 +970,7 @@ class Metrics:
         with self._lock:
             counters = dict(self._counters)
             hists = {k: ([*v[0]], v[1], v[2]) for k, v in self._hists.items()}
+        empty = lambda b: ([0] * len(b), 0.0, 0)
         for name, (kind, help_, buckets) in self.FAMILIES.items():
             full = "arcangel_" + name
             out.append(f"# HELP {full} {help_}")
@@ -949,12 +981,13 @@ class Metrics:
                     samples = [((), 0)]
                 out.extend(f"{full}{self._labels(lb)} {self._num(v)}" for lb, v in samples)
             else:
-                counts, total, n = hists[name]
-                for le, c in zip(buckets, counts):
-                    out.append(f'{full}_bucket{{le="{le}"}} {c}')
-                out.append(f'{full}_bucket{{le="+Inf"}} {n}')
-                out.append(f"{full}_sum {self._num(float(total))}")
-                out.append(f"{full}_count {n}")
+                series = sorted((k[1], v) for k, v in hists.items() if k[0] == name) or [((), empty(buckets))]
+                for lb, (counts, total, n) in series:
+                    for le, c in zip(buckets, counts):
+                        out.append(f"{full}_bucket{self._labels(lb + (('le', le),))} {c}")
+                    out.append(f"{full}_bucket{self._labels(lb + (('le', '+Inf'),))} {n}")
+                    out.append(f"{full}_sum{self._labels(lb)} {self._num(float(total))}")
+                    out.append(f"{full}_count{self._labels(lb)} {n}")
         seen = set()
         for name, help_, value, labels in gauges:
             if name not in seen:
@@ -1100,7 +1133,7 @@ class Server:
         # running totals for GET /stats (the Omarchy panel's speed line); written under self.stats_lock
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
-        self.metrics = Metrics()
+        self.metrics = Metrics(devices=[device_label(e) for e in self.engines])
 
     def exit_if_broken(self):
         """The engine declares itself permanently broken ("tensor parallel: a shard failed earlier; restart
@@ -1395,7 +1428,7 @@ class Server:
             st["last"] = dict(timing, finish=finish)
             st["last_at"] = int(t2)
         if self.metrics is not None:
-            self.metrics.request_done(timing, finish, arrived, t_first, t2)
+            self.metrics.request_done(timing, finish, arrived, t_first, t2, device=device_label(self.eng))
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
 
 
@@ -1407,20 +1440,26 @@ def make_handler(server, metrics_only=False):
 
     def gauges():
         g = "arcangel_"
-        return [
-            (g + "build_info", "The running server: version and model name.", 1,
-             {"version": server.version, "model": server.args.name}),
-            (g + "requests_running", "Chat completions generating now (at most one a card).", server.n_busy(), {}),
-            (g + "requests_waiting", "Chat completions waiting for an engine.", mx.waiting, {}),
-            (g + "context_size_tokens", "The engines' context lengths, summed over the cards.", sum(e.n_ctx for e in server.engines), {}),
-            (g + "context_used_tokens", "Tokens of context the engines hold (each card's last conversation).",
-             sum(len(e.tokens) for e in server.engines), {}),
-            (g + "kv_cache_bits", "K/V cache precision.", server.args.kv_bits, {}),
-            (g + "stashed_conversations", "Conversations stashed in host RAM for a later switch back.",
-             sum(len(getattr(e, "stash", None) or []) for e in server.engines), {}),
-            (g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
-            ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {}),
-        ]
+        engines = server.engines
+        busy = server.busy if server.pool is not None else [server.n_busy()]
+        kv_bits = getattr(server.args, "kv_bits_list", None) or [server.args.kv_bits] * len(engines)
+        cards = []  # (labels, engine, running, kv bits): one a card
+        for i, e in enumerate(engines):
+            dev = device_label(e)
+            cards.append(({} if dev is None else {"device": dev}, e, int(busy[i]), kv_bits[i]))
+        out = [(g + "build_info", "The running server: version and model name.", 1,
+                {"version": server.version, "model": server.args.name})]
+        out += [(g + "requests_running", "Chat completions generating now (at most one a card).", r, lb) for lb, _, r, _ in cards]
+        out.append((g + "requests_waiting", "Chat completions waiting for an engine (for a free card with several).", mx.waiting, {}))
+        out += [(g + "context_size_tokens", "Each card's context length.", e.n_ctx, lb) for lb, e, _, _ in cards]
+        out += [(g + "context_used_tokens", "Tokens of context each card holds (its last conversation).", len(e.tokens), lb)
+                for lb, e, _, _ in cards]
+        out += [(g + "kv_cache_bits", "Each card's K/V cache precision.", b, lb) for lb, _, _, b in cards]
+        out += [(g + "stashed_conversations", "Conversations each card has stashed in host RAM for a later switch back.",
+                 len(getattr(e, "stash", None) or []), lb) for lb, e, _, _ in cards]
+        out += [(g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
+                ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {})]
+        return out
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

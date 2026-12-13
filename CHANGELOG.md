@@ -16,6 +16,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Metrics by card:** with several cards (`ARCANGEL_DEVICES`), the per-request metrics and the engine gauges carry a
+  `device` label (the card that ran the request), so Grafana can show each card's speed, requests and context. The
+  gauges were summed over the cards before (`context_size_tokens` read 360448 for 256k + 96k), and
+  `stashed_conversations` counted only the first card's. One engine: unchanged unless `ARCANGEL_DEVICE` is set.
 - **Builds ~6x faster:** the GPU code is compiled per kernel by up to 8 `ocloc` processes at once (`INK_DEVICE_SPLIT`,
   `INK_LINK_JOBS`): the engine's compile step 1,680 -> 258 s on 24 threads, same load time and speed.
 - **Qwen4 on two cards, two requests at once (EXPERIMENTAL):** `ARCANGEL_DEVICES=1,0` (`--devices`) runs one engine on
