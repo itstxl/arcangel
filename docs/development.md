@@ -49,6 +49,8 @@ Qwen4 prompt snapshots on a real card (a restored snapshot continues like the un
 `PYTHONPATH=server python tests/snapshot_ktail_qwen4.py --model path/to/Qwen4-...-00001-of-00002.gguf`.
 `tests/stash_qwen4.py --model $M` (Qwen4 or Mistral 5 Nano; `ARCANGEL_DEVICE`, `Q4_CACHE_SLOTS=32` keeps it small) checks conversation
 stashes: a stashed conversation overwritten by another and restored must continue exactly as the uninterrupted one.
+On a card nothing else uses, `tests/sleep_cycle.py --model $M` closes and reopens the engine ten times (what
+`--sleep-idle-seconds` does) and fails if free VRAM drifts down, which would mean a leak on close.
 
 <details><summary>Repository layout</summary>
 
