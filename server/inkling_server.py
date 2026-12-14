@@ -109,7 +109,7 @@ class Engine:
             raise RuntimeError("engine: " + L.ink_error().decode())
         self.n_ctx = n_ctx
         self.n_vocab = L.ink_n_vocab(self.h)
-        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling, no conversation stashes)
+        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling)
         self.arch = 0
         if hasattr(L, "ink_arch"):
             L.ink_arch.argtypes = [ctypes.c_void_p]
@@ -124,7 +124,6 @@ class Engine:
         if self.arch == 1:
             L.ink_mtp_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
             self.has_mtp = True
-            self.STASH_MIN = 1 << 30
             self._mtp_out = (ctypes.c_int32 * 16)()
         L.ink_chunk.argtypes = [ctypes.c_void_p]
         self.chunk = L.ink_chunk(self.h)
@@ -160,6 +159,14 @@ class Engine:
         # plus the f16 scale per 32 values (the sliding-window slots add a fixed ~10-20 MB per stash)
         n_full_stash = 8 + (1 if self.has_dspark else 0)
         self.stash_bpt = n_full_stash * 2 * 1024 * (kv_bits / 8 + 2 / 32)
+        # host RAM a stashed token takes, from the engine when it knows (Qwen4: K/V of its attention layers and the
+        # indexer's pooled keys, ~13.4 KB with 8-bit K/V); else the Inkling estimate above
+        if hasattr(L, "ink_stash_bytes_per_token"):
+            L.ink_stash_bytes_per_token.argtypes = [ctypes.c_void_p]
+            L.ink_stash_bytes_per_token.restype = ctypes.c_longlong
+            bpt = L.ink_stash_bytes_per_token(self.h)
+            if bpt > 0:
+                self.stash_bpt = bpt
         if stash_ram_gb is None:  # default: a quarter of the machine's RAM
             try:
                 kb = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])

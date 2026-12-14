@@ -16,6 +16,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
+  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
+  host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
+  with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget).
 - **Qwen4: a restored snapshot keeps the indexer's keys of the unfinished block.** The indexer pools each 4-token
   block's raw keys when the block completes, from a ring that holds about one prompt chunk. A snapshot taken mid-block
   (the prompt snapshot, at the prompt's end) did not keep them: after a reply longer than the ring, restoring the

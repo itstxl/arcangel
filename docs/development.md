@@ -43,6 +43,8 @@ tests/format_test.sh build $M ~/arcangel-format-test   # Q8_0 / Q5_K expert form
 the model onto the GPU. Server tests: `PYTHONPATH=server python -m pytest tests/test_spec_server.py`.
 Qwen4 prompt snapshots on a real card (a restored snapshot continues like the uninterrupted run):
 `PYTHONPATH=server python tests/snapshot_ktail_qwen4.py --model path/to/Qwen4-...-00001-of-00002.gguf`.
+`tests/stash_qwen4.py --model $M` (Qwen4; `ARCANGEL_DEVICE`, `Q4_CACHE_SLOTS=32` keeps it small) checks conversation
+stashes: a stashed conversation overwritten by another and restored must continue exactly as the uninterrupted one.
 
 <details><summary>Repository layout</summary>
 
