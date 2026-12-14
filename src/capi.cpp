@@ -16,6 +16,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -26,9 +27,23 @@ struct Shared {
     sycl::context ctx;
     std::vector<std::unique_ptr<sycl::queue>> qs;  // one a card (stable addresses: Model keeps a reference)
     std::unique_ptr<ink::qwen4::Model> lead;       // the model whose pinned host copies every engine reads
-    explicit Shared(const std::vector<sycl::device> & devs) : ctx(devs) {}
+    explicit Shared(const sycl::context & c) : ctx(c) {}
     ~Shared() { lead.reset(); }
 };
+
+// One SYCL context per set of cards for the whole process. A new context loads the kernels into each card's memory
+// again, and destroying it does not give all of that back: ~50 MiB a card lost per close and reopen (measured over
+// repeated ink_open_shared / ink_close cycles). One engine uses the runtime's default context, which lives as long as
+// the process; this does the same for ink_open_shared. Never freed (no SYCL teardown in static destructors at exit).
+sycl::context shared_context(const std::vector<sycl::device> & dv) {
+    static std::mutex mu;
+    static auto * ctxs = new std::vector<std::pair<std::vector<sycl::device>, sycl::context>>();
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto & [d, c] : *ctxs)
+        if (d == dv) return c;
+    ctxs->emplace_back(dv, sycl::context(dv));
+    return ctxs->back().second;
+}
 
 struct Handle {
     std::shared_ptr<Shared> shared;  // ink_open_shared (declared first: outlives the model and engine below)
@@ -178,7 +193,7 @@ int ink_open_shared(const char * path, int n, const int * devs, const int * n_ct
             if (!f.find("general.architecture") || f.get("general.architecture").s != "qwen4exp")
                 throw std::runtime_error("ink_open_shared: Qwen4 models only");
         }
-        auto sh = std::make_shared<Shared>(dv);
+        auto sh = std::make_shared<Shared>(shared_context(dv));
         for (int i = 0; i < n; ++i) sh->qs.push_back(std::make_unique<sycl::queue>(ink::make_queue_in(sh->ctx, dv[i])));
         sh->lead = std::make_unique<ink::qwen4::Model>(*sh->qs[0], path);
         std::vector<std::unique_ptr<Handle>> hs;
