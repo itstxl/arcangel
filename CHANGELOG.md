@@ -25,6 +25,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   14,336 experts to the SSD, all in its two layers with larger cold experts. The start-up log says how many are covered.
 - **Qwen4 on integrated GPUs: prompt chunk 2,048 instead of 512** (#56). They report no free memory, which the automatic
   choice read as a full card. Arc 140V, UD-Q2_K_XL, 32k prompt, as reported: 406 tok/s instead of 263.
+- **Qwen4: session cache on disk.** `ARCANGEL_SESSION_CACHE=/folder` (`--session-cache`) saves long
+  conversations' engine state (20,000+ tokens; ~13.4 KB a token), so they continue in about a second instead of
+  being read again (minutes at long context) after a restart, a sleep, or when more conversations are in use than
+  the RAM stash keeps. Saves append only what is new: when the server switches away, before a sleep, on SIGTERM,
+  and every 16k new tokens. Capped at `ARCANGEL_SESSION_CACHE_GB` (50), least recently used first. Saved state
+  is used only by the same model, K/V setting and engine build. C API: `ink_kv_layout`, `ink_rows_read` /
+  `ink_rows_write`, `ink_state_save` / `ink_state_load`.
 - **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
   many seconds without a chat completion the engines close, giving the card's VRAM (and pinned host RAM) back. The
   next chat completion loads the model again first (a 503 if it cannot). `/health`, `/stats`, `/metrics`,
