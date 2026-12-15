@@ -1407,7 +1407,6 @@ def make_handler(server, metrics_only=False):
 
     def gauges():
         g = "arcangel_"
-        eng = server.eng
         return [
             (g + "build_info", "The running server: version and model name.", 1,
              {"version": server.version, "model": server.args.name}),
@@ -1417,7 +1416,8 @@ def make_handler(server, metrics_only=False):
             (g + "context_used_tokens", "Tokens of context the engines hold (each card's last conversation).",
              sum(len(e.tokens) for e in server.engines), {}),
             (g + "kv_cache_bits", "K/V cache precision.", server.args.kv_bits, {}),
-            (g + "stashed_conversations", "Conversations stashed in host RAM for a later switch back.", len(getattr(eng, "stash", None) or []), {}),
+            (g + "stashed_conversations", "Conversations stashed in host RAM for a later switch back.",
+             sum(len(getattr(e, "stash", None) or []) for e in server.engines), {}),
             (g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
             ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {}),
         ]
@@ -1477,9 +1477,12 @@ def make_handler(server, metrics_only=False):
                 st["gen_s"] = round(st["gen_s"], 3)
                 st.update(busy=server.n_busy() > 0, n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
                           kv_bits=server.args.kv_bits, name=server.args.name, version=server.version)
-                if server.pool is not None:  # one entry a card (n_ctx / ctx_used above: the first card's)
-                    st["cards"] = [{"device": e.device, "busy": b, "n_ctx": e.n_ctx, "ctx_used": len(e.tokens)}
-                                   for e, b in zip(server.engines, server.busy)]
+                if server.pool is not None:  # one entry a card
+                    st["cards"] = [{"device": e.device, "busy": b, "n_ctx": e.n_ctx, "ctx_used": len(e.tokens), "kv_bits": kb}
+                                   for e, b, kb in zip(server.engines, server.busy, server.args.kv_bits_list)]
+                    # the top-level ones: the card that finished a request last (the first card before any)
+                    last = st["cards"][max(range(len(server.used)), key=server.used.__getitem__)]
+                    st.update({k: last[k] for k in ("n_ctx", "ctx_used", "kv_bits")})
                 return self._json(200, st)
             self._json(404, {"error": {"message": "not found"}})
 

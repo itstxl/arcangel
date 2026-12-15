@@ -135,8 +135,9 @@ ARCANGEL_KV_BITS=8
 
 A request goes to the card that holds the most of its prompt (its conversation, live or stashed), else to an empty
 card, else to the least recently used one; the first card listed wins ties, so list the main card first. A prompt
-too long for a card waits for one it fits. `GET /stats` lists the cards under `cards`; the request log lines name
-the device. The stash RAM (`ARCANGEL_STASH_RAM_GB`) is per card (default: a quarter of RAM split between them).
+too long for a card waits for one it fits. `GET /stats` lists the cards under `cards` (its top-level `n_ctx`,
+`ctx_used` and `kv_bits` are those of the card that finished a request last); the request log lines name the device.
+The stash RAM (`ARCANGEL_STASH_RAM_GB`) is per card (default: a quarter of RAM split between them).
 `ARCANGEL_DEVICE` numbering: `sycl-ls` lists the Level Zero GPUs in order. Not with `ARCANGEL_TP` (which splits one
 engine over two cards) or the Inkling drafters.
 

@@ -857,6 +857,40 @@ def test_card_choice_follows_the_conversation():
     assert got == [0]
 
 
+def test_stats_and_stash_gauge_cover_every_card():
+    """/stats' top-level context is the card's that finished a request last, not always the first card's; the stash
+    gauge counts every card's stashes."""
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    e0, e1 = MockEngine(400, 512, lambda seq: 6), MockEngine(400, 256, lambda seq: 6)
+    s = make_pool_server([e0, e1], StubTokenizer({}, make_specials()))
+    s.args.name, s.args.kv_bits, s.args.kv_bits_list = "test-model", 8, [8, 4]
+    s.version, s.metrics = "9.9.9", srv.Metrics()
+    e0.tokens, e1.tokens = [1] * 10, [2] * 20
+    e0.stash, e1.stash = [(10, [1])], [(10, [2]), (11, [3])]
+    top = lambda st: (st["n_ctx"], st["ctx_used"], st["kv_bits"])
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        get = lambda path: urllib.request.urlopen(url + path, timeout=5).read().decode()
+        try:
+            assert top(json.loads(get("/stats"))) == (512, 10, 8)  # no request yet: the first card
+            s.release_card(1)
+            st = json.loads(get("/stats"))
+            m = parse_metrics(get("/metrics"))
+        finally:
+            httpd.shutdown()
+            worker.join()
+    assert top(st) == (256, 20, 4)
+    assert st["cards"] == [{"device": 0, "busy": False, "n_ctx": 512, "ctx_used": 10, "kv_bits": 8},
+                           {"device": 1, "busy": False, "n_ctx": 256, "ctx_used": 20, "kv_bits": 4}]
+    assert sum(v for k, v in m.items() if k.startswith("arcangel_stashed_conversations")) == 3
+
+
 def test_cards_run_requests_side_by_side_with_their_own_answers():
     import threading
     # each request's continuation depends only on its own sequence: running on the wrong card changes the output
