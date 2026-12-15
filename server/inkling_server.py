@@ -1001,6 +1001,7 @@ class Server:
     # Several cards (--devices a,b): one engine a card, requests run side by side, each on one card. pool is the
     # condition guarding busy / used; None with one engine (requests then take turns under self.lock).
     pool = None
+    GONE_POLL = 0.5  # seconds between checks that a request waiting for a card still has its client
     MIN_REUSE = 64  # prompt tokens a card must already hold to win the request over an empty / idle one
     _tl = threading.local()  # the request thread's engine (and its prompt's thinking flag)
 
@@ -1132,15 +1133,18 @@ class Server:
             mx.queue_leave(time.time() - arrived)
             yield
 
-    def acquire_card(self, toks):
+    def acquire_card(self, toks, gone=None):
         """A free card for a prompt (waits while every card that fits it is busy): the one holding most of it (live or
         stashed, at least MIN_REUSE tokens), else an empty one, else the least recently used. The cards listed first
-        go first on ties (list the main card first)."""
+        go first on ties (list the main card first). None when the client left during the wait (gone()): no card is
+        taken, as the whole prompt would be read before generation notices."""
         n = len(self.engines)
         fits = [i for i in range(n) if len(toks) < self.engines[i].n_ctx] or list(range(n))
         with self.pool:
             while all(self.busy[i] for i in fits):
-                self.pool.wait()
+                self.pool.wait(None if gone is None else self.GONE_POLL)
+                if gone is not None and gone():
+                    return None
             free = [i for i in fits if not self.busy[i]]
             reuse = {i: prompt_reuse(self.engines[i], toks) for i in free}
             best = max(free, key=lambda i: (reuse[i], -i))
@@ -1188,10 +1192,14 @@ class Server:
         if mx is not None:
             mx.queue_enter()
         try:
-            card = self.acquire_card(toks)
+            card = self.acquire_card(toks, gone)
         finally:
             if mx is not None:
                 mx.queue_leave(time.time() - arrived)
+        if card is None:  # nothing ran: only the cancelled request is counted
+            if mx is not None:
+                mx.inc("requests_total", finish="cancelled")
+            return {"finish": "cancelled", "tool_calls": [], "timing": None}
         self._tl.eng = self.engines[card]
         try:
             return self._generate(body, emit, gone, arrived, toks, thinking)

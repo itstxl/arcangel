@@ -904,3 +904,58 @@ def test_cards_run_requests_side_by_side_with_their_own_answers():
     assert sorted(tuple(e.committed_hist) for e in engines) == sorted(tuple(h) for h in serial)
     assert peak[0] == 2  # both cards were generating at the same time
     assert not any(s.busy) and s.stats["requests"] == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_request_waiting_for_a_card_gives_up_when_its_client_leaves(stream):
+    """All cards busy: a client that hangs up leaves the queue without ever getting a card; one that stays is served
+    once a card is free."""
+    import json
+    import socket
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    engines = [MockEngine(400, 512, lambda seq: 6) for _ in range(2)]
+    tok = StubTokenizer({}, make_specials())
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=[1, 2, 3, 4])
+    s = make_pool_server(engines, tok, max_tokens=5)
+    s.version, s.metrics, s.GONE_POLL = "9.9.9", srv.Metrics(), 0.02
+    s.args.name = "test-model"
+    s.busy = [True, True]
+
+    def until(cond):
+        end = time.time() + 5
+        while not cond():
+            assert time.time() < end, "timed out"
+            time.sleep(0.01)
+
+    def post(httpd):
+        c = socket.create_connection(httpd.server_address, timeout=5)
+        data = json.dumps({"messages": [], "temperature": 0.0, "stream": stream}).encode()
+        c.sendall(b"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+        return c
+
+    cancelled = lambda: parse_metrics(s.metrics.render()).get('arcangel_requests_total{finish="cancelled"}', 0)
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            leaves, stays = post(httpd), post(httpd)
+            until(lambda: s.metrics.waiting == 2)
+            leaves.close()
+            until(lambda: s.metrics.waiting == 1)  # with both cards still busy
+            until(lambda: cancelled() == 1)
+            time.sleep(5 * s.GONE_POLL)
+            assert s.metrics.waiting == 1 and s.busy == [True, True]  # the connected client still waits
+            s.release_card(1)
+            with stays, stays.makefile("rb") as f:
+                reply = f.read()
+            assert b" 200 " in reply.split(b"\r\n", 1)[0] and b'"finish_reason": "stop"' in reply
+            until(lambda: s.busy == [True, False])
+            assert cancelled() == 1 and s.stats["requests"] == 1
+            assert not engines[0].tokens and engines[1].tokens
+        finally:
+            s.release_card(0)
+            s.release_card(1)
+            httpd.shutdown()
+            worker.join()
