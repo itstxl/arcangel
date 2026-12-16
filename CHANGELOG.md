@@ -39,7 +39,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   each copy shares, and the live conversation always shared the most, though its state cannot be rewound. The RAM
   stash now keeps up to six copies (was three; `ARCANGEL_STASH_RAM_GB` still caps it) and, when full, drops a
   conversation's copies older than its last two first. The session cache keeps the states of a conversation's last
-  two saves (~65 MB more each). New metric
+  two saves (~65 MB more each), and no longer writes a whole second copy (~2 GB at 160k tokens) when an agent forks a
+  conversation for one reply. New metric
   `prompt_reread_tokens_total`; `stash_drops_total` has `reason="outdated"`.
 - **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
   many seconds without a chat completion the engines close, giving the card's VRAM (and pinned host RAM) back. The
