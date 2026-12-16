@@ -36,8 +36,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   drops by reason, restore time) and the session cache's saves, loads, misses, evictions and errors.
 - **A long prompt whose last part changed no longer reads everything again** when an older stash or the session cache
   holds a copy that ends before the change (a 160k-token conversation: ~165 s). The server compared how many tokens
-  each copy shares, and the live conversation always shared the most, though its state cannot be rewound. When the
-  stashes are full, outdated copies of a conversation now go before other conversations. New metric
+  each copy shares, and the live conversation always shared the most, though its state cannot be rewound. The RAM
+  stash now keeps up to six copies (was three; `ARCANGEL_STASH_RAM_GB` still caps it) and, when full, drops a
+  conversation's copies older than its last two first. The session cache keeps the states of a conversation's last
+  two saves (~65 MB more each). New metric
   `prompt_reread_tokens_total`; `stash_drops_total` has `reason="outdated"`.
 - **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
   many seconds without a chat completion the engines close, giving the card's VRAM (and pinned host RAM) back. The
