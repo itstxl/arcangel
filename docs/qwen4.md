@@ -86,6 +86,27 @@ The device-managed cache works from 16 slots (misses beyond the free slots read 
 UD-Q4_K_XL formats: experts Q4_K / Q5_K (gate, up), Q5_K / Q6_K (down), read raw from pinned memory; dense Q8_0
 (Q8_0R), shared expert Q8_0, MTP block Q5_K, head Q6_K (Q6_KP).
 
+## CPU experts (the hot-expert cache's misses)
+
+The experts a pass misses in the VRAM cache are computed by the CPU from the pinned host copies
+(`src/qwen4_cpu.cpp`), int8 activations as the GPU's. The start-up log says so, with the thread count and the
+instruction set: `qwen4: cache misses computed on the CPU (12 threads, AVX2)`; when the CPU does not compute them
+(`Q4_NO_CPU`, a CPU without AVX2 / FMA / F16C, other expert formats) it says why, and the GPU reads them over PCIe.
+
+- `Q4_CPU_THREADS=N`: threads (default: the physical cores, hardware threads / 2).
+- `Q4_NO_CPU=1`: the misses read by the GPU over PCIe instead.
+- `Q4_CPU_ISA=avx2|avx512` (experimental): the kernels' instruction set. By default AVX-512 (VNNI dot products, two
+  32-value blocks a 512-bit vector) on CPUs with AVX-512 F, BW, VL and VNNI (AMD Zen 4 / Zen 5, Intel Ice Lake,
+  Sapphire Rapids and later Xeons), AVX2 elsewhere. `avx512` on a CPU without it falls back to AVX2 with a log line.
+
+**AVX-512 needs testers.** The AVX-512 kernels were compiled and reviewed against the AVX2 ones, but not yet run: the
+machine they were written on has no AVX-512. If your CPU has AVX-512 VNNI, please open an issue with:
+
+1. the start-up log line (`qwen4: cache misses computed on the CPU (... AVX-512 VNNI)`);
+2. the output of `build/test-qwen4-cpu MODEL-00001-of-00002.gguf` (it checks every layer with each ISA the CPU has,
+   `[AVX2]` and `[AVX-512 VNNI]` lines);
+3. decode tok/s with `Q4_CPU_ISA=avx2` against the default, same prompt and settings (and your CPU, card, quant).
+
 ## Status (2026-12-05, overnight work)
 
 Engine (`src/qwen4.{h,cpp}`, separate from the Inkling engines; Inkling unchanged: test-forward MATCH, 84.5 tok/s):

@@ -16,6 +16,14 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Qwen4 CPU experts: AVX-512 VNNI kernels (experimental, untested on real AVX-512).** The CPU computes the
+  hot-expert cache's misses with AVX2 kernels only, which on AVX-512 CPUs leaves their VNNI dot products (unsigned x
+  signed bytes into int32 in one instruction) and 512-bit vectors unused. Each kernel (Q4_K / Q5_K / Q6_K, IQ3_XXS,
+  IQ3_S, IQ4_XS; the one- and two-row ones) now has an AVX-512 version taking two 32-value blocks a vector, chosen at
+  start-up on CPUs with AVX-512 F / BW / VL / VNNI (Zen 4 / 5, Ice Lake and later); the start-up log names the ISA
+  (`(12 threads, AVX-512 VNNI)`), `Q4_CPU_ISA=avx2|avx512` overrides it, and other CPUs run the AVX2 kernels as
+  before. `test-qwen4-cpu` checks every ISA the CPU has. These kernels are compiled and reviewed but have not yet run
+  on AVX-512 hardware: reports welcome, see [docs/qwen4.md](docs/qwen4.md#cpu-experts-the-hot-expert-caches-misses).
 - **Qwen4 UD-Q2_K_XL: the CPU computes the hot-expert cache's misses.** Its gate and up experts are IQ3_XXS, which
   the CPU kernels did not read, so every expert missing from the VRAM cache was read by the GPU over PCIe. The CPU
   now reads IQ3_XXS too (IQ3_S and IQ4_XS down were added in #18). When the CPU still does not compute the misses
