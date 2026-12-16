@@ -1,7 +1,8 @@
 // Qwen4: the routed experts a decode / check pass misses in the GPU's hot-expert cache, computed on the CPU from the
 // pinned host copies (the CPU reads system RAM ~3x faster than the GPU over PCIe). Formats: the repacked K-quant
 // expert layouts (Q4_KE / Q5_KE gate-up, Q4_KE / Q5_KE / Q6_KE down) and the IQ ones (IQ3_XXSR, IQ3_SR, IQ4_XSR),
-// int8 activations as the GPU kernels use.
+// int8 activations as the GPU kernels use. AVX2 kernels, and AVX-512 VNNI ones chosen at run time where the CPU has
+// them.
 #pragma once
 
 #include <atomic>
@@ -32,6 +33,10 @@ public:
     // a scale per 256 values)
     void run(const Layer & L, int n, const int32_t * ids, const float * w, int ldw, int T, const float * x, float * y);
     int threads() const { return (int) workers_.size() + 1; }
+    // the kernels' instruction set: AVX-512 (F, BW, VL, VNNI) where the CPU has it, else AVX2; Q4_CPU_ISA=avx2|avx512
+    // overrides (avx512 on a CPU without it: AVX2, with a log line)
+    const char * isa() const { return v512_ ? "AVX-512 VNNI" : "AVX2"; }
+    static bool has_avx512();
 
 private:
     void parallel(int n, const std::function<void(int, int)> & fn);
@@ -44,6 +49,7 @@ private:
     std::atomic<uint32_t> gen_{0};
     std::atomic<bool> stop_{false};
     bool old_ = false;
+    bool v512_ = false;
     int mix_ = 0;  // Q4_CPU_OLD: the one-row kernels (A/B)
     std::vector<float> act_, xd_, ad_, xfs_, afs_, xds_, ads_;
     std::vector<int8_t> xq_, aq_;
