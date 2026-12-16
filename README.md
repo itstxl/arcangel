@@ -173,7 +173,7 @@ Level Zero, with kernels tuned to each model it runs:
   at load into GPU-friendly layouts.
 - **Prompt reading** on the XMX matrix units; **generation** as a recorded SYCL graph with int8 experts and
   attention; an 8- or 4-bit K/V cache.
-- **Expert offloading** with AVX2 CPU kernels beside the GPU and a VRAM cache of the most-used experts.
+- **Expert offloading** with AVX2 CPU kernels (AVX-VNNI / AVX-512 builds experimental, see [docs/usage.md](docs/usage.md#cpu-experts-offloading)) beside the GPU and a VRAM cache of the most-used experts.
 - **Speculative decoding** with batched verification, copy drafting and the DFlash2 draft model, sampling on
   the GPU.
 

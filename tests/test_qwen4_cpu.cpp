@@ -134,10 +134,12 @@ int main(int argc, char ** argv) {
         if (layers.empty())
             for (int i = 0; i < n_layer; ++i) layers.push_back(i);
 
-        // the ISAs: AVX2, AVX-512 if the CPU has it, the one Q4_CPU_ISA forces (a CpuMoe on an ISA the CPU lacks falls
-        // back to AVX2: tested once); a two-row and a one-row (Q4_CPU_OLD) CpuMoe each
-        std::vector<std::string> isas = {"avx2"};
-        if (qwen4::CpuMoe::has_avx512()) isas.push_back("avx512");
+        // the ISAs: each the CPU has (AVX2, AVX-VNNI, AVX-VNNI-INT8, AVX-512 VNNI) and the one Q4_CPU_ISA forces (on a CPU
+        // without it, CpuMoe takes the best ISA below it: said, and not tested twice); a two-row and a one-row
+        // (Q4_CPU_OLD) CpuMoe each
+        std::vector<std::string> isas;
+        for (int i = 0; i < CPU_ISA_COUNT; ++i)
+            if (cpu_has((CpuIsa) i)) isas.push_back(cpu_isa_key((CpuIsa) i));
         const char * forced = getenv("Q4_CPU_ISA");
         if (forced && *forced && std::find(isas.begin(), isas.end(), std::string(forced)) == isas.end()) isas.push_back(forced);
         struct Isa {
@@ -152,10 +154,11 @@ int main(int argc, char ** argv) {
             setenv("Q4_CPU_OLD", "1", 1);
             auto b = std::make_unique<qwen4::CpuMoe>(4);
             unsetenv("Q4_CPU_OLD");
-            bool dup = false;
-            for (auto & r : runs) dup |= r.name == a->isa();
-            if (dup) continue;
             const std::string nm = a->isa();
+            if (isa != cpu_isa_key(a->isa_kind())) std::printf("Q4_CPU_ISA=%s runs [%s]\n", isa.c_str(), nm.c_str());
+            bool dup = false;
+            for (auto & r : runs) dup |= r.name == nm;
+            if (dup) continue;
             runs.push_back({nm, std::move(a), std::move(b)});
         }
         if (forced) setenv("Q4_CPU_ISA", forced, 1);

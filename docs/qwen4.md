@@ -95,16 +95,29 @@ instruction set: `qwen4: cache misses computed on the CPU (12 threads, AVX2)`; w
 
 - `Q4_CPU_THREADS=N`: threads (default: the physical cores, hardware threads / 2).
 - `Q4_NO_CPU=1`: the misses read by the GPU over PCIe instead.
-- `Q4_CPU_ISA=avx2|avx512` (experimental): the kernels' instruction set. By default AVX-512 (VNNI dot products, two
-  32-value blocks a 512-bit vector) on CPUs with AVX-512 F, BW, VL and VNNI (AMD Zen 4 / Zen 5, Intel Ice Lake,
-  Sapphire Rapids and later Xeons), AVX2 elsewhere. `avx512` on a CPU without it falls back to AVX2 with a log line.
+- `Q4_CPU_ISA=avx2|avxvnni|avxvnniint8|avx512` (experimental): the kernels' instruction set. By default the best the
+  CPU has, in this order:
+  - `avx512`, AVX-512 VNNI: two 32-value blocks a 512-bit vector, `vpdpbusd` dot products; CPUs with AVX-512 F, BW,
+    VL and VNNI (AMD Zen 4 / Zen 5, Intel Ice Lake, Sapphire Rapids and later Xeons);
+  - `avxvnniint8`, AVX-VNNI-INT8: the AVX2 kernels with `vpdpbssd` (signed x signed) for IQ3_XXS / IQ3_S / IQ4_XS,
+    no sign trick on each token's activations (Intel Arrow Lake, Lunar Lake and later);
+  - `avxvnni`, AVX-VNNI: the AVX2 kernels with the 256-bit `vpdpbusd` for IQ3_XXS / IQ3_S / IQ4_XS (Intel Alder Lake
+    and later, AMD Zen 5);
+  - `avx2`: everything else.
 
-**AVX-512 needs testers.** The AVX-512 kernels were compiled and reviewed against the AVX2 ones, but not yet run: the
-machine they were written on has no AVX-512. If your CPU has AVX-512 VNNI, please open an issue with:
+  The K-quant kernels (Q4_K / Q5_K / Q6_K) are the same in the three 256-bit sets: their block scale needs the int16
+  multiply-add anyway, so `vpdpbusd` would save nothing there. An ISA the CPU lacks falls back to the best it has below
+  that one, with a log line. The integer sums are the AVX2 ones in every set, so the outputs differ only in float
+  summation order.
 
-1. the start-up log line (`qwen4: cache misses computed on the CPU (... AVX-512 VNNI)`);
-2. the output of `build/test-qwen4-cpu MODEL-00001-of-00002.gguf` (it checks every layer with each ISA the CPU has,
-   `[AVX2]` and `[AVX-512 VNNI]` lines);
+**AVX-VNNI, AVX-VNNI-INT8 and AVX-512 need testers.** These kernels are experimental. They were checked under Intel
+SDE (emulated Alder Lake, Arrow Lake and Sapphire Rapids), where every layer matches the AVX2 results, but their speed
+has not been measured on real hardware: the machine they were written on (Zen 2) has none of these instruction sets.
+If your CPU has one, please open an issue with:
+
+1. the start-up log line (`qwen4: cache misses computed on the CPU (... AVX-VNNI)`, or `AVX-VNNI-INT8`, `AVX-512 VNNI`);
+2. the output of `build/test-qwen4-cpu MODEL-00001-of-00002.gguf` (it checks every layer with each ISA the CPU has:
+   `[AVX2]`, `[AVX-VNNI]`, ... lines);
 3. decode tok/s with `Q4_CPU_ISA=avx2` against the default, same prompt and settings (and your CPU, card, quant).
 
 ## Status (2026-12-05, overnight work)
