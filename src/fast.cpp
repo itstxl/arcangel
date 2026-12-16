@@ -1566,8 +1566,8 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
             }
             refresh_cache();
         }
-        std::fprintf(stderr, "offload: %d layers' experts on the CPU (%d threads), hot-expert cache %d of %d experts per layer (%zu MiB VRAM)\n",
-                     cpu_expert_layers(), cpu_->threads(), cache_slots_, h.n_expert, (size_t) cache_slots_ * per_slot >> 20);
+        std::fprintf(stderr, "offload: %d layers' experts on the CPU (%d threads, %s), hot-expert cache %d of %d experts per layer (%zu MiB VRAM)\n",
+                     cpu_expert_layers(), cpu_->threads(), cpu_->isa(), cache_slots_, h.n_expert, (size_t) cache_slots_ * per_slot >> 20);
     }
     if (mp.ts) {
         // the largest visit-major group whose scratch fits in the cache's VRAM, used there while a prompt is read
