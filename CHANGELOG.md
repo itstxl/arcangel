@@ -30,6 +30,17 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   (other formats, `Q4_NO_CPU`, a CPU without AVX2 / FMA / F16C) the start-up log says why. `test-qwen4-cpu` checks
   the CPU kernels against the file's weights. Arc Pro B50, 256k context, 8-bit K/V (165 of 256 experts cached): 500
   tokens after an 80k-90k prompt at 67-71 tok/s, against 65-70 with the misses read over PCIe.
+- **Inkling expert offloading with UD-Q2_K_XL: the CPU computes the offloaded experts.** The CPU kernels read none of
+  UD-Q2_K_XL's expert formats, so every offloaded layer was read by the GPU over PCIe on every token, without the
+  hot-expert cache. They now read Q2_0, IQ2_S, IQ2_XXS, IQ2_XS and IQ1_S too, decoded in AVX2 registers: on an Arc
+  Pro B50 with `INK_OFFLOAD=once` and a B580-sized expert cache, 67-73 tok/s on new code (32-38 over PCIe), 98 on a
+  file rewrite (64-65), 57-62 on short answers (35-36).
+  Offloaded layers the CPU still cannot compute are named in the log. `test-cpu-experts` checks the CPU's output
+  against the weights decoded from the file. Note: UD-Q2_K_XL can fail `bench/longctx.py multi` (60k tokens), with
+  or without offloading and on either card: at greedy decoding its reasoning can turn to reciting the filler and
+  never answer. Which runs fall into it is decided by near ties (top-two gaps under 0.1 logits) and small run-to-run
+  differences; it is the model's behaviour, not a wrong result (replaying a failing run's tokens through plain
+  decoding differs only at near ties, and a B50 without offload recites the same way once on that path).
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500

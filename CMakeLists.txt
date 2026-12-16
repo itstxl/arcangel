@@ -156,6 +156,8 @@ target_link_libraries(bench-spec PRIVATE inkcore)
 
 add_executable(bench-cpu-experts tests/bench_cpu_experts.cpp)
 target_link_libraries(bench-cpu-experts PRIVATE inkcore)
+add_executable(test-cpu-experts tests/test_cpu_experts.cpp)
+target_link_libraries(test-cpu-experts PRIVATE inkcore)
 
 add_executable(bench-decode tools/bench_decode.cpp)
 target_link_libraries(bench-decode PRIVATE inkcore)
