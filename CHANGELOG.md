@@ -42,6 +42,11 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   two saves (~65 MB more each), and no longer writes a whole second copy (~2 GB at 160k tokens) when an agent forks a
   conversation for one reply. New metric
   `prompt_reread_tokens_total`; `stash_drops_total` has `reason="outdated"`.
+- **Qwen4: a stashed conversation keeps the reply written after its prompt.** Switching away kept the conversation
+  only up to its last prompt's end, so the next turn read the model's own reply again (agents taking turns on a card:
+  ~10 s after a 9,236-token reply). A stash now holds the conversation up to the reply's end, with the state at the
+  prompt's end beside it for a reply that comes back changed. Replies under 128 tokens are still left out; a kept one
+  costs its tokens and ~65 MB for the second state, both counted in `ARCANGEL_STASH_RAM_GB`.
 - **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
   many seconds without a chat completion the engines close, giving the card's VRAM (and pinned host RAM) back. The
   next chat completion loads the model again first (a 503 if it cannot). `/health`, `/stats`, `/metrics`,
