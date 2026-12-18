@@ -77,9 +77,14 @@ Schedule make_schedule(const Hparams & h);  // n_pass < the model's: an early ex
 // Tensor parallel (docs/tensor_parallel.md): shard `index` of `count` holds query heads, KV heads and expert widths
 // [index * n / count, (index + 1) * n / count) and the input columns of wo and the expert downs that go with them;
 // everything else is replicated. count = 1: the whole model.
+// ff_n > 0: this shard's expert width is [ff0, ff0 + ff_n) instead of an even share (an uneven split, e.g. more of the
+// experts on the card with more free VRAM). The heads still split evenly.
 struct Shard {
     int index = 0, count = 1;
+    int ff0 = 0, ff_n = 0;
     bool on() const { return count > 1; }
+    int ff_first(int n_ff) const { return ff_n > 0 ? ff0 : index * (n_ff / count); }
+    int ff_count(int n_ff) const { return ff_n > 0 ? ff_n : n_ff / count; }
 };
 
 // The part of a tensor a shard holds, as a new tensor whose data is `buf` (empty: the tensor is replicated and
@@ -88,6 +93,14 @@ struct Shard {
 GgufTensor shard_tensor(const GgufTensor & t, const Hparams & full, Shard s, std::vector<uint8_t> & buf);
 
 uint64_t vram_margin_bytes();  // the safety margin every VRAM plan keeps free (model.cpp)
+
+// The model's hyperparameters from its GGUF header (unsliced).
+Hparams read_hparams(const GgufFile & f);
+// The weight bytes a shard puts in VRAM (no expert offloading), as Model would load them: for choosing a split.
+uint64_t shard_weight_bytes(const GgufFile & f, const Hparams & full, Shard s);
+// The step an uneven expert split moves in (columns of the expert width): every expert down's block and what the
+// expert kernels need of a shard's width (a multiple of 64).
+int expert_split_unit(const GgufFile & f, const Hparams & full);
 
 // One tensor to the device (host = pinned host memory), repacked into its kernel layout when `repack` (quant.h R
 // formats; lossless). Used by other models' loaders (qwen4.cpp); counts the bytes into `total`.

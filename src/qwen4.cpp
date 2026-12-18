@@ -7848,8 +7848,8 @@ void Engine::fused_alloc() {
                     const Layer & L = m_.layers[il];
                     if (L.gate_exps.ktype != L.up_exps.ktype || !CpuMoe::supports(L.gate_exps.ktype, L.down_exps.ktype))
                         why = "no CPU kernel for layer " + std::to_string(il) + "'s expert formats (gate " + name(L.gate_exps.type) + ", up " +
-                              name(L.up_exps.type) + ", down " + name(L.down_exps.type) + "; the CPU reads Q4_K / Q5_K gate-up and " +
-                              "Q4_K / Q5_K / Q6_K down)";
+                              name(L.up_exps.type) + ", down " + name(L.down_exps.type) + "; the CPU reads Q4_K, Q5_K, Q6_K, " +
+                              "IQ4_XS, IQ3_S and IQ3_XXS experts)";
                 }
             }
             std::fprintf(stderr, "qwen4: cache misses read by the GPU from system RAM over PCIe, not computed on the CPU: %s\n", why.c_str());

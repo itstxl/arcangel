@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 
 namespace ink {
@@ -386,7 +387,10 @@ SlicePlan slice_plan(const GgufTensor & t, const Hparams & h, Shard s) {
         if (n % s.count) throw std::runtime_error(std::string("tensor parallel: ") + what + " does not split " + std::to_string(s.count) + " ways");
         return n / s.count;
     };
-    const int qh = part(h.n_head, "the query heads"), kh = part(h.n_head_kv, "the KV heads"), fh = part(h.n_ff, "the expert width");
+    const int qh = part(h.n_head, "the query heads"), kh = part(h.n_head_kv, "the KV heads");
+    if (s.ff_n <= 0) part(h.n_ff, "the expert width");
+    const int f0 = s.ff_first(h.n_ff), fh = s.ff_count(h.n_ff);  // this shard's expert width (even, or ff0 / ff_n)
+    if (f0 < 0 || fh <= 0 || f0 + fh > h.n_ff) throw std::runtime_error("tensor parallel: bad expert split");
     const int HDim = h.head_dim;
     auto rows = [&](int64_t per) {
         p.kind = SlicePlan::ROWS;
@@ -399,25 +403,26 @@ SlicePlan slice_plan(const GgufTensor & t, const Hparams & h, Shard s) {
     else if (b == "attn_k_conv_proj.weight" || b == "attn_v_conv_proj.weight") rows((int64_t) kh * h.n_conv);
     else if (b == "ffn_gate_up_exps.weight") {
         p.kind = SlicePlan::ROWS;
-        p.rows = {{(int64_t) s.index * fh, fh}, {(int64_t) h.n_ff + s.index * fh, fh}};  // gate rows, then up rows
+        p.rows = {{(int64_t) f0, fh}, {(int64_t) h.n_ff + f0, fh}};  // gate rows, then up rows
     } else if (b == "attn_output.weight") {
         p.kind = SlicePlan::COLS;
         p.c0 = (int64_t) s.index * qh * HDim;
         p.nc = (int64_t) qh * HDim;
     } else if (b == "ffn_down_exps.weight") {
         p.kind = SlicePlan::COLS;
-        p.c0 = (int64_t) s.index * fh;
+        p.c0 = f0;
         p.nc = fh;
     }
+    const bool expert = b == "ffn_gate_up_exps.weight" || b == "ffn_down_exps.weight";  // full size: 2 n_ff rows / n_ff columns
     if (p.kind == SlicePlan::ROWS) {
         int64_t n = 0;
         for (auto & r : p.rows) n += r.second;
-        if (n * s.count != t.ne[1]) throw std::runtime_error("tensor parallel: unexpected shape of " + t.name);
+        if (expert ? t.ne[1] != 2 * (int64_t) h.n_ff : n * s.count != t.ne[1]) throw std::runtime_error("tensor parallel: unexpected shape of " + t.name);
     }
     if (p.kind == SlicePlan::COLS) {
         const TypeInfo * ti = type_info(t.type);
         if (!ti) throw std::runtime_error("tensor parallel: unknown format of " + t.name);
-        if (p.nc * s.count != t.ne[0]) throw std::runtime_error("tensor parallel: unexpected shape of " + t.name);
+        if (expert ? t.ne[0] != h.n_ff : p.nc * s.count != t.ne[0]) throw std::runtime_error("tensor parallel: unexpected shape of " + t.name);
         if (p.c0 % ti->block_elems || p.nc % ti->block_elems)
             throw std::runtime_error("tensor parallel: " + t.name + " (" + ti->name + ", blocks of " + std::to_string(ti->block_elems) +
                                      ") cannot be split at column " + std::to_string(p.nc));
@@ -435,7 +440,14 @@ uint64_t row_bytes_of(const GgufTensor & t) {
 uint64_t shard_bytes(const GgufTensor & t, const Hparams & h, Shard s) {
     const SlicePlan p = slice_plan(t, h, s);
     if (p.kind == SlicePlan::NONE) return t.n_bytes;
-    return t.n_bytes / s.count;  // every slice is an equal share of rows or of every row's blocks
+    const int64_t nmat = t.ne[2] * t.ne[3];
+    if (p.kind == SlicePlan::ROWS) {
+        int64_t nr = 0;
+        for (auto & r : p.rows) nr += r.second;
+        return (uint64_t) (nmat * nr) * row_bytes_of(t);
+    }
+    const TypeInfo * ti = type_info(t.type);
+    return (uint64_t) (t.ne[1] * nmat) * (uint64_t) (p.nc / ti->block_elems) * ti->block_bytes;
 }
 }  // namespace
 
@@ -481,6 +493,27 @@ GgufTensor shard_tensor(const GgufTensor & t, const Hparams & h, Shard s, std::v
 // graphs, library workspaces: ~200 MB measured on a B580) and the desktop's swings (~+-80 MB between runs). 384 MB; was
 // 512 for the engine and again 512 for the drafter on top (B580, 96k: a server run's lowest free VRAM was 453 MB).
 // INK_MARGIN_MB overrides it.
+uint64_t shard_weight_bytes(const GgufFile & f, const Hparams & full, Shard s) {
+    uint64_t b = 0;
+    for (const auto & t : f.tensors()) {
+        if (s.index > 0 && t.name == "output.weight") continue;  // the LM head lives on shard 0
+        b += s.on() ? shard_bytes(t, full, s) : t.n_bytes;
+    }
+    return b;
+}
+
+int expert_split_unit(const GgufFile & f, const Hparams & full) {
+    (void) full;
+    int u = 64;  // the expert kernels: a shard's width / 4 (fused gate-up rows) in whole work-groups of 16 rows
+    for (const auto & t : f.tensors()) {
+        if (t.name.rfind("blk.", 0) != 0 || t.name.find("ffn_down_exps.weight") == std::string::npos) continue;
+        const TypeInfo * ti = type_info(t.type);
+        if (!ti) throw std::runtime_error("unknown format of " + t.name);
+        u = std::lcm(u, (int) ti->block_elems);
+    }
+    return u;
+}
+
 uint64_t vram_margin_bytes() {
     static const uint64_t m = (uint64_t) (getenv("INK_MARGIN_MB") ? std::max(0, atoi(getenv("INK_MARGIN_MB"))) : 384) << 20;
     return m;
@@ -498,7 +531,8 @@ void Model::check_fits(sycl::queue & q, uint64_t need, const std::string & what)
     }
 }
 
-Model::Model(sycl::queue & q, const GgufFile & f, bool repack, Shard sh) : shard(sh), q_(q) {
+Hparams read_hparams(const GgufFile & f) {
+    Hparams hp;
     const std::string a = f.get("general.architecture").s + ".";
     auto gi = [&](const std::string & k) { return (int) f.get(a + k).as_int(); };
     auto gf = [&](const std::string & k) { return (float) f.get(a + k).as_float(); };
@@ -534,14 +568,19 @@ Model::Model(sycl::queue & q, const GgufFile & f, bool repack, Shard sh) : shard
     for (const auto & v : f.get(a + "attention.sliding_window_pattern").arr) hp.is_swa.push_back(v.b);
     if (hp.n_conv != 4) throw std::runtime_error("engine assumes 4 convolution taps");
     if (hp.head_dim != 128) throw std::runtime_error("engine assumes head dim 128");
+    return hp;
+}
+
+Model::Model(sycl::queue & q, const GgufFile & f, bool repack, Shard sh) : shard(sh), q_(q) {
+    hp = read_hparams(f);
     full = hp;
     if (shard.on()) {
         if (shard.index < 0 || shard.index >= shard.count) throw std::runtime_error("tensor parallel: bad shard index");
-        if (hp.n_head % shard.count || hp.n_head_kv % shard.count || hp.n_ff % shard.count)
+        if (hp.n_head % shard.count || hp.n_head_kv % shard.count || (shard.ff_n <= 0 && hp.n_ff % shard.count))
             throw std::runtime_error("tensor parallel: the model does not split " + std::to_string(shard.count) + " ways");
         hp.n_head /= shard.count;
         hp.n_head_kv /= shard.count;
-        hp.n_ff /= shard.count;
+        hp.n_ff = shard.ff_count(hp.n_ff);
         if (getenv("INK_OFFLOAD") && std::string(getenv("INK_OFFLOAD")) != "none" && *getenv("INK_OFFLOAD"))
             throw std::runtime_error("tensor parallel: expert offloading is not supported");
     }

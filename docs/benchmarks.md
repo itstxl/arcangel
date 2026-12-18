@@ -64,6 +64,52 @@ decode steps. Copy drafting and DFlash2 as in the full-VRAM setups, measured thr
 | New code (1,200 tokens) | 42.8 | 59.3 |
 | Rewriting a file (2,300 tokens) | 44.9 | 87.0 |
 
+On a B580 that also drives the desktop (~9.3 GiB free; Ryzen 9 3900X, 62 GB of DDR4), layers 0-8 and 16-23
+offloaded (17 layers' experts on the CPU, 5 cached experts a layer), copy drafting + DFlash2, temperature 1, measured
+2026-12-15 on nightly `2b55af5`: new code 38-40 tok/s, a file rewrite 54-55, short prose 36-38; new code after 4k / 30k
+/ 90k of source files 31-33 / 34-39 / 30-32 tok/s; prompts read at 847-877 / 828-838 / 781 tok/s (90k in 115 s); the 4
+facts hidden in a 60k-token prompt all found.
+
+## Arc Pro B50 (16 GB)
+
+UD-Q2_K_XL, 96k context, 4-bit K/V cache, copy drafting + DFlash2 (the default setup), Ryzen 9 3900X with 62 GB of
+DDR4, through the server at temperature 1 (two seeds each), measured 2026-12-15 on nightly `2b55af5`:
+
+| Generation | ArcAngel |
+|---|---|
+| new code, short context (1,200 tokens) | **93-97 tok/s** |
+| rewriting a 150-line file (2,400 tokens) | **154-158** |
+| short prose answer | **85-88** |
+| new code after 4k of source files (500 tokens) | **60-72** |
+| after 30k | **57** |
+| after 90k | **45-47** |
+
+| Prompt reading | ArcAngel |
+|---|---|
+| 4k tokens | **1,117-1,165 tok/s** |
+| 30k | **1,139-1,146** |
+| 90k | **907** (99 s) |
+
+A repeated 87k-token conversation answers in 0.5-1.1 s (89 s the first time), and the 4 facts hidden in a 60k-token
+prompt are all found. Two users at once: 58 tok/s in total, four: 61.
+
+## Arc B580 + Arc Pro B50, two cards (experimental)
+
+`ARCANGEL_TP=2`, UD-Q2_K_XL split across both cards peer-to-peer (4.7 + 4.4 GiB of weights; the B580 also drives the
+desktop), the same settings, machine and nightly as the B50 above:
+
+| | Arc Pro B50 alone | B580 + B50 |
+|---|---|---|
+| New code (1,200 tokens) | 93-97 tok/s | **119-133** |
+| Rewriting a file | 154-158 | **228** |
+| Short prose | 85-88 | **110-124** |
+| New code after 4k / 30k / 90k | 60-72 / 57 / 45-47 | **79-84 / 75-86 / 60-72** |
+| Prompt reading 4k / 30k / 90k | 1,140 / 1,143 / 907 | **1,370 / 1,385 / 1,203** |
+
+On this pair the server could stall after a few dozen requests (a lost wakeup between the two cards, fixed by
+[#31](https://github.com/itstxl/arcangel/pull/31)). UD-Q4_K_XL does not fit half and half here (the B580's half needs
+more than the ~9.3 GiB the desktop leaves).
+
 ## Arc Pro B60 (24 GB)
 
 Reported by [@marcellbaan](https://github.com/marcellbaan) (Debian 13, through the Docker image):
@@ -117,6 +163,24 @@ Reported by [@alpha2beta](https://github.com/alpha2beta) (Core Ultra 7 258V, 32 
 
 On the slower integrated GPU the DSpark draft model pays off; on discrete cards copy drafting does.
 Details: [docs/arcangel_spec_decode.md](arcangel_spec_decode.md).
+
+## Qwen4-35B-A3B
+
+UD-Q2_K_XL, 96k context, 8-bit K/V cache, `--spec-copy`, Ryzen 9 3900X with 62 GB of DDR4, through the
+server at temperature 1 (two seeds each), measured 2026-12-15 on nightly `2b55af5`. The experts the card's VRAM does
+not hold are read from system RAM (the hot-expert cache: 88-93 of 256 a layer on the B580, 218-223 on the B50):
+
+| | Arc B580 (desktop on it) | Arc Pro B50 | B580 + B50, `ARCANGEL_TP=2` |
+|---|---|---|---|
+| New code (1,200 tokens) | 71-74 tok/s | 80 | **110-111** |
+| Rewriting a file | 89 | **122** | 149 |
+| Short prose | 62 | 72 | **94** |
+| New code after 4k / 30k / 90k | 66-68 / 56-65 / 62-65 | 74-77 / 71-72 / 62-75 | **92-93 / 87-91 / 86-91** |
+| Prompt reading 4k / 30k / 90k | 1,279-1,297 / 1,450-1,475 / 1,542-1,551 | 1,072-1,087 / 1,078-1,086 / 1,054-1,060 | 1,262-1,297 / 1,442-1,447 / 1,418-1,424 |
+| Two / four users at once (total) | 52 / 56 tok/s | 67 / 68 | 76 / 80 |
+
+The 4 facts hidden in a 60k-token prompt are found on every setup. A repeated 74k-token conversation answers in
+0.4-1.3 s (44-69 s the first time).
 
 ## Accuracy
 

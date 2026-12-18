@@ -4,14 +4,88 @@
 
 #include "device.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <string>
 #include <stdexcept>
 #include <type_traits>
 
 namespace ink {
+
+namespace {
+// The drafter (DFlash2) runs on the lead card only (shard 0), so the VRAM the server keeps free for it while the engine
+// sizes itself (INK_RESERVE_MB) is not needed on the other card: this hides the variable while shard 1 plans and loads.
+// (On a two-card B580 + B50 the reserve on shard 1 kept Inkling Q4 at 32k from fitting.) Not when both shards share
+// one card (test mode): the drafter then needs the room there too.
+class NoReserve {
+  public:
+    explicit NoReserve(bool on) {
+        const char * e = on ? getenv("INK_RESERVE_MB") : nullptr;
+        if (!e) return;
+        saved_ = e;
+        unsetenv("INK_RESERVE_MB");
+    }
+    ~NoReserve() {
+        if (saved_) setenv("INK_RESERVE_MB", saved_->c_str(), 1);
+    }
+    NoReserve(const NoReserve &) = delete;
+    NoReserve & operator=(const NoReserve &) = delete;
+
+  private:
+    std::optional<std::string> saved_;
+};
+
+// The expert width shard 0 takes (columns of n_ff; shard 1 takes the rest). ARCANGEL_TP_SPLIT=n sets it. Otherwise
+// an even split, unless that leaves one card of a mixed pair without room for its engine (KV cache, prompt buffers;
+// estimated) plus the safety margin and ~0.5 GiB of slack: then the experts move to the other card in steps of `unit`
+// columns, as few steps as make both fit, or the split with the most room on the tighter card if none does.
+// Moving experts to a card makes it do more of every token's work, so even stays the default: on a B580 + Arc Pro B50
+// the B580 (with the desktop on it) has the bandwidth but not the VRAM for Inkling UD-Q4_K_XL's half.
+int choose_split(const GgufFile & f, const Hparams & full, const sycl::device & d0, const sycl::device & d1, bool same,
+                 int n_ctx, int kv_bits) {
+    const int nff = full.n_ff;
+    const int unit = expert_split_unit(f, full);
+    if (const char * e = getenv("ARCANGEL_TP_SPLIT")) {
+        const int v = atoi(e);
+        if (v <= 0 || v >= nff || v % unit)
+            throw std::runtime_error("ARCANGEL_TP_SPLIT=" + std::string(e) + ": shard 0's expert width, a multiple of " + std::to_string(unit) +
+                                     " between 0 and " + std::to_string(nff) + " (exclusive)");
+        return v;
+    }
+    const int even = nff / 2;
+    if (same) return even;
+    const uint64_t fr[2] = {describe(d0).free_bytes, describe(d1).free_bytes};
+    if (!fr[0] || !fr[1]) return even;
+    const char * rv = getenv("INK_RESERVE_MB");  // the drafter's room, on shard 0 only
+    const int64_t reserve0 = (int64_t) (rv ? std::max(0, atoi(rv)) : 0) << 20;
+    // one shard's engine (Inkling, measured: 277 MiB at 32k, 565 at 98k with a 4-bit cache), the margin, and slack
+    const int64_t engine = (160ll << 20) + (int64_t) n_ctx * (kv_bits == 8 ? 8900 : 4500) / 1024 * 1024;
+    const int64_t need = engine + (int64_t) vram_margin_bytes() + (512ll << 20);
+    auto room = [&](int ff0) {  // the room left on the tighter card after weights, drafter and engine
+        const int64_t r0 = (int64_t) fr[0] - (int64_t) shard_weight_bytes(f, full, Shard{0, 2, 0, ff0}) - reserve0;
+        const int64_t r1 = (int64_t) fr[1] - (int64_t) shard_weight_bytes(f, full, Shard{1, 2, ff0, nff - ff0});
+        return std::min(r0, r1) - need;
+    };
+    if (room(even) >= 0) return even;
+    int best = even;
+    int64_t best_room = room(even);
+    for (int step = 1;; ++step) {  // nearest to even first, toward whichever side has more room
+        bool any = false;
+        for (int ff0 : {even + step * unit, even - step * unit}) {
+            if (ff0 <= 0 || ff0 >= nff || ff0 % unit) continue;
+            any = true;
+            const int64_t r = room(ff0);
+            if (r >= 0) return ff0;
+            if (r > best_room) best_room = r, best = ff0;
+        }
+        if (!any) break;
+    }
+    return best;
+}
+}  // namespace
 
 TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits, const std::vector<int> & devs,
                    bool use_graph) {
@@ -28,7 +102,13 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
     q_.push_back(make_queue_in(*ctx_, gpus[devs[1]]));
 
     // the weights, one shard at a time (shard 1's fit check then sees what shard 0 took on a shared card)
-    for (int i = 0; i < 2; ++i) model_[i] = std::make_unique<Model>(q_[i], f, true, Shard{i, 2});
+    const Hparams full = read_hparams(f);
+    const int ff0 = choose_split(f, full, gpus[devs[0]], gpus[devs[1]], same, n_ctx, kv_bits);
+    for (int i = 0; i < 2; ++i) {
+        NoReserve nr(i == 1 && !same);
+        const Shard sh = ff0 * 2 == full.n_ff ? Shard{i, 2} : i == 0 ? Shard{0, 2, 0, ff0} : Shard{1, 2, ff0, full.n_ff - ff0};
+        model_[i] = std::make_unique<Model>(q_[i], f, true, sh);
+    }
 
     // both shards must use the same prompt chunk (they exchange chunk by chunk): the largest that fits on both
     std::vector<int> chunks = prompt_chunk > 0 ? std::vector<int>{prompt_chunk} : auto_prompt_chunks(q_[0].get_device());
@@ -37,8 +117,9 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
         int best = chunks.back();
         double score = -1.0;
         for (int c : chunks) {
-            const double sc = std::min(FastEngine::prompt_score(FastEngine::plan_memory(*model_[0], n_ctx, c, kv_bits, f0), c),
-                                       FastEngine::prompt_score(FastEngine::plan_memory(*model_[1], n_ctx, c, kv_bits, f1), c));
+            const double s0 = FastEngine::prompt_score(FastEngine::plan_memory(*model_[0], n_ctx, c, kv_bits, f0), c);
+            NoReserve nr(!same);
+            const double sc = std::min(s0, FastEngine::prompt_score(FastEngine::plan_memory(*model_[1], n_ctx, c, kv_bits, f1), c));
             if (sc > score) score = sc, best = c;
         }
         chunks.erase(std::remove(chunks.begin(), chunks.end(), best), chunks.end());
@@ -48,7 +129,10 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
         FastEngine::lib_required = false;
         try {
             eng_[0] = std::make_unique<FastEngine>(q_[0], *model_[0], n_ctx, false, chunks[k], kv_bits);
-            eng_[1] = std::make_unique<FastEngine>(q_[1], *model_[1], n_ctx, false, chunks[k], kv_bits);
+            {
+                NoReserve nr(!same);
+                eng_[1] = std::make_unique<FastEngine>(q_[1], *model_[1], n_ctx, false, chunks[k], kv_bits);
+            }
             FastEngine::lib_required = false;
             break;
         } catch (const std::exception &) {
@@ -131,10 +215,10 @@ TpEngine::~TpEngine() {
 std::string TpEngine::describe() const {
     char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "tensor parallel (EXPERIMENTAL): 2 shards, exchanges %s, %s; weights %.0f + %.0f MiB, prompt chunk %d",
+                  "tensor parallel (EXPERIMENTAL): 2 shards, exchanges %s, %s; weights %.0f + %.0f MiB, expert width %d + %d, prompt chunk %d",
                   link_.p2p ? "peer-to-peer" : "through host memory",
                   devs_.size() == 1 ? "both on one card (test mode)" : "two cards", model_[0]->weight_bytes / 1048576.0,
-                  model_[1]->weight_bytes / 1048576.0, eng_[0]->prefill_chunk());
+                  model_[1]->weight_bytes / 1048576.0, model_[0]->hp.n_ff, model_[1]->hp.n_ff, eng_[0]->prefill_chunk());
     return buf;
 }
 
