@@ -5265,7 +5265,6 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
         static const bool regs_s = !getenv("Q4_IDX_NOREG");
         const bool regs = regs_s;
         q_.submit([&](sycl::handler & cgh) {
-            sycl::local_accessor<int, 1> ctr(2, cgh);
             cgh.parallel_for(sycl::nd_range<1>((size_t) nq * SW, SW), [=](sycl::nd_item<1> it) {
                 const auto grp = it.get_group();
                 const int tq = (int) it.get_group(0), l = (int) it.get_local_id(0), t = g0 + tq, p = pos0 + t;
@@ -5305,30 +5304,40 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
                     }
                     thr = lo;
                 }
-                if (l == 0) {
-                    ctr[0] = 0;
-                    ctr[1] = 0;
-                }
-                sycl::group_barrier(grp);
                 int gt = 0;
                 if (nv > topb)
                     for (int b = l; b < nv; b += SW) gt += sycl::bit_cast<uint32_t>(s[b]) > thr;
                 gt = sycl::reduce_over_group(grp, gt, sycl::plus<int>());
-                sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space> a0(ctr[0]), a1(ctr[1]);
-                for (int b = l; b < nv; b += SW) {
+                // the kept blocks in index order, the ties at the threshold lowest index first: each work-item a
+                // contiguous range of blocks, its place in the list from prefix sums over the work-group (atomic
+                // counters made the tied blocks chosen and the list's order, so the attention's summation order,
+                // differ from run to run: ~0.1 mean KL between two runs over 96 decode steps at 6k)
+                const int need = take - gt;  // ties kept (nv > topb)
+                const int C = (nv + SW - 1) / SW, b0 = sycl::min(nv, l * C), b1 = sycl::min(nv, b0 + C);
+                int kc = 0, tc = 0;
+                if (nv > topb)
+                    for (int b = b0; b < b1; ++b) {
+                        const uint32_t u = sycl::bit_cast<uint32_t>(s[b]);
+                        kc += u > thr;
+                        tc += u == thr;
+                    }
+                else kc = b1 - b0;
+                const int ke = sycl::exclusive_scan_over_group(grp, kc, sycl::plus<int>());
+                const int te = sycl::exclusive_scan_over_group(grp, tc, sycl::plus<int>());
+                const int nties = sycl::reduce_over_group(grp, tc, sycl::plus<int>());
+                const int nb = nv > topb ? gt + sycl::min(nties, need) : nv;
+                int slot = ke + sycl::min(te, need), tr = te;
+                for (int b = b0; b < b1; ++b) {
                     bool keep = nv <= topb;
                     if (!keep) {
                         const uint32_t u = sycl::bit_cast<uint32_t>(s[b]);
-                        if (u > thr) keep = true;
-                        else if (u == thr) keep = a1.fetch_add(1) < take - gt;
+                        keep = u > thr || (u == thr && tr++ < need);
                     }
                     if (keep) {
-                        const int slot = a0.fetch_add(1);
                         for (int j = 0; j < P; ++j) out[slot * P + j] = b * P + j;
+                        ++slot;
                     }
                 }
-                sycl::group_barrier(grp);
-                const int nb = ctr[0];
                 const int tail0 = nv * P;
                 for (int j = l; j < p + 1 - tail0; j += SW) out[nb * P + j] = tail0 + j;
                 if (l == 0) seln[t] = nb * P + (p + 1 - tail0);
