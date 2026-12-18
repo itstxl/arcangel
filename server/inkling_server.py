@@ -10,6 +10,7 @@ request that extends it only processes the new tokens. When a request diverges f
 at the end of the last prompt and continues from there.
 """
 import argparse
+import contextlib
 import subprocess
 import ctypes
 import hashlib
@@ -101,13 +102,49 @@ class Engine:
         L.ink_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.ink_stash.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         L.ink_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        if dflash2_dir:  # the drafter's needs while the engine plans (265 MiB of weights, 91 MiB of state, ~57 MiB of the
-            os.environ["INK_RESERVE_MB"] = "420"  # engine's tap buffers); the safety margin is the engine's (vram_margin_bytes)
-        self.h = L.ink_open(model.encode(), n_ctx, chunk, kv_bits)
-        os.environ.pop("INK_RESERVE_MB", None)
-        if not self.h:
-            raise RuntimeError("engine: " + L.ink_error().decode())
+        L.ink_close.argtypes = [ctypes.c_void_p]
+        L.ink_close.restype = None
+        if hasattr(L, "ink_free_mb"):
+            L.ink_free_mb.argtypes = [ctypes.c_void_p]
+            L.ink_free_mb.restype = ctypes.c_int
+        # what reopening needs after a sleep (release / attach)
+        self.model, self.chunk_arg, self.kv_bits = model, chunk, kv_bits
+        self.dspark_path, self.dflash2_dir = dspark_path, dflash2_dir
         self.n_ctx = n_ctx
+        # host RAM per stashed prompt token: 8 full-attention slots x K and V x 8 heads x 128 dims (+1 slot if dspark),
+        # plus the f16 scale per 32 values (the sliding-window slots add a fixed ~10-20 MB per stash)
+        n_full_stash = 8 + (1 if dspark_path else 0)
+        self.stash_bpt = n_full_stash * 2 * 1024 * (kv_bits / 8 + 2 / 32)
+        if stash_ram_gb is None:  # default: a quarter of the machine's RAM
+            try:
+                kb = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])
+                stash_ram_gb = kb / 2**20 / 4
+            except (OSError, StopIteration, ValueError):
+                stash_ram_gb = 4.0
+        self.stash_budget = stash_ram_gb * 2**30
+        self.h = None
+        self.attach(self.open_handle())
+
+    def open_handle(self):
+        """A new engine handle with this engine's settings (ink_open); raises with the engine's reason."""
+        L = self.lib
+        if self.dflash2_dir:  # the drafter's needs while the engine plans (265 MiB of weights, 91 MiB of state, ~57 MiB of
+            os.environ["INK_RESERVE_MB"] = "420"  # the engine's tap buffers); the safety margin is the engine's (vram_margin_bytes)
+        try:
+            h = L.ink_open(self.model.encode(), self.n_ctx, self.chunk_arg, self.kv_bits)
+        finally:
+            os.environ.pop("INK_RESERVE_MB", None)
+        if not h:
+            raise RuntimeError("engine: " + L.ink_error().decode())
+        return h
+
+    def attach(self, handle):
+        """Take an open handle (at start, or again after a sleep): its sizes, the drafters, an empty prompt cache."""
+        L = self.lib
+        f32p = ctypes.POINTER(ctypes.c_float)
+        i32p = ctypes.POINTER(ctypes.c_int32)
+        self.h = handle
+        dspark_path, dflash2_dir = self.dspark_path, self.dflash2_dir
         self.n_vocab = L.ink_n_vocab(self.h)
         # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling)
         self.arch = 0
@@ -155,26 +192,30 @@ class Engine:
                 self.has_dflash2 = True
                 self._d2tok = (ctypes.c_int32 * 7)()
         self.tokens = []  # what the engine has processed, in order
-        # host RAM per stashed prompt token: 8 full-attention slots x K and V x 8 heads x 128 dims (+1 slot if dspark),
-        # plus the f16 scale per 32 values (the sliding-window slots add a fixed ~10-20 MB per stash)
-        n_full_stash = 8 + (1 if self.has_dspark else 0)
-        self.stash_bpt = n_full_stash * 2 * 1024 * (kv_bits / 8 + 2 / 32)
+        self.stash, self.prompt_len, self.prompt_logits, self.stash_logits = None, 0, None, None
         # host RAM a stashed token takes, from the engine when it knows (Qwen4: K/V of its attention layers and the
-        # indexer's pooled keys, ~13.4 KB with 8-bit K/V); else the Inkling estimate above
+        # indexer's pooled keys, ~13.4 KB with 8-bit K/V); else the Inkling estimate (__init__)
         if hasattr(L, "ink_stash_bytes_per_token"):
             L.ink_stash_bytes_per_token.argtypes = [ctypes.c_void_p]
             L.ink_stash_bytes_per_token.restype = ctypes.c_longlong
             bpt = L.ink_stash_bytes_per_token(self.h)
             if bpt > 0:
                 self.stash_bpt = bpt
-        if stash_ram_gb is None:  # default: a quarter of the machine's RAM
-            try:
-                kb = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])
-                stash_ram_gb = kb / 2**20 / 4
-            except (OSError, StopIteration, ValueError):
-                stash_ram_gb = 4.0
-        self.stash_budget = stash_ram_gb * 2**30
         self.check(L.ink_save(self.h, self.SNAP_ZERO, 0))  # the empty state (zero convolution history)
+
+    def free_mb(self):
+        """Free VRAM on this engine's card now (MiB, other processes included); None if unknown or closed."""
+        if self.h is None or not hasattr(self.lib, "ink_free_mb"):
+            return None
+        return self.lib.ink_free_mb(self.h)
+
+    def release(self):
+        """Close the handle (ink_close: the model, K/V cache and drafters leave the card) and forget the prompt cache.
+        attach(open_handle()) brings it back."""
+        if self.h is not None:
+            self.lib.ink_close(self.h)
+            self.h = None
+        self.tokens, self.stash, self.prompt_len, self.prompt_logits, self.stash_logits = [], None, 0, None, None
 
     def check(self, rc):
         if rc < 0:
@@ -184,7 +225,7 @@ class Engine:
     def broken(self):
         """True once the engine reports it is permanently broken ("tensor parallel: a shard failed earlier;
         restart the engine" -- no retry heals it). Libraries without ink_alive are never "broken" (old behavior)."""
-        if not self.has_alive:
+        if not self.has_alive or self.h is None:
             return False
         try:
             return self.lib.ink_alive(self.h) <= 0
@@ -867,6 +908,9 @@ class Metrics:
         "spec_drafted_tokens_total": ("counter", "Speculative decoding: tokens drafted.", None),
         "spec_accepted_tokens_total": ("counter", "Speculative decoding: drafted tokens kept.", None),
         "http_requests_total": ("counter", "HTTP responses, by method, path and status code.", None),
+        "sleeps_total": ("counter", "Times the engine was closed after --sleep-idle-seconds without requests.", None),
+        "wakes_total": ("counter", "Times a request opened the engine again after a sleep.", None),
+        "wake_seconds": ("histogram", "Time to open the engine again after a sleep (part of that request's time to first token).", SECONDS),
         "queue_wait_seconds": ("histogram", "Time a chat completion waited for the engine (one request runs at a time).", SECONDS),
         "time_to_first_token_seconds": ("histogram", "From the request's arrival to its first generated token: queue wait plus prefill.", SECONDS),
         "prompt_seconds": ("histogram", "Prefill time per request.", SECONDS),
@@ -985,6 +1029,10 @@ class Metrics:
 # --------------------------------------------------------------------------------------------------
 # HTTP
 
+class EngineAsleep(RuntimeError):
+    """The engine slept and could not be opened again (e.g. another program took the card's memory meanwhile)."""
+
+
 class Server:
     qwen4 = False  # set by __init__ for a Qwen4 GGUF (tests build a Server without it)
     metrics = None  # set by __init__ (tests build a Server without it)
@@ -1051,6 +1099,99 @@ class Server:
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
         self.metrics = Metrics()
+        self.residency = threading.Condition()
+        self.last_active = time.time()
+
+    # --sleep-idle-seconds: after that long with no chat completion the engine closes (ink_close: the card's VRAM, and
+    # with offload the pinned host RAM, go back to the system); the next chat completion opens it again first. /health,
+    # /metrics, /stats, /v1/models and /tokenize neither wake the server nor count as activity.
+    asleep = False
+    active = 0  # chat completions inside resident() (queued ones included): the server never sleeps under them
+    residency = None  # the condition guarding asleep / active / last_active (None: tests building a bare Server)
+
+    @contextlib.contextmanager
+    def resident(self):
+        """The scope a chat completion needs the engine in: wakes it first if asleep (one load for every request
+        arriving meanwhile). Raises EngineAsleep if it cannot be opened again (the server stays asleep)."""
+        cond = self.residency
+        if cond is None:
+            yield
+            return
+        with cond:
+            self.active += 1
+            self.last_active = time.time()
+            if self.asleep:
+                try:
+                    self._wake()
+                except Exception as e:
+                    self.active -= 1
+                    raise EngineAsleep(f"the model could not be loaded again after sleeping: {e}") from e
+        try:
+            yield
+        finally:
+            with cond:
+                self.active -= 1
+                self.last_active = time.time()
+
+    def maybe_sleep(self, idle_s, now=None):
+        """Close the engine if no chat completion has run or waited for idle_s seconds. True if it slept now."""
+        cond = self.residency
+        if cond is None or idle_s <= 0:
+            return False
+        with cond:
+            now = time.time() if now is None else now
+            if self.asleep or self.active or now - self.last_active < idle_s:
+                return False
+            self._sleep(now - self.last_active)
+            return True
+
+    def _sleep(self, idle):
+        """Under residency: close the engine."""
+        before = self.eng.free_mb()
+        self.eng.release()
+        self.asleep = True
+        if self.metrics is not None:
+            self.metrics.inc("sleeps_total")
+        note = f" (card had {before} MiB free)" if before is not None else ""
+        print(f"sleep: idle {idle:.0f} s, engine closed{note}", flush=True)
+
+    def _wake(self):
+        """Under residency: open the engine again, as at start (the prompt cache starts empty)."""
+        t0 = time.time()
+        e = self.eng
+        h = e.open_handle()
+        try:
+            e.attach(h)
+        except Exception:
+            e.h = h
+            e.release()
+            raise
+        self.asleep = False
+        dt = time.time() - t0
+        if self.metrics is not None:
+            self.metrics.inc("wakes_total")
+            self.metrics.observe("wake_seconds", dt)
+        free = e.free_mb()
+        note = f", {free} MiB free on the card" if free is not None else ""
+        print(f"wake: engine ready in {dt:.1f} s{note}", flush=True)
+
+    def sleep_watchdog(self, idle_s):
+        """A daemon thread closing the engine after idle_s seconds without chat completions."""
+        tick = max(0.5, min(5.0, idle_s / 2))
+
+        def run():
+            while True:
+                time.sleep(tick)
+                try:
+                    self.maybe_sleep(idle_s)
+                except Exception as e:  # never let the thread die: the server keeps serving awake
+                    print(f"sleep: failed ({e}); staying awake", flush=True)
+                    with self.residency:
+                        self.last_active = time.time()
+
+        t = threading.Thread(target=run, name="sleep-watchdog", daemon=True)
+        t.start()
+        return t
 
     def exit_if_broken(self):
         """The engine declares itself permanently broken ("tensor parallel: a shard failed earlier; restart
@@ -1293,6 +1434,8 @@ def make_handler(server, metrics_only=False):
             (g + "context_used_tokens", "Tokens of the context the engine holds (the last conversation).", len(eng.tokens), {}),
             (g + "kv_cache_bits", "K/V cache precision.", server.args.kv_bits, {}),
             (g + "stashed_conversations", "Conversations stashed in host RAM for a later switch back.", len(getattr(eng, "stash", None) or []), {}),
+            (g + "sleeping", "1 while the engine is closed after --sleep-idle-seconds idle (the next chat completion "
+             "opens it again), else 0.", int(bool(getattr(server, "asleep", False))), {}),
             (g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
             ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {}),
         ]
@@ -1351,7 +1494,8 @@ def make_handler(server, metrics_only=False):
                 st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
                 st["gen_s"] = round(st["gen_s"], 3)
                 st.update(busy=server.lock.locked(), n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
-                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version)
+                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version,
+                          sleeping=bool(getattr(server, "asleep", False)))
                 return self._json(200, st)
             self._json(404, {"error": {"message": "not found"}})
 
@@ -1377,6 +1521,15 @@ def make_handler(server, metrics_only=False):
             created = int(time.time())
             stream = bool(body.get("stream"))
             arrived = time.time()
+            try:
+                with server.resident():  # wakes the engine first after a sleep
+                    self._chat(body, cid, created, stream, arrived)
+            except EngineAsleep as e:  # only resident() raises it, before anything was sent
+                print(f"wake: failed: {e}", flush=True)
+                mx.inc("requests_total", finish="error")
+                self._json(503, {"error": {"message": str(e), "type": "engine_asleep"}})
+
+        def _chat(self, body, cid, created, stream, arrived):
             res = None  # set once generate returns (it records its own metrics)
             mx.queue_enter()
             with server.lock:
@@ -1505,6 +1658,11 @@ def main():
     ap.add_argument("--no-spec-dflash2", action="store_true", help="do not use the DFlash2 drafter (overrides --spec-dflash2)")
     ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
+    ap.add_argument("--sleep-idle-seconds", type=float,
+                    default=float(os.environ.get("ARCANGEL_SLEEP_IDLE_SECONDS", "0") or 0),
+                    help="close the engine after this many seconds without chat completions, giving the card's VRAM "
+                         "(and pinned host RAM) back; the next chat completion loads the model again first. "
+                         "0: never (default: ARCANGEL_SLEEP_IDLE_SECONDS)")
     args = ap.parse_args()
     server = Server(args)
     class Quiet(ThreadingHTTPServer):
@@ -1520,6 +1678,9 @@ def main():
         mhttpd = Quiet((mhost, args.metrics_port), make_handler(server, metrics_only=True))
         threading.Thread(target=mhttpd.serve_forever, name="metrics", daemon=True).start()
         print(f"metrics on http://{mhost}:{args.metrics_port}/metrics", flush=True)
+    if args.sleep_idle_seconds > 0:
+        server.sleep_watchdog(args.sleep_idle_seconds)
+        print(f"sleep: the engine closes after {args.sleep_idle_seconds:g} s without requests", flush=True)
     httpd.serve_forever()
 
 

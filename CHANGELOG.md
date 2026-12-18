@@ -28,6 +28,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   (the prompt snapshot, at the prompt's end) did not keep them: after a reply longer than the ring, restoring the
   snapshot and continuing pooled that block from other tokens' keys, a slightly wrong key in the indexer's selection
   past 2k tokens. Snapshots now keep those up to 3 rows per attention layer.
+- **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
+  many seconds without a chat completion the engine closes, giving the card's VRAM (and pinned host RAM) back. The
+  next chat completion loads the model again first (a 503 if it cannot). `/health`, `/stats`, `/metrics`,
+  `/v1/models` and `/tokenize` answer without waking it. Off by default.
 - **Docker / installer: `tokenizers` pinned below 1.0.** tokenizers 1.0 dropped `Tokenizer.token_to_id`, which the
   server uses (Qwen4's stop token, the tool-call parser), so a freshly built image or install crashed at start-up
   (`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'token_to_id'`).
