@@ -1985,3 +1985,33 @@ def test_a_paused_prompt_waits_for_its_own_card():
     assert done == [("b", 0), ("a", 0)]
     assert e0.read == a and np.array_equal(e0.logits, _logits_after(a))
     assert s.fresh_waiting == 0
+
+
+def test_a_wait_is_logged_and_counted_by_what_it_waited_behind(capsys):
+    import threading
+    eng = MockEngine(400, 512, lambda seq: 6)
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(eng, tok, max_tokens=4)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=[1, 3, 10])
+    s.lock, s.stats_lock, s.metrics = threading.Lock(), threading.Lock(), srv.Metrics()
+    holding, release = threading.Event(), threading.Event()
+
+    def first():  # a request writing a reply holds the engine
+        with s.admit(s.metrics, time.time()):
+            eng.phase = "generate"
+            holding.set()
+            release.wait(10)
+
+    t = threading.Thread(target=first)
+    t.start()
+    holding.wait(10)
+    threading.Timer(1.2, release.set).start()
+    arrived = time.time()
+    with s.admit(s.metrics, arrived):
+        s.generate({"messages": [{"role": "user", "content": "hi"}]}, lambda k, v: None, arrived=arrived)
+    t.join(10)
+    out = capsys.readouterr().out
+    assert "waited 1." in out and "behind a reply" in out and "s on the card" in out
+    m = parse_metrics(s.metrics.render())
+    assert m['arcangel_queue_waits_total{behind="generate"}'] == 1
+    assert m['arcangel_card_seconds_count{waited="yes"}'] == 1
