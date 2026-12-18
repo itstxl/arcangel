@@ -30,11 +30,25 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_MMPROJ`, `ARCANGEL_IMAGE_MAX_TOKENS` | Qwen4: the image projector GGUF, which turns image input on, and the most tokens an image may take (default 1024); see [vision.md](vision.md) |
 | `ARCANGEL_STASH_RAM_GB` | RAM for stashed conversations (default: a quarter of RAM; Mistral 5 Nano, which pins most of it for its experts: at most half of what is left) |
 | `ARCANGEL_SESSION_CACHE`, `ARCANGEL_SESSION_CACHE_GB` | Qwen4: a folder to save long conversations in, so they continue without being read again after a restart or a sleep, or when more are in use than fit in RAM (off by default; see [Session cache](#session-cache-on-disk)) |
+| `ARCANGEL_PROMPT_PAUSE_SECONDS` | a long prompt pauses between chunks after this many seconds when another request is waiting for the card, so that request does not wait for the whole prompt (default 1; `0` turns it off; see [Requests during a long prompt](#requests-during-a-long-prompt)) |
 | `ARCANGEL_SLEEP_IDLE_SECONDS` | free the GPU memory after this many seconds without requests; the next request loads the model again (off by default; see [Sleeping when idle](#sleeping-when-idle)) |
 | `ARCANGEL_CHUNK` | prompt chunk in tokens (default: the largest that fits, 2048 on the Pro B70 and 1024 elsewhere; bigger reads prompts faster on big chips, at some VRAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
 | `ARCANGEL_TP`, `ARCANGEL_TP_DEVS` | **experimental**: `ARCANGEL_TP=2` splits the model across two cards (the two discrete cards with the most memory, or `ARCANGEL_TP_DEVS=0,1`); see [Two cards](usage.md#two-cards-experimental) |
 | `ARCANGEL_DEVICES` | **experimental**, Qwen4: one engine on each listed card (e.g. `1,0`, the main card first), two requests at once, one copy of the experts in RAM; `ARCANGEL_CTX` / `ARCANGEL_KV_BITS` take one value or one a card; see [Two cards, two requests at once](#two-cards-two-requests-at-once-experimental-qwen4) |
+
+## Requests during a long prompt
+
+A card serves one request at a time. When a request arrives while another one's long prompt is being read (an agent
+sending a large file, say), it no longer waits for the whole prompt: once the prompt has been read for a second
+(`ARCANGEL_PROMPT_PAUSE_SECONDS`), it pauses at the end of the next chunk, its state so far goes to the RAM stash, and
+the waiting request runs (prompt and answer). Then the long prompt is restored on the same card and goes on from
+where it stopped. Each pause costs a copy of the state to RAM and back (Arc Pro B50, Qwen4: 0.1 s at 4k tokens, ~0.35 s at
+50k; slower on a card in an x4 slot), and the time the other request had the card. Measured on the B50 with a
+50k-token prompt and a short request sent 2 s after it: the short request's first token after 2.3 s instead of
+46 s; the long prompt finished 1.9 s later (49.4 s instead of 47.5 s). A request pauses at most four times, and paused
+prompts do not pause for one another, so two long prompts are still read one after the other. A paused prompt is
+never written to the session cache; its stash is dropped last.
 
 ## Sleeping when idle
 
@@ -123,6 +137,7 @@ are the cards' together. With one engine the label is there only when `ARCANGEL_
 | `context_used_tokens`, `context_size_tokens`, `stashed_conversations`, `kv_cache_bits` | gauges: each card's engine state |
 | `prompt_reused_tokens_total{source}` | prompt tokens not read again, by where their state came from: `live` (the card held it), `stash` (RAM), `disk` (session cache); with the prefill speed, the time each cache saves |
 | `prompt_reread_tokens_total` | prompt tokens read again although the card or a stash held them, per card: the prompt changed before the point their state was kept at (the state cannot be rewound) |
+| `prompt_pauses_total` | long prompts paused for a waiting request (`ARCANGEL_PROMPT_PAUSE_SECONDS`), per card |
 | `stash_bytes`, `stash_budget_bytes`, `stashes_total`, `stash_restores_total`, `stash_drops_total{reason}`, `stash_restore_seconds` | RAM stashes, per card: RAM in use against `ARCANGEL_STASH_RAM_GB`, conversations stashed and switched back to, and those dropped (`outdated`: an older copy of a conversation stashed again twice since, harmless; `budget`: raise `ARCANGEL_STASH_RAM_GB`; `count`: six a card) |
 | `session_cache_bytes`, `session_cache_entries`, `session_cache_saves_total`, `session_cache_written_bytes_total`, `session_cache_save_seconds`, `session_cache_hits_total`, `session_cache_misses_total`, `session_cache_load_seconds`, `session_cache_evictions_total`, `session_cache_errors_total{op}` | `ARCANGEL_SESSION_CACHE`: what it holds, saves (bytes written: SSD wear) and their times, loads and long prompts nothing held, conversations evicted for the budget, failed saves and loads |
 | `sleeping`, `sleeps_total`, `wakes_total`, `wake_seconds` | `ARCANGEL_SLEEP_IDLE_SECONDS`: 1 while the engines are closed, the closes and reloads, a histogram of reload times |

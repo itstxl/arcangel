@@ -1828,3 +1828,160 @@ def test_disk_does_not_override_a_card_that_already_holds_the_prompt():
     e0.cache = e1.cache = FakeDiskCache(conv[:29000])   # disk has a little less: no gain
     assert s.acquire_card(conv + [1, 2]) == 1
     s.release_card(1)
+
+
+# --------------------------------------------------------------------------------------------------
+# long prompts pausing for waiting requests (Engine.load_prompt's pause, Server.load_prompt / hand_over)
+
+def _pausing_engine(chunk=256):
+    e = _bare_engine()
+    e.chunk = chunk
+    e.PAUSE_AFTER = 0.0
+    return e
+
+
+def test_a_long_prompt_pauses_between_chunks_and_resumes_from_its_stash():
+    e = _pausing_engine()
+    a, b = list(range(1, 4000)), list(range(10000, 10300))
+    with pytest.raises(srv.PromptPaused) as ex:
+        e.load_prompt(a, pause=lambda: True)
+    at = ex.value.at
+    assert srv.Engine.STASH_MIN <= at < len(a) and at % e.chunk == 0  # at a chunk boundary
+    assert ex.value.processed == at and sum(e.processed) == at
+    assert e.tokens == a[:at] and e.prompt_len == at
+    assert [p for _, p in e.stash] == [a[:at]]  # stashed at once: whatever runs next cannot lose it
+    e.processed.clear()
+    assert _load(e, b) == len(b)  # the waiting request runs
+    e.processed.clear()
+    assert e.load_prompt(a, pause=lambda: False) == len(a) - at  # only the rest is read
+    assert e.read == a and np.array_equal(e.logits, _logits_after(a))
+    assert sum(e.processed) == len(a) - at
+    e.resumed(a[:at])
+    assert e.paused_prompts == [] and all(p != a[:at] for _, p in e.stash)  # the partial copy is not kept
+
+
+def test_a_short_or_unwaited_prompt_reads_in_one_call():
+    e = _pausing_engine()
+    a = list(range(1, 4000))
+    e.load_prompt(list(range(1, 700)), pause=lambda: True)  # under three chunks: never sliced
+    assert e.processed == [699]
+    e.processed.clear()
+    e.load_prompt(a, pause=lambda: False)  # sliced, nobody waits: read through
+    assert sum(e.processed) == len(a) - 699 and len(e.processed) > 1
+    assert e.read == a and np.array_equal(e.logits, _logits_after(a))
+
+
+def test_a_paused_prompts_stash_is_dropped_last():
+    e = _pausing_engine()
+    a = list(range(1, 4000))
+    with pytest.raises(srv.PromptPaused) as ex:
+        e.load_prompt(a, pause=lambda: True)
+    at = ex.value.at
+    for k in range(srv.Engine.STASH_MAX + 2):  # more conversations than the stash holds
+        _load(e, list(range(20000 + 3000 * k, 21200 + 3000 * k)))
+        _generate(e)
+    assert any(p == a[:at] for _, p in e.stash)
+    e.processed.clear()
+    assert e.load_prompt(a) == len(a) - at
+
+
+def test_a_paused_prompt_is_not_saved_to_disk():
+    e = _pausing_engine()
+    saved = []
+    e.cache = SimpleNamespace(min_tokens=0, metrics=None, lookup=lambda t, n: None, committed=lambda t: True,
+                              shared=lambda t: 0, save=lambda eng, toks, why, card: saved.append(list(toks)))
+    a = list(range(1, 4000))
+    with pytest.raises(srv.PromptPaused) as ex:
+        e.load_prompt(a, pause=lambda: True)
+    _load(e, list(range(10000, 11500)))  # displaces the paused prompt from the card
+    assert a[:ex.value.at] not in saved
+    e.load_prompt(a)
+    e.resumed(a[:ex.value.at])
+    _load(e, list(range(30000, 31500)))  # the full prompt, displaced in turn, is saved as usual
+    assert a in saved
+
+
+def _pause_server(engines):
+    import threading
+    s = srv.Server.__new__(srv.Server)
+    s.args = SimpleNamespace(prompt_pause_seconds=0.001)
+    s.engines = list(engines)
+    s.lock = threading.Lock()
+    s.metrics = srv.Metrics()
+    return s
+
+
+def _slow(e, dt=0.01):
+    inner = e.prefill
+
+    def prefill(toks, start):
+        time.sleep(dt)
+        inner(toks, start)
+
+    e.prefill = prefill
+    return e
+
+
+def test_a_request_arriving_during_a_long_prompt_runs_before_it_ends():
+    import threading
+    e = _slow(_pausing_engine())
+    s = _pause_server([e])
+    a, b = list(range(1, 8000)), list(range(10000, 10300))
+    done, started = [], threading.Event()
+    got = {}
+
+    def run(name, toks):
+        with s.admit(s.metrics, time.time()):
+            if name == "a":
+                started.set()
+            got[name] = s.load_prompt(toks)
+            assert e.read == toks and np.array_equal(e.logits, _logits_after(toks))
+            done.append(name)
+
+    ta = threading.Thread(target=run, args=("a", a))
+    ta.start()
+    started.wait()
+    time.sleep(0.03)  # a is reading
+    tb = threading.Thread(target=run, args=("b", b))
+    tb.start()
+    ta.join(10)
+    tb.join(10)
+    assert done == ["b", "a"]
+    assert got["a"][0] == len(a) and got["a"][1] > 0  # read once in all, with the time b had the card left out
+    assert got["b"] == (len(b), 0.0)
+    assert e.paused_prompts == [] and all(len(p) == len(a) or p == b for _, p in e.stash)
+
+
+def test_a_paused_prompt_waits_for_its_own_card():
+    import threading
+    e0, e1 = _slow(_pausing_engine()), _pausing_engine()
+    for i, e in enumerate((e0, e1)):
+        e.device = i
+    s = _pause_server([e0, e1])
+    s.pool, s.busy, s.used = threading.Condition(), [False, True], [0.0, 0.0]  # card 1 busy throughout
+    a, b = list(range(1, 8000)), list(range(10000, 10300))
+    done, started = [], threading.Event()
+
+    def run(name, toks):
+        card = s.acquire_card(toks)
+        s._tl.eng = s.engines[card]
+        try:
+            if name == "a":
+                started.set()
+            s.load_prompt(toks)
+            done.append((name, card))
+        finally:
+            s._tl.eng = None
+            s.release_card(card)
+
+    ta = threading.Thread(target=run, args=("a", a))
+    ta.start()
+    started.wait()
+    time.sleep(0.03)
+    tb = threading.Thread(target=run, args=("b", b))
+    tb.start()
+    ta.join(10)
+    tb.join(10)
+    assert done == [("b", 0), ("a", 0)]
+    assert e0.read == a and np.array_equal(e0.logits, _logits_after(a))
+    assert s.fresh_waiting == 0

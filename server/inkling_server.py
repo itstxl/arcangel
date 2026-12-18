@@ -65,6 +65,15 @@ T_STOP = "<|content_model_end_sampling|>"
 # --------------------------------------------------------------------------------------------------
 # engine
 
+class PromptPaused(Exception):
+    """load_prompt stopped part way to let a waiting request run: `processed` tokens read this time, the engine holds
+    the prompt's first `at` tokens (stashed)."""
+
+    def __init__(self, processed, at):
+        super().__init__(f"prompt paused at {at}")
+        self.processed, self.at = processed, at
+
+
 def disk_tokens(toks):
     """Tokens as the session cache compares them: int64, as an image's ids are large (negative, server/images.py)."""
     return np.asarray(toks, dtype=np.int64)
@@ -183,6 +192,8 @@ class Engine:
         if self.arch == 2:
             self.gpu_sample = False
         L.ink_chunk.argtypes = [ctypes.c_void_p]
+        if hasattr(L, "ink_defer_refresh"):
+            L.ink_defer_refresh.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.chunk = L.ink_chunk(self.h)
         self.max_check = 8  # tokens a check runs on the fast path (older libraries: 8)
         if hasattr(L, "ink_max_check"):
@@ -332,6 +343,8 @@ class Engine:
         prompt of a stash about to be brought back, already out of the list."""
         if self.cache is None or self.h is None or self.prompt_len < self.cache.min_tokens:
             return
+        if self.tokens[:self.prompt_len] in self.paused_prompts:
+            return  # a prompt read part way (it paused for another request): its full state is saved once read
         try:
             toks = disk_tokens(self.tokens[:self.prompt_len])
             if (toks < 0).any() and not hasattr(self.lib, "ink_state_rope"):
@@ -421,19 +434,22 @@ class Engine:
         self.check(L.ink_image_init(self.h, vision.n_embd))
         self.vision = vision
 
-    def prefill_images(self, toks, pos0, layout):
-        """prefill() of toks[pos0:], which has image tokens in it; toks and layout are the whole prompt's."""
+    def prefill_images(self, toks, pos0, layout, end=None):
+        """prefill() of toks[pos0:end], which has image tokens in it; toks and layout are the whole prompt's."""
+        end = len(toks) if end is None else end
         i32p, f32p = ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)
-        ids, at, rows = np.array(toks[pos0:], dtype=np.int64), [], []
+        ids, at, rows = np.array(toks[pos0:end], dtype=np.int64), [], []
         for i, im in layout.after(pos0):
-            a = max(i, pos0)
-            at.append(np.arange(a - pos0, i + im.n - pos0, dtype=np.int32))
-            rows.append(self.vision.rows(im, self.h)[a - i:])
+            a, b = max(i, pos0), min(i + im.n, end)
+            if a < b:
+                at.append(np.arange(a - pos0, b - pos0, dtype=np.int32))
+                rows.append(self.vision.rows(im, self.h)[a - i:b - i])
         at, rows = np.concatenate(at), np.ascontiguousarray(np.concatenate(rows))
         ids[at] = self.image_id
         ids = ids.astype(np.int32)
-        rope = np.ascontiguousarray(layout.rope[pos0:])
-        self.check(self.lib.ink_prefill_images(self.h, ids.ctypes.data_as(i32p), len(ids), pos0, rope.ctypes.data_as(i32p), layout.next,
+        rope = np.ascontiguousarray(layout.rope[pos0:end])
+        nxt = layout.next if end == len(toks) else int(layout.rope[end, 0])
+        self.check(self.lib.ink_prefill_images(self.h, ids.ctypes.data_as(i32p), len(ids), pos0, rope.ctypes.data_as(i32p), nxt,
                                                at.ctypes.data_as(i32p), rows.ctypes.data_as(f32p), len(at), self.lp))
 
     def step(self, tok, pos):
@@ -525,6 +541,12 @@ class Engine:
     device = None  # the card, in log lines, when there are several
     reread = 0  # tokens the last load_prompt read again although the card or a stash held them
     cache = None  # the session cache on disk (SessionCache), when --session-cache is on
+    # Long prompts pause between chunks for other requests (Server.prompt_yield; load_prompt's pause): a prompt read
+    # for at least PAUSE_AFTER seconds, with at least STASH_MIN tokens read and two chunks still to read, stashes
+    # its partial state in RAM and lets the waiting request run; paused_prompts lists those partial prompts (their
+    # stashes are dropped last and never saved to disk) until their request comes back for them.
+    PAUSE_AFTER = 1.0
+    paused_prompts: list = []  # replaced per engine on first pause
 
     @staticmethod
     def lcp(a, b):
@@ -645,13 +667,15 @@ class Engine:
             return
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
                               self.stash_bytes() > self.stash_budget):
-            i = next((i for i in range(len(self.stash) - keep) if self._outdated(i)), None)
+            i = next((i for i in range(len(self.stash) - keep) if self._outdated(i) and not self._paused(i)), None)
             outdated = i is not None
-            p = self._drop_stash(i if outdated else 0)
+            if not outdated:  # the oldest, keeping a paused prompt's partial state while anything else can go
+                i = next((i for i in range(len(self.stash) - keep) if not self._paused(i)), 0)
+            p = self._drop_stash(i)
             over_count = len(self.stash) >= self.STASH_MAX
             why = "more than " + str(self.STASH_MAX) if over_count else "over the RAM budget"
             self._count("stash_drops_total", reason="outdated" if outdated else "count" if over_count else "budget")
-            what = "an outdated copy of a" if outdated else "the oldest"
+            what = "an outdated copy of a" if outdated else "a paused prompt's" if p in self.paused_prompts else "the oldest"
             print(f"cache: {self._card()}dropped {what} stashed conversation ({len(p)} tokens, {why}); "
                   f"{self._stash_note()}", flush=True)
 
@@ -661,6 +685,10 @@ class Engine:
         self.lib.ink_drop(self.h, self.SNAP_PROMPT)
         self.tokens, self.prompt_len, self.prompt_logits = [], 0, None
 
+    def _paused(self, i):
+        """True when stash i holds the partial state of a prompt that paused for another request (see read_prompt)."""
+        return self.stash[i][1] in self.paused_prompts
+
     def _outdated(self, i):
         """True when stash i is an older copy of a conversation that is also stashed at two later points. The latest copy
         before the newest is not outdated: when the newest one's last tokens change (a request the client gave up on
@@ -669,6 +697,62 @@ class Engine:
             return [q for _, q in self.stash if len(q) > len(p) and q[:len(p)] == p]
         return any(later(q) for q in later(self.stash[i][1]))
 
+    def _read(self, toks, start, pause, layout=None):
+        """Read toks[start:] (the engine holds toks[:start]); with pause, chunk by chunk, stopping for another request
+        (load_prompt)."""
+        n, chunk = len(toks), max(64, int(getattr(self, "chunk", 0) or 2048))
+        if pause is None or n - start < 3 * chunk:
+            self._read_part(toks, start, n, layout)
+            return
+        defer = getattr(self.lib, "ink_defer_refresh", None)
+        pos, t0 = start, time.time()
+        try:
+            while pos < n:
+                end = n if n - pos < 2 * chunk else pos + chunk  # the last piece holds 1-2 chunks
+                if defer is not None:
+                    defer(self.h, int(end < n))  # the expert-cache refresh once, after the last piece
+                self._read_part(toks, pos, end, layout)
+                pos = end
+                if (pos < n and pos >= self.STASH_MIN and time.time() - t0 >= self.PAUSE_AFTER
+                        and pos * self.stash_bpt <= self.stash_budget / 2 and pause()):
+                    if defer is not None:
+                        defer(self.h, 0)
+                    self._pause_at(toks, pos)
+                    raise PromptPaused(pos - start, pos)
+        finally:
+            if defer is not None:
+                defer(self.h, 0)
+
+    def _read_part(self, toks, pos, end, layout):
+        """Read toks[pos:end], with the rows of the images in it."""
+        if layout is None or not any(i < end for i, _ in layout.after(pos)):
+            self.prefill(toks[pos:end], pos)
+        else:
+            self.prefill_images(toks, pos, layout, end)
+
+    def _pause_at(self, toks, pos):
+        """Stash the partial state after toks[:pos] (the engine is there) for the request to resume later."""
+        t0 = time.time()
+        self.tokens, self.prompt_len, self.prompt_logits = list(toks[:pos]), pos, None
+        self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
+        if not self.paused_prompts:
+            self.paused_prompts = []
+        self.paused_prompts.append(self.tokens)
+        self._stash_active(save=False)
+        self._count("prompt_pauses_total")
+        print(f"cache: {self._card()}paused a prompt at {pos} of {len(toks)} tokens for a waiting request "
+              f"(stashed in {time.time() - t0:.2f} s)", flush=True)
+
+    def resumed(self, prefix):
+        """The request of a paused prompt (prefix: its partial tokens) is back, done or gone: forget the pause, and
+        drop the partial stash once the full prompt is live (it is only a shorter copy of it)."""
+        if prefix in self.paused_prompts:
+            self.paused_prompts.remove(prefix)
+        if self.lcp(self.tokens, prefix) == len(prefix) and len(self.tokens) > len(prefix):
+            i = next((i for i, (_, p) in enumerate(self.stash or []) if p == prefix), None)
+            if i is not None and prefix not in self.paused_prompts:
+                self._drop_stash(i)
+
     @staticmethod
     def _resume(shared, plen, n, logits):
         """Where a prompt of n tokens can go on from the state at a prompt's end (plen tokens, of which it shares the
@@ -676,8 +760,11 @@ class Engine:
         so sharing all but the last few tokens is worth nothing. At the very end only with the logits kept there."""
         return plen if 0 < plen <= shared and (plen < n or (plen == n and logits)) else 0
 
-    def load_prompt(self, toks, layout=None):
+    def load_prompt(self, toks, layout=None, pause=None):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed.
+        pause(): True when another request waits for this engine; a long prompt then stops between two chunks (see
+        PAUSE_AFTER) with its partial state stashed and raises PromptPaused: the caller lets the other request run and
+        calls load_prompt again, which resumes from the stash.
         layout: where the prompt's images are (images.Layout); None without images."""
         if len(toks) >= self.n_ctx:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
@@ -760,10 +847,9 @@ class Engine:
         self.reread = max(0, shared - start)  # held on the card or in RAM, but with no state to go on from
         if start < len(toks):
             try:
-                if layout is not None and layout.after(start):
-                    self.prefill_images(toks, start, layout)
-                else:
-                    self.prefill(toks[start:], start)
+                self._read(toks, start, pause, layout)
+            except PromptPaused:
+                raise
             except Exception:
                 # part of the old conversation may be overwritten: nothing here may be continued or stashed
                 self.forget()
@@ -1402,6 +1488,8 @@ class Metrics:
         "stash_restores_total": ("counter", "Switches back to a conversation stashed in RAM.", None),
         "stash_drops_total": ("counter", "Stashed conversations dropped: an outdated copy of one stashed again twice "
                               "since (outdated), over the RAM budget (--stash-ram-gb) or over the count (six a card).", None),
+        "prompt_pauses_total": ("counter", "Long prompts paused between chunks (their state stashed in RAM) so that a "
+                                "request waiting for the card could run (--prompt-pause-seconds).", None),
         "stash_restore_seconds": ("histogram", "Time to bring a stashed conversation back from RAM.", SECONDS),
         "session_cache_misses_total": ("counter", "Long prompts (session cache minimum) with 4,096+ tokens to read that "
                                        "neither the card, a RAM stash nor the session cache could save.", None),
@@ -1627,6 +1715,12 @@ class Server:
     pool = None
     GONE_POLL = 0.5  # seconds between checks that a request waiting for a card still has its client
     MIN_REUSE = 64  # prompt tokens a card must already hold to win the request over an empty / idle one
+    # A long prompt pauses between chunks while a newly arrived request waits for its engine (Engine.load_prompt):
+    # fresh_waiting counts those requests (not paused ones coming back, so two long prompts do not take turns), a
+    # request pauses at most MAX_PAUSES times, and the paused one gives the waiter HANDOFF_S to take the engine.
+    fresh_waiting = 0
+    MAX_PAUSES = 4
+    HANDOFF_S = 0.5
     _tl = threading.local()  # the request thread's engine (and its prompt's thinking flag)
 
     @property
@@ -1955,9 +2049,85 @@ class Server:
             yield
             return
         mx.queue_enter()
-        with self.lock:
+        self._waiting(1)
+        try:
+            self.lock.acquire()
+        finally:
+            self._waiting(-1)
+        try:
             mx.queue_leave(time.time() - arrived)
             yield
+        finally:
+            self.lock.release()
+
+    def _waiting(self, d):
+        with self._wait_lock:
+            self.fresh_waiting += d
+
+    @property
+    def _wait_lock(self):
+        lk = self.__dict__.get("_wl")
+        if lk is None:
+            lk = self.__dict__.setdefault("_wl", threading.Lock())
+        return lk
+
+    def hand_over(self, eng):
+        """A paused prompt's request (holding eng): let the waiting request take the engine, then wait for it back. One
+        engine: through self.lock; several cards: this card (its partial state is stashed there), not another."""
+        end = time.time() + self.HANDOFF_S
+        if self.pool is None:
+            self.lock.release()
+            try:
+                while self.fresh_waiting > 0 and not self.lock.locked() and time.time() < end:
+                    time.sleep(0.002)
+            finally:
+                self.lock.acquire()
+            return
+        card = self.engines.index(eng)
+        with self.pool:
+            self.busy[card] = False
+            self.used[card] = time.time()
+            self.pool.notify_all()
+            while not self.busy[card] and self.fresh_waiting > 0 and time.time() < end:
+                self.pool.wait(0.01)
+            while self.busy[card]:
+                self.pool.wait()
+            self.busy[card] = True
+
+    def load_prompt(self, toks, layout=None):
+        """self.eng.load_prompt, pausing a long prompt for requests that arrive meanwhile (--prompt-pause-seconds).
+        Returns (tokens processed, seconds paused); the engine's reuse_source / reread describe the first part."""
+        eng = self.eng
+        kw = {} if layout is None else {"layout": layout}
+        secs = float(getattr(getattr(self, "args", None), "prompt_pause_seconds", 0) or 0)
+        if secs <= 0 or not hasattr(eng, "paused_prompts"):
+            return eng.load_prompt(toks, **kw), 0.0
+        eng.PAUSE_AFTER = secs
+        pauses, prefixes, processed, waited, first = [0], [], 0, 0.0, None
+
+        def pause():
+            return pauses[0] < self.MAX_PAUSES and self.fresh_waiting > 0
+
+        try:
+            while True:
+                try:
+                    processed += eng.load_prompt(toks, pause=pause, **kw)
+                    break
+                except PromptPaused as p:
+                    processed += p.processed
+                    pauses[0] += 1
+                    prefixes.append(list(toks[:p.at]))
+                    if first is None:
+                        first = (eng.reuse_source, eng.reread)
+                    tw = time.time()
+                    self.hand_over(eng)
+                    waited += time.time() - tw
+        finally:
+            for pre in prefixes:
+                eng.resumed(pre)
+            if first is not None:
+                eng.reuse_source, eng.reread = first
+        return processed, waited
 
     def disk_reuse(self, toks, cards):
         """Prompt tokens a saved conversation (session cache) would bring back on each of these cards: {card: tokens}.
@@ -1989,10 +2159,15 @@ class Server:
         fits = [i for i in range(n) if len(toks) < self.engines[i].n_ctx] or list(range(n))
         disk = self.disk_reuse(toks, fits)  # outside the pool lock: lookups compare token arrays
         with self.pool:
-            while all(self.busy[i] for i in fits):
-                self.pool.wait(None if gone is None else self.GONE_POLL)
-                if gone is not None and gone():
-                    return None
+            if all(self.busy[i] for i in fits):
+                self._waiting(1)
+                try:
+                    while all(self.busy[i] for i in fits):
+                        self.pool.wait(None if gone is None else self.GONE_POLL)
+                        if gone is not None and gone():
+                            return None
+                finally:
+                    self._waiting(-1)
             free = [i for i in fits if not self.busy[i]]
             reuse = {i: prompt_reuse(self.engines[i], toks) for i in free}
             best = max(free, key=lambda i: (reuse[i], -i))
@@ -2103,7 +2278,8 @@ class Server:
         else:
             parser = OutputParser(self.tok, self.ids)
         t0 = time.time()
-        processed = self.eng.load_prompt(toks) if layout is None else self.eng.load_prompt(toks, layout)
+        processed, paused_s = self.load_prompt(toks, layout)
+        t0 += paused_s  # the prompt's time on the card: without the time another request had it
         source = getattr(self.eng, "reuse_source", None)
         if source and self.metrics is not None and len(toks) > processed:
             dev = device_label(self.eng)
@@ -2618,6 +2794,9 @@ def main():
                          "side by side (default: ARCANGEL_DEVICES; unset: one card)")
     ap.add_argument("--n-ctx", default="32768", help="context length; with --devices, one for all or one a card (a,b)")
     ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: the largest of 1024/512/256/128 that fits the free VRAM)")
+    ap.add_argument("--prompt-pause-seconds", type=float, default=1.0,
+                    help="a prompt still being read after this many seconds pauses between two chunks when another request "
+                         "is waiting for the card (its state is stashed in RAM), lets it run, then goes on; 0: never")
     ap.add_argument("--kv-bits", default="8",
                     help="K/V cache precision, 8 or 4 (Mistral 5 Nano uses 16-bit); with --devices, one for all or one a card")
     ap.add_argument("--stash-ram-gb", type=float, default=None,

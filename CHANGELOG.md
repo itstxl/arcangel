@@ -25,6 +25,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   14,336 experts to the SSD, all in its two layers with larger cold experts. The start-up log says how many are covered.
 - **Qwen4 on integrated GPUs: prompt chunk 2,048 instead of 512** (#56). They report no free memory, which the automatic
   choice read as a full card. Arc 140V, UD-Q2_K_XL, 32k prompt, as reported: 406 tok/s instead of 263.
+- **A request no longer waits for another one's whole prompt.** A card serves one request at a time, so an agent's
+  short request used to wait while another agent's long prompt was read (tens of seconds at long context). Now a
+  prompt still being read after a second (`ARCANGEL_PROMPT_PAUSE_SECONDS`, `--prompt-pause-seconds`; `0` turns it
+  off) pauses between two chunks when a newly arrived request is waiting: its state so far goes to the RAM stash,
+  the waiting request runs, and the prompt goes on from where it stopped on the same card. Up to four pauses a
+  request; paused prompts do not pause for each other; the expert cache is refreshed once per prompt, not per
+  piece (`ink_defer_refresh`). Metric: `prompt_pauses_total`.
 - **Qwen4: session cache on disk.** `ARCANGEL_SESSION_CACHE=/folder` (`--session-cache`) saves long
   conversations' engine state (20,000+ tokens; ~13.4 KB a token), so they continue in about a second instead of
   being read again (minutes at long context) after a restart, a sleep, or when more conversations are in use than

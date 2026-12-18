@@ -129,6 +129,9 @@ public:
     virtual int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed) = 0;
     virtual std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) = 0;
     virtual int spec_max() const = 0;
+    // a prompt read in several calls (the server pauses long prompts between them): true skips the expert-cache
+    // refresh at the end of each prefill until the last one (set false before it); no-op where there is none
+    virtual void defer_refresh(bool) {}
     virtual bool has_mtp() const = 0;
     virtual void save(int id) = 0;
     virtual int restore(int id) = 0;
@@ -218,6 +221,7 @@ public:
     int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed) override;
     std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) override;
     int spec_max() const override { return SPEC_MAX_; }
+    void defer_refresh(bool on) override { defer_refresh_ = on; }
     bool has_mtp() const override { return m_.hp.has_mtp; }
 
     // Prompt-cache snapshots (host memory): the state that is not positional (DeltaNet state, convolution histories,
@@ -386,6 +390,8 @@ private:
     std::vector<ExpertSizes> esz_;
     size_t max_expert_ = 0;
     int slots_ = 0, since_refresh_ = 0;
+    bool defer_refresh_ = false;  // see Runner::defer_refresh
+    int deferred_n_ = 0;          // prompt tokens read since the last refresh while it was deferred
     long hits_ = 0, misses_ = 0;
     std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_) of the hot-expert cache
     // Lending: slots [S1_, slots_) of every layer live in one region (cache2_[il] into it) that a long prompt borrows

@@ -233,6 +233,14 @@ int ink_chunk(void * hp) {
     if (h->mistral5) return h->mistral5->chunk();
     return h->q4 ? h->q4->batch_cap() : h->eng->prefill_chunk();
 }
+// a prompt read in several ink_prefill calls: on = 1 skips the work done once per prompt after each call (Qwen4: the
+// ~250 ms expert-cache refresh) until a call made with on = 0. Returns 1 when the engine has such work, else 0.
+int ink_defer_refresh(void * hp, int on) {
+    Handle * h = (Handle *) hp;
+    if (!h->q4) return 0;
+    h->q4->defer_refresh(on != 0);
+    return 1;
+}
 // 0: Inkling 2 Mini, 1: Qwen4, 2: Mistral 5 Nano
 int ink_arch(void * hp) {
     const auto * h = (Handle *) hp;
