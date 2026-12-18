@@ -557,6 +557,7 @@ class Engine:
     # its partial state in RAM and lets the waiting request run; paused_prompts lists those partial prompts (their
     # stashes are dropped last and never saved to disk) until their request comes back for them.
     PAUSE_AFTER = 1.0
+    phase = None  # what the request holding this engine does: "prompt" (reading it) or "generate" (Server._behind)
     paused_prompts: list = []  # replaced per engine on first pause
 
     @staticmethod
@@ -1512,6 +1513,10 @@ class Metrics:
         "session_cache_hits_total": ("counter", "Conversations loaded from the session cache instead of read again.", None),
         "session_cache_load_seconds": ("histogram", "Time to load a conversation from the session cache.", SECONDS),
         "wake_seconds": ("histogram", "Time to open the engines again after a sleep (part of that request's time to first token).", SECONDS),
+        "card_seconds": ("histogram", "Time each chat completion held its card (prompt and generation), by whether it waited "
+                         "at least 1 s for it first (waited: yes / no): are the requests that wait short ones?", SECONDS),
+        "queue_waits_total": ("counter", "Chat completions that waited at least 1 s for a card, by what the busy cards were "
+                              "doing when they arrived (behind: prompt, a prompt being read; generate, a reply being written).", None),
         "queue_wait_seconds": ("histogram", "Time a chat completion waited for an engine (for a free card with several).", SECONDS),
         "time_to_first_token_seconds": ("histogram", "From the request's arrival to its first generated token: queue wait plus prefill.", SECONDS),
         "prompt_seconds": ("histogram", "Prefill time per request.", SECONDS),
@@ -2078,6 +2083,7 @@ class Server:
             yield
             return
         mx.queue_enter()
+        behind = self._behind()
         self._waiting(1)
         try:
             self.lock.acquire()
@@ -2085,9 +2091,22 @@ class Server:
             self._waiting(-1)
         try:
             mx.queue_leave(time.time() - arrived)
+            self._queued(arrived, behind)
             yield
         finally:
+            self.engines[0].phase = None
             self.lock.release()
+
+    def _behind(self):
+        """What the busy cards are doing as a request arrives (queue_waits_total): prompt when one reads a prompt."""
+        return "prompt" if any(getattr(e, "phase", None) == "prompt" for e in self.engines) else "generate"
+
+    def _queued(self, arrived, behind):
+        """The request has its card: keep how long it waited and behind what (its log line, card_seconds)."""
+        waited = time.time() - arrived
+        self._tl.queued = (waited, behind, time.time())
+        if waited >= 1 and self.metrics is not None:
+            self.metrics.inc("queue_waits_total", behind=behind)
 
     def _waiting(self, d):
         with self._wait_lock:
@@ -2150,6 +2169,7 @@ class Server:
                         first = (eng.reuse_source, eng.reread)
                     tw = time.time()
                     self.hand_over(eng)
+                    eng.phase = "prompt"  # the request that ran meanwhile left it otherwise
                     waited += time.time() - tw
         finally:
             for pre in prefixes:
@@ -2274,6 +2294,7 @@ class Server:
         mx = self.metrics
         if mx is not None:
             mx.queue_enter()
+        behind = self._behind()
         try:
             card = self.acquire_card(toks, gone)
         finally:
@@ -2284,10 +2305,12 @@ class Server:
                 mx.inc("requests_total", finish="cancelled")
             return {"finish": "cancelled", "tool_calls": [], "timing": None}
         self._tl.eng = self.engines[card]
+        self._queued(arrived, behind)
         try:
             return self._generate(body, emit, gone, arrived, toks, thinking, layout)
         finally:
             self._tl.eng = None
+            self.engines[card].phase = None
             self.release_card(card)
 
     def _generate(self, body, emit, gone, arrived, toks, thinking, layout):
@@ -2307,7 +2330,9 @@ class Server:
         else:
             parser = OutputParser(self.tok, self.ids)
         t0 = time.time()
+        self.eng.phase = "prompt"
         processed, paused_s = self.load_prompt(toks, layout)
+        self.eng.phase = "generate"
         t0 += paused_s  # the prompt's time on the card: without the time another request had it
         source = getattr(self.eng, "reuse_source", None)
         if source and self.metrics is not None and len(toks) > processed:
@@ -2508,8 +2533,15 @@ class Server:
         if spec_steps:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         card = f"device {self.eng.device}: " if self.pool is not None else ""
+        waited, behind, t_card = self._tl.__dict__.pop("queued", (0.0, None, t0))
+        wait_note = f", waited {waited:.1f} s behind a {'prompt' if behind == 'prompt' else 'reply'}" if waited >= 1 else ""
         print(f"request: {card}prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
-              f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
+              f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}{wait_note}, {t2 - t_card:.1f} s on the card",
+              flush=True)
+        if self.metrics is not None:
+            dev = device_label(self.eng)
+            self.metrics.observe("card_seconds", t2 - t_card, waited="yes" if waited >= 1 else "no",
+                                 **({} if dev is None else {"device": dev}))
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
             st["requests"] += 1
