@@ -253,7 +253,8 @@ private:
     float * f_qf_ = nullptr, * f_kf_ = nullptr, * f_vf_ = nullptr, * f_kr_ = nullptr, * f_lg_ = nullptr, * f_wts_ = nullptr;
     float * f_sg_ = nullptr, * f_ad_ = nullptr, * f_as_ = nullptr, * f_sd_ = nullptr, * f_ss_ = nullptr, * f_emb_ = nullptr;
     float * f_key_ = nullptr, * f_val_ = nullptr, * f_nrm_ = nullptr, * f_logits_ = nullptr, * f_emb_host_ = nullptr;
-    int8_t * f_q_ = nullptr, * f_aq_ = nullptr, * f_sq_ = nullptr;
+    float * f_eqd_ = nullptr, * f_eqs_ = nullptr;  // PLE's int8 copies of f_emb_ (d, s per 32-value block)
+    int8_t * f_q_ = nullptr, * f_aq_ = nullptr, * f_sq_ = nullptr, * f_eq_ = nullptr;
     int32_t * f_ids_ = nullptr, * f_tok_ = nullptr, * f_pos_ = nullptr, * f_am_ = nullptr, * f_tok_host_ = nullptr, * f_pos_host_ = nullptr,
             * f_am_host_ = nullptr;
     const uint8_t ** f_ptr_ = nullptr;

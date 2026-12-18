@@ -86,6 +86,10 @@ The device-managed cache works from 16 slots (misses beyond the free slots read 
 UD-Q4_K_XL formats: experts Q4_K / Q5_K (gate, up), Q5_K / Q6_K (down), read raw from pinned memory; dense Q8_0
 (Q8_0R), shared expert Q8_0, MTP block Q5_K, head Q6_K (Q6_KP).
 
+BF16 dense weights (QUASAR-QAT) are quantised to Q8_0R at load time: a lossy conversion (int8 with an f16 scale per
+32 values), so a little precision is lost against keeping them BF16; in exchange they take about half the memory and
+bandwidth. `Q4_NO_REPACK=1` keeps the file's BF16 (the bf16 GEMM path handles those).
+
 ## Status (2026-12-05, overnight work)
 
 Engine (`src/qwen4.{h,cpp}`, separate from the Inkling engines; Inkling unchanged: test-forward MATCH, 84.5 tok/s):

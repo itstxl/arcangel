@@ -48,7 +48,8 @@ constexpr uint32_t IQ3_XXSR = 2018, IQ3_SR = 2021, IQ4_XSR = 2023;
 //   Q4_KE: [nibbles: R x nb x 16 (byte k: values k, 16 + k)][d, dmin, scales[12]: R x nsb x 16]
 //   Q5_KE: [nibbles as Q4_KE][high bits: R x nb x 4 (bit i: value i)][d, dmin, scales[12]: R x nsb x 16]
 //   Q6_KE: as Q6_KP below, per expert matrix: [ql: R x nsb x 128][qh: R x nsb x 64][scales[16], d: R x nsb x 18]
-constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
+//   Q8_0E: raw Q8_0 experts in planes (lossless, the file's bytes): [int8 values: R x cols][f16 d: R x nb]
+constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034, Q8_0E = 2035;
 // Q6_K in planes (lossless, the file's bytes): [ql: R x nsb x 128][qh: R x nsb x 64][per superblock: scales[16], d]
 constexpr uint32_t Q6_KP = 2014;
 
@@ -321,8 +322,8 @@ inline float silu(float x) { return x * sigm(x); }
 // float sum), the weights in a repacked R layout (dense) or their file layout (experts: IQ3_XXS, IQ3_S, IQ4_XS)
 
 bool is_q8(uint32_t kt) {
-    return kt == Q4_KE || kt == Q5_KE || kt == Q6_KE || kt == Q6_KP || kt == q::Q5_K || kt == q::Q6_K || kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::Q4_K || kt == q::Q8_0R || kt == q::Q4_KR || kt == q::Q5_KR || kt == q::Q6_KR || kt == q::IQ3_XXS || kt == q::IQ3_S ||
-           kt == q::IQ4_XS;
+    return kt == Q4_KE || kt == Q5_KE || kt == Q6_KE || kt == Q8_0E || kt == Q6_KP || kt == q::Q5_K || kt == q::Q6_K || kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::Q4_K || kt == q::Q8_0 || kt == q::Q5_1 || kt == q::Q8_0R || kt == q::Q4_KR || kt == q::Q5_KR || kt == q::Q6_KR ||
+           kt == q::IQ3_XXS || kt == q::IQ3_S || kt == q::IQ4_XS;
 }
 
 void quant_x(sycl::queue & q, const float * x, int n, const Q8 & o) {
@@ -372,6 +373,10 @@ template <uint32_t T> inline RowRef exp_row(const uint8_t * base, int r, int row
     } else if constexpr (T == Q6_KE) {
         return {base + (size_t) r * nsb * 128, base + (size_t) rows_e * nsb * 128 + (size_t) r * nsb * 64,
                 base + (size_t) rows_e * nsb * 192 + (size_t) r * nsb * 18};
+    } else if constexpr (T == Q8_0E) {
+        return {base + (size_t) r * cols, base + (size_t) rows_e * cols + (size_t) r * nb * 2, nullptr};
+    } else if constexpr (T == q::Q5_1) {
+        return {base + (size_t) r * rb, nullptr, nullptr};  // raw rows (the generic case); named for clarity
     } else {
         return {base + (size_t) r * rb, nullptr, nullptr};
     }
@@ -385,7 +390,7 @@ struct BlkW {
 template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, int ib, const Cb & cb) {
     BlkW o;
     o.mn = 0.0f;
-    if constexpr (T == q::Q8_0R) {
+    if constexpr (T == q::Q8_0R || T == Q8_0E) {
         const sycl::int4 * wv = (const sycl::int4 *) (rr.p + 32 * ib);
         const sycl::int4 a = wv[0], b = wv[1];
         for (int k = 0; k < 4; ++k) {
@@ -393,6 +398,23 @@ template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, in
             o.w[4 + k] = b[k];
         }
         o.s0 = o.s1 = h2f_bits(*(const uint16_t *) (rr.a + 2 * ib));
+    } else if constexpr (T == q::Q8_0) {
+        // raw 34-byte blocks: f16 d, then 32 int8 values
+        const uint8_t * b = rr.p + (size_t) ib * 34;
+        for (int k = 0; k < 8; ++k) o.w[k] = (int32_t) q::rd32(b + 2 + 4 * k);
+        o.s0 = o.s1 = h2f_bits(*(const uint16_t *) b);
+    } else if constexpr (T == q::Q5_1) {
+        // raw 24-byte blocks: f16 d, f16 m, qh[4], qs[16] (value = d * q + m; BlkW subtracts mn, so mn = -m)
+        const uint8_t * b = rr.p + (size_t) ib * 24;
+        const float d = h2f_bits(*(const uint16_t *) b), m = h2f_bits(*(const uint16_t *) (b + 2));
+        const uint32_t qh = q::rd32(b + 4);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qs4 = q::rd32(b + 8 + 4 * k);
+            o.w[k] = (int32_t) ((qs4 & 0x0F0F0F0Fu) | hi16x4((qh >> (4 * k)) & 0xFu));
+            o.w[4 + k] = (int32_t) (((qs4 >> 4) & 0x0F0F0F0Fu) | hi16x4((qh >> (16 + 4 * k)) & 0xFu));
+        }
+        o.s0 = o.s1 = d;
+        o.mn = -m;
     } else if constexpr (T == q::Q4_KR) {
         const int b = ib / 8, j = ib % 8, g = j / 2, sh = (j & 1) ? 4 : 0;
         const uint32_t * wp = (const uint32_t *) (rr.p + b * 128 + g * 32);
@@ -761,6 +783,8 @@ template <typename F> void dispatch_q8(uint32_t kt, F && f) {
         case q::Q4_K: f(std::integral_constant<uint32_t, q::Q4_K>{}); break;  // raw (experts: the MTP block, Q4_K_XL)
         case q::Q5_K: f(std::integral_constant<uint32_t, q::Q5_K>{}); break;  // raw experts
         case q::Q6_K: f(std::integral_constant<uint32_t, q::Q6_K>{}); break;  // raw experts
+        case q::Q8_0: f(std::integral_constant<uint32_t, q::Q8_0>{}); break;  // raw experts
+        case q::Q5_1: f(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // raw experts (UD-Q5_K_XL)
         case IQ3_XXSR: f(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
         case IQ3_SR: f(std::integral_constant<uint32_t, IQ3_SR>{}); break;
         case IQ4_XSR: f(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
@@ -768,6 +792,7 @@ template <typename F> void dispatch_q8(uint32_t kt, F && f) {
         case Q4_KE: f(std::integral_constant<uint32_t, Q4_KE>{}); break;
         case Q5_KE: f(std::integral_constant<uint32_t, Q5_KE>{}); break;
         case Q6_KE: f(std::integral_constant<uint32_t, Q6_KE>{}); break;
+        case Q8_0E: f(std::integral_constant<uint32_t, Q8_0E>{}); break;
         default: throw std::runtime_error("qwen4: no int8 kernel for format " + std::to_string(kt));
     }
 }
@@ -1426,7 +1451,7 @@ void mm_experts(sycl::queue & q, uint32_t type, int ntiles, const int32_t * tp, 
     dispatch_q8(type, [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         if constexpr (T == q::IQ3_XXS || T == q::IQ3_S || T == q::IQ4_XS || T == IQ3_XXSR || T == IQ3_SR || T == IQ4_XSR || T == q::Q4_K ||
-                      T == q::Q5_K || T == q::Q6_K || T == Q4_KE || T == Q5_KE || T == Q6_KE)
+                      T == q::Q5_K || T == q::Q6_K || T == q::Q8_0 || T == q::Q5_1 || T == Q4_KE || T == Q5_KE || T == Q6_KE || T == Q8_0E)
             k_mme<T, GU>(q, ntiles, tp, base, base2, rb, cols, rows, xrow, x, y);
         else
             throw std::runtime_error("qwen4: expert format " + std::to_string(T));
@@ -1518,12 +1543,22 @@ void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols,
 
 // K-quant experts into Q4_KE / Q5_KE / Q6_KE (lossless, the same bytes; layouts at the top)
 void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp) {
+    if (type == q::Q5_1) return;  // UD-Q5_K_XL: Q5_1 experts stay in their raw file layout (24-byte blocks)
     const size_t nb = cols / 32, nsb = cols / 256, R = rows;
-    const size_t bs = type == q::Q4_K ? 144 : type == q::Q5_K ? 176 : 210;
-    const size_t mat = R * nsb * bs;
+    const size_t bs = type == q::Q8_0 ? 34 : type == q::Q4_K ? 144 : type == q::Q5_K ? 176 : 210;
+    const size_t mat = R * (type == q::Q8_0 ? nb : nsb) * bs;
     auto one = [&](int e) {
         const uint8_t * s0 = src + (size_t) e * mat;
         uint8_t * d0 = dst + (size_t) e * mat;
+        if (type == q::Q8_0) {  // planar: the int8 values contiguous, the f16 scales contiguous after them
+            for (size_t r = 0; r < R; ++r)
+                for (size_t j = 0; j < nb; ++j) {
+                    const uint8_t * b = s0 + (r * nb + j) * 34;
+                    std::memcpy(d0 + r * cols + j * 32, b + 2, 32);
+                    std::memcpy(d0 + R * cols + (r * nb + j) * 2, b, 2);
+                }
+            return;
+        }
         for (size_t r = 0; r < R; ++r)
             for (size_t sb = 0; sb < nsb; ++sb) {
                 const uint8_t * b = s0 + (r * nsb + sb) * bs;
@@ -1730,7 +1765,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
 
     // placement: experts in pinned host memory (read by the GPU over PCIe), everything else in VRAM
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
-    auto load = [&](const GgufTensor & t0, bool host) {
+    auto load = [&](const GgufTensor & t0, bool host, bool allow_repack = true) {
         Ranges rows, cols;
         plan(t0.name, rows, cols);
         std::vector<uint8_t> sbuf;
@@ -1739,7 +1774,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             if (!keep_pages) f.release(t0.data, t0.n_bytes);
         };
         Wt w;
-        if (!host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
+        if (allow_repack && !host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
             // planar Q6_K (Q6_KP): the file's bytes, 6.56 bits a value (Q6_KR's int8 values read 8.6)
             const size_t rows = (size_t) t.ne[1], nsb = (size_t) t.ne[0] / 256;
             const size_t lb = rows * nsb * 128, hb = rows * nsb * 64, mb = rows * nsb * 18;
@@ -1770,12 +1805,58 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             w.arb2 = nsb * 18;
             return w;
         }
-        if (!host && repack && t.ne[1] > 1 && (t.type == q::Q8_0 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
+        if (allow_repack && !host && repack && t.ne[1] > 1 &&
+            (t.type == q::Q8_0 || t.type == q::Q5_1 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
             uint64_t tot = 0;
             const W k = load_weight(q_, &t, t.name, tot, allocs_, true);
             rel();
             device_bytes += tot;
             w.type = t.type;
+            w.ktype = k.ktype;
+            for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
+            w.p = k.p;
+            w.row_bytes = k.row_bytes;
+            w.aux = k.aux;
+            w.arb = k.aux_row_bytes;
+            w.aux2 = k.aux2;
+            w.arb2 = k.aux2_row_bytes;
+            return w;
+        }
+        if (allow_repack && !host && repack && t.ne[1] > 1 && t.type == q::BF16 && t.ne[0] % 32 == 0) {
+            const size_t n_blocks = (size_t) t.n_bytes / 64;
+            std::vector<uint8_t> q8(n_blocks * 34);
+            const uint16_t * src = (const uint16_t *) t.data;
+            for (size_t bi = 0; bi < n_blocks; ++bi) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const float v = sycl::bit_cast<float>((uint32_t) src[bi * 32 + j] << 16);
+                    vals[j] = v;
+                    amax = std::max(amax, std::fabs(v));
+                }
+                const float d = amax / 127.0f;
+                const uint16_t dh = sycl::bit_cast<uint16_t>((sycl::half) d);
+                const float df = (float) sycl::bit_cast<sycl::half>(dh);
+                const float id = df > 0.0f ? 1.0f / df : 0.0f;
+                uint8_t * dst_b = q8.data() + bi * 34;
+                std::memcpy(dst_b, &dh, 2);
+                int8_t * qs = (int8_t *) (dst_b + 2);
+                for (int j = 0; j < 32; ++j) {
+                    int qi = (int) std::lrintf(vals[j] * id);
+                    if (qi > 127) qi = 127;
+                    else if (qi < -127) qi = -127;
+                    qs[j] = (int8_t) qi;
+                }
+            }
+            GgufTensor tq = t;
+            tq.type = q::Q8_0;
+            tq.data = q8.data();
+            tq.n_bytes = q8.size();
+            uint64_t tot = 0;
+            const W k = load_weight(q_, &tq, t.name, tot, allocs_, true);
+            rel();
+            device_bytes += tot;
+            w.type = q::Q8_0;
             w.ktype = k.ktype;
             for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
             w.p = k.p;
@@ -1819,14 +1900,14 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
         allocs_.push_back(dst);
         const bool rp = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
                         (t.type == q::IQ3_XXS || t.type == q::IQ3_S || t.type == q::IQ4_XS);
-        const bool rpk = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
-                         (t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K);
+        const bool rpk = allow_repack && host && t.ne[2] > 1 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
+                         ((t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K) ? t.ne[0] % 256 == 0 : t.type == q::Q8_0 && t.ne[0] % 32 == 0);
         if (rp) {
             repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
             w.ktype = t.type == q::IQ3_XXS ? IQ3_XXSR : t.type == q::IQ3_S ? IQ3_SR : IQ4_XSR;
         } else if (rpk) {
             repack_experts_k(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
-            w.ktype = t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
+            w.ktype = t.type == q::Q8_0  ? Q8_0E : t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
         } else if (host) {
             std::memcpy(dst, t.data, t.n_bytes);
         } else {
@@ -1837,9 +1918,9 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
         w.p = dst;
         return w;
     };
-    auto dev = [&](const std::string & n) { return load(need(f, n), false); };
+    auto dev = [&](const std::string & n, bool allow_repack = true) { return load(need(f, n), false, allow_repack); };
     auto opt = [&](const std::string & n) { const GgufTensor * t = f.tensor(n); return t ? load(*t, false) : Wt{}; };
-    tok_embd = dev("token_embd.weight");
+    tok_embd = dev("token_embd.weight", false);  // row lookup via q::decode32: the raw GGUF layout
     output = dev("output.weight");
     out_hc_norm = dev("output_hc_norm.weight");
     out_hc_down = dev("output_hc_down.weight");
@@ -1869,8 +1950,8 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.wo = dev(b + "attn_output.weight");
             L.q_norm = dev(b + "attn_q_norm.weight");
             L.k_norm = dev(b + "attn_k_norm.weight");
-            L.idx_q = dev(b + "indexer.q_proj.weight");
-            L.idx_k = dev(b + "indexer.k_proj.weight");
+            L.idx_q = dev(b + "indexer.q_proj.weight", false);
+            L.idx_k = dev(b + "indexer.k_proj.weight", false);
             L.idx_q_norm = dev(b + "indexer.q_norm.weight");
             L.idx_k_norm = dev(b + "indexer.k_norm.weight");
         }
@@ -2818,18 +2899,19 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
         return logits_host_;
     }
     const int D = h.n_embd, HD = h.hc * D;
-    // embedding row (IQ4_NL) -> the 4 streams
+    // embedding row (any quant.h block format) -> the 4 streams
     {
         const Wt & E = m_.tok_embd;
         const uint8_t * row = E.p + (size_t) tok * E.row_bytes;
         float * r = res_;
         const uint32_t et = E.type;
+        const q::BlockShape bs = q::shape(et);
+        if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
         q_.parallel_for(sycl::range<1>(D / 32), [=](sycl::id<1> c) {
             float v[32];
-            const q::BlockShape bs = q::shape(et);
             const int e0 = (int) c[0] * 32;
-            if (et == q::IQ4_NL) q::decode32(q::IQ4_NL, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
-            else q::decode32(et, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
+            if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { v[j] = x; }, q::Tabs{});
+            else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[s * D + e0 + j] = v[j];
         });
@@ -2994,16 +3076,19 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
         const Wt & E = m_.tok_embd;
         const uint8_t * ep = E.p;
         const size_t erb = E.row_bytes;
+        const uint32_t et = E.type;
+        const q::BlockShape bs = q::shape(et);
+        if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
         float * r = b_res_;
         q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
             const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
             float v[32];
             const uint8_t * row = ep + (size_t) dt[tt] * erb;
-            q::decode32(q::IQ4_NL, row + (e0 / 32) * 18, 0, v);
+            if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { v[j] = x; }, q::Tabs{});
+            else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
-        if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
     }
     tick(0);
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
@@ -3098,10 +3183,16 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     q_.memcpy(dt, toks, (size_t) R * sizeof(int32_t));
     const uint8_t * ep = m_.tok_embd.p;
     const size_t erb = m_.tok_embd.row_bytes;
+    const uint32_t et = m_.tok_embd.type;
+    const q::BlockShape bs = q::shape(et);
+    if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
     float * e = b_mixed_;
     q_.parallel_for(sycl::range<1>((size_t) R * D / 32), [=](sycl::id<1> c) {
         const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-        q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, e + (size_t) r * D + e0);
+        const uint8_t * row = ep + (size_t) dt[r] * erb;
+        float * vv = e + (size_t) r * D + e0;
+        if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { vv[j] = x; }, q::Tabs{});
+        else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, vv);
     });
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
@@ -3140,7 +3231,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
         const Wt & O = m_.output;
         const int V = (int) h.n_vocab, sp0 = h.draft_special0 > 0 ? h.draft_special0 : V, nsp = V - sp0;
         int nv = V;
-        if (dv > 0 && dv + nsp < V && O.ktype == Q6_KP && nlog == 1) {
+        if (dv > 0 && dv + nsp < V && (O.ktype == Q6_KP || O.ktype == q::Q8_0R) && O.aux && O.aux2 && nlog == 1) {
             auto sub = [&](int r0, int nr) {
                 Wt w = O;
                 w.p = O.p + (size_t) r0 * O.row_bytes;
@@ -5443,6 +5534,13 @@ void fmvf(sycl::queue & q, uint32_t kt, const FSegs & S, int cols, int T, const 
     }
 }
 
+// a dense weight by its ktype, whatever its layout family: the float kernels take F32 / F16 / BF16, fmv the rest
+void fmv_any(sycl::queue & q, const Wt & w, const FSegs & S, int cols, int T, const int8_t * xq, const float * xd, const float * xs,
+             const float * x) {
+    if (w.ktype == q::F32 || w.ktype == q::F16 || w.ktype == q::BF16) fmvf(q, w.ktype, S, cols, T, x, cols);
+    else fmv(q, w.ktype, S, cols, T, xq, xd, xs);
+}
+
 // quantize 32 consecutive values held 8 per work-item by 4 neighbouring lanes (lane & ~3 .. +3) of a sub-group
 inline void quant32x8(const sycl::sub_group & sg, const float (&v)[8], int8_t * q, float * d, float * s, bool writer) {
     float am = 0.0f, su = 0.0f;
@@ -6957,8 +7055,10 @@ inline void exp_copy_rows(const uint8_t * src, uint8_t * dst, int r0, int nr, in
     const size_t nb = cols / 32, nsb = cols / 256;
     size_t off[3] = {}, str[3] = {};
     int np = 0;
-    if constexpr (F == q::Q4_K || F == q::Q5_K || F == q::Q6_K) {  // raw rows, rb bytes each (a multiple of 4)
+    if constexpr (F == q::Q4_K || F == q::Q5_K || F == q::Q6_K || F == q::Q8_0 || F == q::Q5_1) {  // raw rows, rb bytes each (a multiple of 4)
         off[0] = 0, str[0] = rb, np = 1;
+    } else if constexpr (F == Q8_0E) {
+        off[0] = 0, str[0] = cols, off[1] = (size_t) rows_e * cols, str[1] = nb * 2, np = 2;
     } else if constexpr (F == IQ3_XXSR) {
         off[0] = 0, str[0] = nb * 8, off[1] = (size_t) rows_e * nb * 8, str[1] = nb * 4, off[2] = (size_t) rows_e * nb * 12, str[2] = nsb * 2, np = 3;
     } else if constexpr (F == IQ3_SR) {
@@ -7787,6 +7887,10 @@ void Engine::fused_alloc() {
     f_sd_ = dev(FT * 16);
     f_ss_ = dev(FT * 16);
     f_emb_ = dev(FT * D);
+    f_eq_ = sycl::malloc_device<int8_t>((size_t) FT * h.n_embd, q_);
+    allocs_.push_back(f_eq_);
+    f_eqd_ = dev((size_t) FT * h.n_embd / 32);
+    f_eqs_ = dev((size_t) FT * h.n_embd / 32);
     f_key_ = dev(FT * HD);
     f_val_ = dev(FT * D);
     f_nrm_ = dev(FT * HD);
@@ -8143,7 +8247,9 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
         auto gu5_s = [&](auto ftag) {
             if (L.gate_shexp.ktype == q::Q5_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q5_KR>{});
             else if (L.gate_shexp.ktype == q::Q4_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q4_KR>{});
+            else if (L.gate_shexp.ktype == q::Q6_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q6_KR>{});
             else if (L.gate_shexp.ktype == q::Q8_0R) gu5(ftag, std::integral_constant<uint32_t, q::Q8_0R>{});
+            else if (L.gate_shexp.ktype == Q6_KP) gu5(ftag, std::integral_constant<uint32_t, Q6_KP>{});
             else throw std::runtime_error("qwen4 fused: shared expert format");
         };
         switch (L.gate_exps.ktype) {
@@ -8152,8 +8258,13 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
             case IQ4_XSR: gu5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
             case q::Q4_K: gu5_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
             case q::Q5_K: gu5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
+            case q::Q6_K: gu5_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+            case q::Q8_0: gu5_s(std::integral_constant<uint32_t, q::Q8_0>{}); break;
+            case q::Q5_1: gu5_s(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // UD-Q5_K_XL, raw file layout
             case Q4_KE: gu5_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
             case Q5_KE: gu5_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
+            case Q6_KE: gu5_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
+            case Q8_0E: gu5_s(std::integral_constant<uint32_t, Q8_0E>{}); break;
             default: throw std::runtime_error("qwen4 fused: expert gate format");
         }
         MK("moe gu");
@@ -8171,18 +8282,23 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
         auto dn5_s = [&](auto dtag) {
             if (L.down_shexp.ktype == q::Q5_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
             else if (L.down_shexp.ktype == q::Q4_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
+            else if (L.down_shexp.ktype == q::Q6_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q6_KR>{});
             else if (L.down_shexp.ktype == q::Q8_0R) dn5(dtag, std::integral_constant<uint32_t, q::Q8_0R>{});
+            else if (L.down_shexp.ktype == Q6_KP) dn5(dtag, std::integral_constant<uint32_t, Q6_KP>{});
             else throw std::runtime_error("qwen4 fused: shared down format");
         };
         switch (L.down_exps.ktype) {
             case IQ3_SR: dn5_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
             case IQ4_XSR: dn5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
             case IQ3_XXSR: dn5_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
+            case q::Q4_K: dn5_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
             case q::Q5_K: dn5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
             case q::Q6_K: dn5_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+            case q::Q8_0: dn5_s(std::integral_constant<uint32_t, q::Q8_0>{}); break;
             case Q4_KE: dn5_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
             case Q5_KE: dn5_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
             case Q6_KE: dn5_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
+            case Q8_0E: dn5_s(std::integral_constant<uint32_t, Q8_0E>{}); break;
             default: throw std::runtime_error("qwen4 fused: expert down format");
         }
         if (cpum) {
@@ -8293,11 +8409,16 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         const int32_t * dt = f_tok_;
         const uint8_t * ep = m_.tok_embd.p;
         const size_t erb = m_.tok_embd.row_bytes;
+        const uint32_t et = m_.tok_embd.type;
+        const q::BlockShape bs = q::shape(et);
+        if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
         float * r = f_res_;
         q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
             const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
+            const uint8_t * row = ep + (size_t) dt[tt] * erb;
             float v[32];
-            q::decode32(q::IQ4_NL, ep + (size_t) dt[tt] * erb + (e0 / 32) * 18, 0, v);
+            if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { v[j] = x; }, q::Tabs{});
+            else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
@@ -8309,7 +8430,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     float * rc = f_res_, * ro = f_res2_;
     auto mixer = [&](const Wt & norm, const Wt & down, const Wt & up, float * lo) {
         if (sk_hc) return;
-        if (pd1) {
+        if (pd1 && down.ktype == q::Q8_0R) {
             hcpd(q_, T, rc, add_out ? ro : nullptr, add_out, add_inj, 264, norm.f32(), f_xn_, down, lo, 264, 1.0f / (float) h.hc, eps);
             if (add_out) std::swap(rc, ro);
             MK("hc down");
@@ -8336,14 +8457,28 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 else fple_rows(pos0, T);
             }
             q_.memcpy(f_emb_, f_emb_host_, (size_t) T * D * sizeof(float));
+            static const bool plemrg = !getenv("Q4_NO_PLE_MERGE") && L.ple_key.ktype == L.ple_value.ktype;
+            if (is_q8(L.ple_key.ktype) || is_q8(L.ple_value.ktype)) {
+                quant_x(q_, f_emb_, T * D, Q8{f_eq_, f_eqd_, f_eqs_});  // the int8 copies of f_emb_ (f_eqd_/f_eqs_ are this step's scratch)
+            }
             if (add_out) {  // combine the previous block first (the n-gram gate reads the residual)
                 k_hcpre(q_, T, rc, add_out, add_inj, 264, L.hc_attn_norm.f32(), f_xn_, xq, xd, xs, eps);
                 add_out = add_inj = nullptr;
             }
-            FSegs sp;
-            sp.add(L.ple_key, f_key_, HD);
-            sp.add(L.ple_value, f_val_, D);
-            fmvf(q_, L.ple_key.ktype, sp, D, T, f_emb_, D);
+            if (plemrg) {
+                FSegs sp;
+                sp.add(L.ple_key, f_key_, HD);
+                sp.add(L.ple_value, f_val_, D);
+                if (is_q8(L.ple_key.ktype)) fmv(q_, L.ple_key.ktype, sp, D, T, f_eq_, f_eqd_, f_eqs_);
+                else fmvf(q_, L.ple_key.ktype, sp, D, T, f_emb_, D);
+            } else {
+                FSegs sp;
+                sp.add(L.ple_key, f_key_, HD);
+                fmv_any(q_, L.ple_key, sp, D, T, f_eq_, f_eqd_, f_eqs_, f_emb_);
+                sp = FSegs{};
+                sp.add(L.ple_value, f_val_, D);
+                fmv_any(q_, L.ple_value, sp, D, T, f_eq_, f_eqd_, f_eqs_, f_emb_);
+            }
             k_fple(q_, T, f_key_, f_val_, rc, L.ple_norm_key.f32(), L.ple_norm_query.f32(), L.ple_norm_conv.f32(), L.ple_conv1d.p,
                    L.ple_conv1d.type, ple_hist_, save_on_ ? ple_save_ : nullptr, f_nrm_, eps);
             MK("ple");
@@ -8389,9 +8524,9 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 MK("dn qkvz");
             } else {
                 s2.add(L.beta_alpha, f_ba_, 2 * h.ssm_heads);
-                fmv(q_, L.qkv_gate.ktype, s1, D, T, xq, xd, xs);
+                fmv_any(q_, L.qkv_gate, s1, D, T, xq, xd, xs, nullptr);
                 MK("dn qkvz");
-                fmv(q_, L.beta_alpha.ktype, s2, D, T, xq, xd, xs);
+                fmv_any(q_, L.beta_alpha, s2, D, T, xq, xd, xs, nullptr);
                 MK("dn ba");
             }
             static const bool rec2 = getenv("Q4_DREC2") != nullptr;  // fused conv + recurrence: measured slower (16 work-groups)
@@ -8413,10 +8548,22 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("dn out");
         } else {
             FSegs s1, sk;
-            s1.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
-            s1.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
-            s1.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
-            fmv(q_, L.wq.ktype, s1, D, T, xq, xd, xs);
+            if (L.wq.ktype == L.wk.ktype && L.wq.ktype == L.wv.ktype) {
+                s1.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
+                s1.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
+                s1.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
+                fmv_any(q_, L.wq, s1, D, T, xq, xd, xs, f_mixed_);
+            } else {
+                FSegs sq;
+                sq.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
+                fmv_any(q_, L.wq, sq, D, T, xq, xd, xs, nullptr);
+                FSegs sk2;
+                sk2.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
+                fmv_any(q_, L.wk, sk2, D, T, xq, xd, xs, nullptr);
+                FSegs sv;
+                sv.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
+                fmv_any(q_, L.wv, sv, D, T, xq, xd, xs, nullptr);
+            }
             MK("qsa qkv");
             sk.add(L.idx_k, f_kr_, h.idx_dim);
             fmvf(q_, L.idx_k.ktype, sk, D, T, f_mixed_, D);
@@ -8520,15 +8667,22 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 case IQ4_XSR: gu(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
                 case q::Q4_K: gu(std::integral_constant<uint32_t, q::Q4_K>{}); break;
                 case q::Q5_K: gu(std::integral_constant<uint32_t, q::Q5_K>{}); break;
+                case q::Q6_K: gu(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+                case q::Q8_0: gu(std::integral_constant<uint32_t, q::Q8_0>{}); break;
+                case q::Q5_1: gu(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // UD-Q5_K_XL, raw file layout
                 case Q4_KE: gu(std::integral_constant<uint32_t, Q4_KE>{}); break;
                 case Q5_KE: gu(std::integral_constant<uint32_t, Q5_KE>{}); break;
+                case Q6_KE: gu(std::integral_constant<uint32_t, Q6_KE>{}); break;
+                case Q8_0E: gu(std::integral_constant<uint32_t, Q8_0E>{}); break;
                 default: throw std::runtime_error("qwen4 fused: expert gate format");
             }
             MK("moe gu");
             switch (L.gate_shexp.ktype) {
                 case q::Q5_KR: k_fgu<q::Q5_KR, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
                 case q::Q4_KR: k_fgu<q::Q4_KR, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
+                case q::Q6_KR: k_fgu<q::Q6_KR, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
                 case q::Q8_0R: k_fgu<q::Q8_0R, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
+                case Q6_KP: k_fgu<Q6_KP, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
                 default: throw std::runtime_error("qwen4 fused: shared expert format");
             }
             MK("moe gu shared");
@@ -8541,7 +8695,9 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             auto dn_s = [&](auto dtag) {
                 if (L.down_shexp.ktype == q::Q5_KR) dn(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
                 else if (L.down_shexp.ktype == q::Q4_KR) dn(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
+                else if (L.down_shexp.ktype == q::Q6_KR) dn(dtag, std::integral_constant<uint32_t, q::Q6_KR>{});
                 else if (L.down_shexp.ktype == q::Q8_0R) dn(dtag, std::integral_constant<uint32_t, q::Q8_0R>{});
+                else if (L.down_shexp.ktype == Q6_KP) dn(dtag, std::integral_constant<uint32_t, Q6_KP>{});
                 else throw std::runtime_error("qwen4 fused: shared down format");
             };
             switch (L.down_exps.ktype) {
@@ -8551,9 +8707,12 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 case q::Q4_K: dn_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
                 case q::Q5_K: dn_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
                 case q::Q6_K: dn_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+                case q::Q8_0: dn_s(std::integral_constant<uint32_t, q::Q8_0>{}); break;
+                case q::Q5_1: dn_s(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // UD-Q5_K_XL, raw file layout
                 case Q4_KE: dn_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
                 case Q5_KE: dn_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
                 case Q6_KE: dn_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
+                case Q8_0E: dn_s(std::integral_constant<uint32_t, Q8_0E>{}); break;
                 default: throw std::runtime_error("qwen4 fused: expert down format");
             }
         }
@@ -8586,7 +8745,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         FSegs so;
         so.add(m_.output, f_logits_, V);
         MK("final mix");
-        if (!sk_head) fmv(q_, m_.output.ktype, so, D, T, xq, xd, xs);
+        if (!sk_head) fmv_any(q_, m_.output, so, D, T, xq, xd, xs, nullptr);
         MK("head");
         k_argmax(q_, T, f_logits_, V, f_am_);
         q_.memcpy(f_am_host_, f_am_, (size_t) T * sizeof(int32_t));
@@ -8924,3 +9083,4 @@ void Engine::ftest() {
 }
 
 }  // namespace ink::qwen4
+
