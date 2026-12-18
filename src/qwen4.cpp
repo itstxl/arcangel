@@ -3452,12 +3452,15 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     }
     ple_pre_ = nullptr;
     lend_end();
-    if (!all) {
+    if (!all && defer_refresh_) deferred_n_ += n;
+    if (!all && !defer_refresh_) {
         // the experts this prompt used into the cache (~250 ms for a full refresh); with the device-managed cache a
-        // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions
+        // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions. A prompt read in several
+        // calls (defer_refresh) refreshes once, after its last part: the counts keep growing until then
         static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
-        refresh_cache(!dcache_ || n >= rmin);
+        refresh_cache(!dcache_ || n + deferred_n_ >= rmin);
         since_refresh_ = 0;
+        deferred_n_ = 0;
     }
     return logits_host_;
 }
