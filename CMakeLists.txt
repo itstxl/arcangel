@@ -146,6 +146,8 @@ target_link_libraries(bench-qwen4 PRIVATE inkcore)
 
 add_executable(test-qwen4 tests/test_qwen4.cpp)
 target_link_libraries(test-qwen4 PRIVATE inkcore)
+add_executable(test-qwen4-cpu tests/test_qwen4_cpu.cpp)
+target_link_libraries(test-qwen4-cpu PRIVATE inkcore)
 
 add_executable(test-tp tests/test_tp.cpp)
 target_link_libraries(test-tp PRIVATE inkcore)
@@ -172,6 +174,8 @@ target_link_libraries(bench-spec PRIVATE inkcore)
 
 add_executable(bench-cpu-experts tests/bench_cpu_experts.cpp)
 target_link_libraries(bench-cpu-experts PRIVATE inkcore)
+add_executable(test-cpu-experts tests/test_cpu_experts.cpp)
+target_link_libraries(test-cpu-experts PRIVATE inkcore)
 
 add_executable(bench-decode tools/bench_decode.cpp)
 target_link_libraries(bench-decode PRIVATE inkcore)

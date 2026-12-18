@@ -113,7 +113,15 @@ card in [cards.tsv](../cards.tsv) (on two B580s, UD-Q4_K_XL with a 192k context)
 # ~/.config/arcangel/arcangel.env
 ARCANGEL_TP=2
 # ARCANGEL_TP_DEVS=0,1      # the two cards, in ARCANGEL_DEVICE numbering (default: the two discrete cards with the most memory)
+# ARCANGEL_TP_SPLIT=704     # Inkling: the expert width the first card takes, of 1152 (default: half, or more on the
+                            # card with more room when half does not fit the other)
 ```
+
+Two different cards (Inkling): the experts are split evenly unless that leaves one card without room for its engine.
+Then more of them go to the other card, in steps of 64 (`tensor parallel` log line: `expert width 640 + 512`). On a
+B580 that also drives the desktop paired with an Arc Pro B50, UD-Q4_K_XL does not fit half and half. The card with
+more of the experts does more of every token's work, so set `ARCANGEL_TP_SPLIT` by hand only when the automatic choice
+fails to load.
 
 It is new. Inkling: checked with both halves on one B580 (the answers match the single-card engine's), and by a
 user on two Arc Pro B70s (151 tok/s with speculative decoding, with an earlier exchange scheme). Qwen4: checked with

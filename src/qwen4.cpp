@@ -7850,6 +7850,26 @@ void Engine::fused_alloc() {
                 if (!hev_->ok()) hev_.reset();
             }
             std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads)\n", cpu_->threads());
+        } else {  // say why: the misses are then read by the GPU from system RAM over PCIe (slower)
+            std::string why;
+            if (getenv("Q4_NO_CPU")) {
+                why = "Q4_NO_CPU is set";
+            } else if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
+                why = "this CPU lacks AVX2 / FMA / F16C";
+            } else {
+                auto name = [](uint32_t t) {
+                    const TypeInfo * ti = type_info(t);
+                    return std::string(ti ? ti->name : "?");
+                };
+                for (int il = 0; il < nld_ && why.empty(); ++il) {
+                    const Layer & L = m_.layers[il];
+                    if (L.gate_exps.ktype != L.up_exps.ktype || !CpuMoe::supports(L.gate_exps.ktype, L.down_exps.ktype))
+                        why = "no CPU kernel for layer " + std::to_string(il) + "'s expert formats (gate " + name(L.gate_exps.type) + ", up " +
+                              name(L.up_exps.type) + ", down " + name(L.down_exps.type) + "; the CPU reads Q4_K, Q5_K, Q6_K, " +
+                              "IQ4_XS, IQ3_S and IQ3_XXS experts)";
+                }
+            }
+            std::fprintf(stderr, "qwen4: cache misses read by the GPU from system RAM over PCIe, not computed on the CPU: %s\n", why.c_str());
         }
     }
     f_miss_ = devi(2);

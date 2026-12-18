@@ -1474,6 +1474,20 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     for (int ip = 0; ip < h.n_layer; ++ip)
         cpu_layer_[ip] = cpu_on && ip < (int) m.offloaded.size() && m.offloaded[ip] && CpuExperts::supports(m.layers[ip].gate_up.ktype) &&
                          CpuExperts::supports(m.layers[ip].down.ktype);
+    {  // offloaded layers the CPU does not compute: say so (they are read by the GPU over PCIe, much slower)
+        std::string pcie;
+        for (int ip = 0; ip < h.n_layer; ++ip) {
+            if (ip >= (int) m.offloaded.size() || !m.offloaded[ip] || cpu_layer_[ip]) continue;
+            auto name = [](uint32_t kt) {
+                const TypeInfo * ti = type_info(kt >= 1000 ? kt - 1000 : kt);
+                return std::string(ti ? ti->name : "?");
+            };
+            pcie += (pcie.empty() ? "" : ", ") + std::to_string(ip) + " (" + name(m.layers[ip].gate_up.ktype) + " / " + name(m.layers[ip].down.ktype) + ")";
+        }
+        if (!pcie.empty())
+            std::fprintf(stderr, "offload: layers %s: %s, so the GPU reads their experts from system RAM over PCIe (slow)\n", pcie.c_str(),
+                         cpu_on ? "no CPU kernel for these expert formats" : "CPU experts off (ARCANGEL_CPU_EXPERTS=0)");
+    }
     if (std::find(cpu_layer_.begin(), cpu_layer_.end(), true) != cpu_layer_.end()) {
         cpu_ = std::make_unique<CpuExperts>();
         hx_ = sycl::malloc_host<float>((size_t) D + 2 * 64, q_);

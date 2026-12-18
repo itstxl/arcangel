@@ -16,7 +16,7 @@ namespace ink::qwen4 {
 namespace {
 
 // the repacked expert layouts of qwen4.cpp (lossless planes of the file's K-quant and IQ blocks)
-constexpr uint32_t IQ3_SR = 2021, IQ4_XSR = 2023;
+constexpr uint32_t IQ3_XXSR = 2018, IQ3_SR = 2021, IQ4_XSR = 2023;
 constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
 
 inline void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
@@ -408,11 +408,50 @@ __attribute__((target("avx2,fma,f16c"))) void row_iq3_sr(const uint8_t * mat, in
     for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
 }
 
+// one row of an IQ3_XXSR matrix (UD-Q2_K_XL's gate and up): [grid indices: R x nb x 8][sign/scale words: R x nb x 4]
+// [d: R x nsb x 2]. As row_iq3_sr: a 32-value block's 8 codebook words (unsigned magnitudes <= 62) gathered into one
+// vector, its signs applied to the activations (maddubs: unsigned weights x signed activations, no saturation:
+// 2 x 62 x 127 < 32767), then a scale per block. The 32 sign bits: four 7-bit groups, each with its parity bit.
+inline uint32_t ksign8(uint32_t s7) { return s7 | ((uint32_t) (__builtin_popcount(s7) & 1) << 7); }
+
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_iq3_xxsr(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    const uint8_t * gp = mat + (size_t) r * nb * 8;
+    const uint8_t * sp = mat + (size_t) R * nb * 8 + (size_t) r * nb * 4;
+    const uint8_t * dp = mat + (size_t) R * nb * 12 + (size_t) r * nsb * 2;
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const float d = h2f(dp + sb * 2) * 0.5f;
+        for (int c = 0; c < 8; ++c) {
+            const size_t ib = sb * 8 + c;
+            const uint8_t * qs = gp + ib * 8;
+            uint32_t a;
+            std::memcpy(&a, sp + ib * 4, 4);
+            const float s = d * (0.5f + (float) (a >> 28));
+            alignas(32) uint32_t gw[8];
+            for (int k = 0; k < 8; ++k) gw[k] = tables::iq3xxs_grid[qs[k]];
+            const __m256i wu = _mm256_load_si256((const __m256i *) gw);
+            const uint32_t sg32 = ksign8(a & 127) | ksign8((a >> 7) & 127) << 8 | ksign8((a >> 14) & 127) << 16 | ksign8((a >> 21) & 127) << 24;
+            const __m256i sm = signmask32(sg32);
+            for (int t = 0; t < nt; ++t) {
+                const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+                const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, _mm256_sign_epi8(xv, sm)), ones);
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(s * x[t].d[ib]), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
+}
+
 template <int nt> void row_dot_t(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
     if (fmt == Q4_KE) row_q45<false, nt>(mat, R, cols, r, x, out);
     else if (fmt == Q5_KE) row_q45<true, nt>(mat, R, cols, r, x, out);
     else if (fmt == IQ4_XSR) row_iq4_xsr<nt>(mat, R, cols, r, x, out);
     else if (fmt == IQ3_SR) row_iq3_sr<nt>(mat, R, cols, r, x, out);
+    else if (fmt == IQ3_XXSR) row_iq3_xxsr<nt>(mat, R, cols, r, x, out);
     else row_q6<nt>(mat, R, cols, r, x, out);
 }
 
@@ -459,7 +498,7 @@ __attribute__((target("avx2,fma"))) void quant_k(const float * v, int n, int8_t 
 }  // namespace
 
 bool CpuMoe::supports(uint32_t g, uint32_t d) {
-    auto ok = [](uint32_t f) { return f == Q4_KE || f == Q5_KE || f == Q6_KE || f == IQ4_XSR || f == IQ3_SR; };
+    auto ok = [](uint32_t f) { return f == Q4_KE || f == Q5_KE || f == Q6_KE || f == IQ4_XSR || f == IQ3_SR || f == IQ3_XXSR; };
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && ok(g) && ok(d);
 }
 

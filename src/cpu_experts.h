@@ -1,7 +1,8 @@
 // Routed experts on the CPU, for expert offloading: the experts of some layers stay in pinned system RAM
 // (INK_OFFLOAD) and, during decode, the CPU computes their gate-up, SITU and down for the chosen experts, since
 // it reads system RAM ~3x faster than the GPU can over PCIe. Formats: the repacked NVFP4R and Q8_0R layouts
-// (what UD-Q4_K_XL's experts use). AVX2 int8 dot products, a scalar fallback.
+// (what UD-Q4_K_XL's experts use), the K-quant / Q5_0 ones, and Q2_0R, IQ2_SR, IQ2_XXSR, IQ2_XSR, IQ1_SR (UD-Q2_K_XL's), each 32
+// values of the last five decoded to int8 first. AVX2 int8 dot products, a scalar fallback.
 #pragma once
 
 #include "model.h"

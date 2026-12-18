@@ -27,7 +27,45 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   conversations; a request goes to the card holding its conversation. The engines share one pinned host copy of the
   experts and one mapping of the n-gram table (C API `ink_open_shared`) where two servers would each pin their own.
   Qwen4 UD-Q2_K_XL on a Pro B50 + B580: 13.6 GiB of host RAM instead of 26.6 GiB for two servers, same speed.
-
+- **Docker / installer: `tokenizers` pinned below 1.0.** tokenizers 1.0 dropped `Tokenizer.token_to_id`, which the
+  server uses (Qwen4's stop token, the tool-call parser), so a freshly built image or install crashed at start-up
+  (`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'token_to_id'`).
+- **Tensor parallel: fixed a hang.** A card waiting for the other card's half of an exchange could go to sleep just
+  after that half arrived and then wait for the next one, which after an operation's last exchange never comes: the
+  request stalled for good with both cards idle and nothing in the log. It struck within a few to ~30 requests on a
+  B580 + Arc Pro B50 pair (cards of different speed wait on each other more often). Qwen4's two-card mode shares the
+  code.
+- **Tensor parallel: uneven expert splits (Inkling).** When half of the experts does not leave a card room for its
+  engine (two different cards, or one that also drives the desktop), more of them go to the other card, in steps of
+  64 of the 1152-wide expert layer, as few as are needed. `ARCANGEL_TP_SPLIT=n` sets the first card's width by hand.
+  The log line shows the split (`expert width 640 + 512`). Inkling UD-Q4_K_XL now runs on a B580 (with the desktop
+  on it) + Arc Pro B50 at 96k context: 704 + 448, 95-102 tok/s on code, 181 on a file rewrite.
+- **Tensor parallel: the drafter's VRAM reserve only on the lead card.** The room the server keeps free for DFlash2
+  while the engine sizes itself was also kept on the second card, where the drafter never runs (420 MiB). That was
+  the difference for Inkling UD-Q4_K_XL at 32k context on a B580 (with the desktop on it) + Arc Pro B50.
+- **Inkling expert offloading: AVX2 kernels for Q4_K, Q5_K and Q5_0 experts (#19)**, for files whose offloaded
+  experts use them (the shipped UD-Q4_K_XL's are NVFP4 and Q8_0, which the CPU already computed).
+- **Inkling expert offloading with UD-Q2_K_XL: the CPU computes the offloaded experts.** The CPU kernels read none of
+  UD-Q2_K_XL's expert formats, so every offloaded layer was read by the GPU over PCIe on every token, without the
+  hot-expert cache. They now read Q2_0, IQ2_S, IQ2_XXS, IQ2_XS and IQ1_S too, decoded in AVX2 registers: on an Arc
+  Pro B50 with `INK_OFFLOAD=once` and a B580-sized expert cache, 67-73 tok/s on new code (32-38 over PCIe), 98 on a
+  file rewrite (64-65), 57-62 on short answers (35-36).
+  Offloaded layers the CPU still cannot compute are named in the log. `test-cpu-experts` checks the CPU's output
+  against the weights decoded from the file. Note: UD-Q2_K_XL can fail `bench/longctx.py multi` (60k tokens), with
+  or without offloading and on either card: at greedy decoding its reasoning can turn to reciting the filler and
+  never answer. Which runs fall into it is decided by near ties (top-two gaps under 0.1 logits) and small run-to-run
+  differences; it is the model's behaviour, not a wrong result (replaying a failing run's tokens through plain
+  decoding differs only at near ties, and a B50 without offload recites the same way once on that path).
+- **Qwen4 UD-Q3_K_XL: the CPU computes the hot-expert cache's misses (#18).** AVX2 kernels for its IQ3_S and IQ4_XS
+  experts (mean KL against llama.cpp 0.0077, GPU-only 0.0071). On a B580 with 32 GB single-channel DDR5 (Core Ultra 5
+  250K Plus, 96k context, 8-bit K/V): 65 tok/s short answer, 73 new code, 81 file rewrite. UD-Q3_K_XL is not an
+  installer recipe yet. Also: a CPU gate / up format other than Q4_K / Q5_K takes the per-row kernel.
+- **Qwen4 UD-Q2_K_XL: the CPU computes the hot-expert cache's misses.** Its gate and up experts are IQ3_XXS, which
+  the CPU kernels did not read, so every expert missing from the VRAM cache was read by the GPU over PCIe. The CPU
+  now reads IQ3_XXS too (IQ3_S and IQ4_XS down were added in #18). When the CPU still does not compute the misses
+  (other formats, `Q4_NO_CPU`, a CPU without AVX2 / FMA / F16C) the start-up log says why. `test-qwen4-cpu` checks
+  the CPU kernels against the file's weights. Arc Pro B50, 256k context, 8-bit K/V (165 of 256 experts cached): 500
+  tokens after an 80k-90k prompt at 67-71 tok/s, against 65-70 with the misses read over PCIe.
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500

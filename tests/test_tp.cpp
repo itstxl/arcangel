@@ -43,6 +43,7 @@ struct Trace {
     std::vector<std::vector<float>> logits;  // labelled rows
     std::vector<std::string> label;
     std::vector<int> sampled;
+    std::vector<int> seq;  // the greedy tokens fed back (the drafts, sampling and timing start from them)
     double step_ms = 0, prefill_tps = 0, verify8_ms = 0;
     void add(const std::string & l, const float * p, size_t n) {
         label.push_back(l);
@@ -50,8 +51,10 @@ struct Trace {
     }
 };
 
-// The same script on either engine (E = FastEngine or TpEngine).
-template <typename E> Trace script(E & eng, int L, size_t V) {
+// The same script on either engine (E = FastEngine or TpEngine). force: the tokens to feed back instead of this
+// engine's own greedy picks (the reference engine's), so a near tie that flips one top-1 changes that row only
+// instead of every row after it (each engine continuing its own text).
+template <typename E> Trace script(E & eng, int L, size_t V, const std::vector<int> * force = nullptr) {
     Trace tr;
     const auto ts = clk::now();
     auto mark = [&](const char * what) {
@@ -70,13 +73,15 @@ template <typename E> Trace script(E & eng, int L, size_t V) {
     // greedy decoding
     const int N = 12;
     std::vector<int> seq;
-    int t = argmax(lg.data(), V);
+    auto pick = [&](const float * l, int i) { return force && i < (int) force->size() ? (*force)[i] : argmax(l, V); };
+    int t = pick(lg.data(), 0);
     for (int i = 0; i < N; ++i) {
         seq.push_back(t);
         const auto & l = eng.step(t, L + i);
         tr.add("step " + std::to_string(i), l.data(), V);
-        t = argmax(l.data(), V);
+        t = pick(l.data(), i + 1);
     }
+    tr.seq = seq;
     mark("greedy steps");
     std::vector<int> draft = seq;  // the last few drafts wrong, as rejected drafts would be
     for (int i = 8; i < N; ++i) draft[i] = (draft[i] + 17) % 50000;
@@ -255,28 +260,34 @@ int main(int argc, char ** argv) {
                 void save(Snapshot & s, int p) { e.save(s, p); }
                 void restore(const Snapshot & s) { e.restore(s); }
             } w{tp};
-            b = script(w, L, V);
+            b = script(w, L, V, &a.seq);
         }
-        int fails = 0;
+        int fails = 0, ties = 0;
         double kmax = 0;
         for (size_t i = 0; i < a.logits.size(); ++i) {
             const double k = kl(a.logits[i].data(), b.logits[i].data(), V);
             const int ta = argmax(a.logits[i].data(), V), tb = argmax(b.logits[i].data(), V);
             kmax = std::max(kmax, k);
             // the single-card engine is not bit-reproducible (float atomics in attention and the experts): against
-            // itself it measured max KL 2.5e-2 over this script (TP_SELF=1), so the split must stay within that
-            const bool ok = ta == tb && k < 5e-2;
+            // itself it measured max KL 2.5e-2 over this script (TP_SELF=1) with a 1,500-token prompt, and 7.6e-2 with
+            // 4,096 tokens (Arc Pro B50, 2026-12-15), so the split must stay within 1e-1.
+            // A different top-1 is a near tie, not an error, when the two tokens are within 0.1 logits on both
+            // engines (B50 vs B580 split, 4096-token prompt: 23.075 vs 23.016 single, 23.200 vs 23.204 split)
+            const double ga = a.logits[i][ta] - a.logits[i][tb], gb = b.logits[i][tb] - b.logits[i][ta];
+            const bool tie = ta != tb && ga < 0.1 && gb < 0.1;
+            const bool ok = (ta == tb || tie) && k < 1e-1;
             if (!ok) ++fails;
-            if (!ok || std::getenv("VERBOSE"))
-                std::printf("%-5s %-32s top %6d / %6d  KL %.2e\n", ok ? "ok" : "FAIL", a.label[i].c_str(), ta, tb, k);
+            ties += ok && tie;
+            if (!ok || tie || std::getenv("VERBOSE"))
+                std::printf("%-5s %-32s top %6d / %6d  KL %.2e  gaps %.3f / %.3f\n", ok ? (tie ? "tie" : "ok") : "FAIL", a.label[i].c_str(), ta, tb, k, ga, gb);
         }
         int sdiff = 0;
         for (size_t i = 0; i < a.sampled.size(); ++i) {
             sdiff += a.sampled[i] != b.sampled[i];
             if (a.sampled[i] != b.sampled[i]) std::printf("sampled %zu: %d / %d\n", i, a.sampled[i], b.sampled[i]);
         }
-        std::printf("%zu logit rows: %d differ in top-1 or KL >= 5e-2, max KL %.2e; sampled tokens: %d of %zu differ%s\n", a.logits.size(),
-                    fails, kmax, sdiff, a.sampled.size(), sdiff ? " (a near tie can flip a sample)" : "");
+        std::printf("%zu logit rows: %d differ in top-1 or KL >= 1e-1 (%d near ties accepted), max KL %.2e; sampled tokens: %d of %zu differ%s\n", a.logits.size(),
+                    fails, ties, kmax, sdiff, a.sampled.size(), sdiff ? " (a near tie can flip a sample)" : "");
         std::printf("timing          single   split\n");
         std::printf("  decode ms     %6.2f  %6.2f\n", a.step_ms, b.step_ms);
         std::printf("  verify 8 ms   %6.2f  %6.2f\n", a.verify8_ms, b.verify8_ms);

@@ -62,9 +62,14 @@ struct TpLink {
     // wait until shard s has published its n-th copy
     void take(int s, uint64_t n) {
         const auto t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        for (uint64_t k = 0; published[s].load(std::memory_order_acquire) <= n; ++k) {
+        for (uint64_t k = 0;; ++k) {
+            const uint64_t v = published[s].load(std::memory_order_acquire);
+            if (v > n) break;
             if (abort.load(std::memory_order_relaxed)) throw std::runtime_error("tensor parallel: the other shard failed");
-            if (k > 4096) published[s].wait(published[s].load(std::memory_order_acquire), std::memory_order_acquire);
+            // sleep only while the value is still the one just checked: a fresh load here could already be n + 1,
+            // published (and notified) in between, and the wait would then sleep until the next publish, which after
+            // an operation's last exchange never comes (a hang with both shards asleep)
+            if (k > 4096) published[s].wait(v, std::memory_order_acquire);
             else __builtin_ia32_pause();
         }
         if (abort.load(std::memory_order_relaxed)) throw std::runtime_error("tensor parallel: the other shard failed");

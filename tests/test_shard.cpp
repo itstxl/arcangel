@@ -133,5 +133,57 @@ int main(int argc, char ** argv) {
     }
     std::printf("%d tensors sliced %d ways, %d sample rows summed (worst relative error %.2e): %s\n", sliced, count, dots, worst,
                 failed ? "FAILED" : "ok");
-    return failed ? 1 : 0;
+
+    // An uneven expert split (two shards, ARCANGEL_TP_SPLIT / TpEngine's choice): shard 0 takes one split unit more
+    // of the expert width than half. The experts' parts put back together are the original bytes, and the shards'
+    // weight bytes add up to the model's plus what both hold (replicated tensors, but the LM head once).
+    int uneven_failed = 0, uneven = 0;
+    if (count == 2) {
+        const int unit = expert_split_unit(f, h), ff0 = h.n_ff / 2 + unit, ff1 = h.n_ff - ff0;
+        const Shard s0{0, 2, 0, ff0}, s1{1, 2, ff0, ff1};
+        uint64_t replicated = 0, sliced0 = 0, sliced1 = 0;
+        for (const GgufTensor & t : f.tensors()) {
+            std::vector<uint8_t> b0, b1;
+            const GgufTensor p0 = shard_tensor(t, h, s0, b0), p1 = shard_tensor(t, h, s1, b1);
+            if (b0.empty()) {
+                if (t.name != "output.weight") replicated += t.n_bytes;
+                continue;
+            }
+            sliced0 += b0.size();
+            sliced1 += b1.size();
+            const bool gu = t.name.find("ffn_gate_up_exps") != std::string::npos, dn = t.name.find("ffn_down_exps") != std::string::npos;
+            if (!gu && !dn) continue;
+            ++uneven;
+            const TypeInfo * ti = type_info(t.type);
+            const size_t rb = (size_t) (t.ne[0] / ti->block_elems) * ti->block_bytes;
+            const int64_t nmat = t.ne[2] * t.ne[3];
+            std::vector<uint8_t> back(t.n_bytes);
+            if (dn) {  // input columns [0, ff0) and [ff0, n_ff) of every row
+                const size_t o0 = (size_t) (ff0 / ti->block_elems) * ti->block_bytes, o1 = rb - o0;
+                for (int64_t r = 0; r < t.ne[1] * nmat; ++r) {
+                    std::memcpy(back.data() + r * rb, b0.data() + r * o0, o0);
+                    std::memcpy(back.data() + r * rb + o0, b1.data() + r * o1, o1);
+                }
+            } else {  // per matrix: [gate ff0 rows, up ff0 rows] and [gate ff1 rows, up ff1 rows]
+                for (int64_t m = 0; m < nmat; ++m) {
+                    uint8_t * dst = back.data() + (size_t) (m * t.ne[1]) * rb;
+                    const uint8_t * a = b0.data() + (size_t) (m * 2 * ff0) * rb, * b = b1.data() + (size_t) (m * 2 * ff1) * rb;
+                    std::memcpy(dst, a, (size_t) ff0 * rb);
+                    std::memcpy(dst + (size_t) ff0 * rb, b, (size_t) ff1 * rb);
+                    std::memcpy(dst + (size_t) h.n_ff * rb, a + (size_t) ff0 * rb, (size_t) ff0 * rb);
+                    std::memcpy(dst + (size_t) (h.n_ff + ff0) * rb, b + (size_t) ff1 * rb, (size_t) ff1 * rb);
+                }
+            }
+            const bool ok = p0.n_bytes == b0.size() && p1.n_bytes == b1.size() && std::memcmp(back.data(), t.data, t.n_bytes) == 0;
+            if (!ok) ++uneven_failed;
+            if (!ok || std::getenv("VERBOSE")) std::printf("%-5s %s split %d + %d\n", ok ? "ok" : "FAIL", t.name.c_str(), ff0, ff1);
+        }
+        const GgufTensor * head = f.tensor("output.weight");
+        const uint64_t w0 = shard_weight_bytes(f, h, s0), w1 = shard_weight_bytes(f, h, s1);
+        const bool sums = w0 == replicated + (head ? head->n_bytes : 0) + sliced0 && w1 == replicated + sliced1;
+        if (!sums) ++uneven_failed, std::printf("FAIL  shard weight bytes %llu + %llu do not add up\n", (unsigned long long) w0, (unsigned long long) w1);
+        std::printf("uneven expert split %d + %d (unit %d): %d expert tensors, weights %.0f + %.0f MiB: %s\n", ff0, ff1, unit, uneven,
+                    w0 / 1048576.0, w1 / 1048576.0, uneven_failed ? "FAILED" : "ok");
+    }
+    return failed || uneven_failed ? 1 : 0;
 }
