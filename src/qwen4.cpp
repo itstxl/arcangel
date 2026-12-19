@@ -1950,7 +1950,11 @@ GgufTensor slice_tensor(const GgufTensor & t, const Ranges & rows, const Ranges 
 }
 }  // namespace
 
-Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_(q) {
+Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, const Model * host_from) : q_(q) {
+    if (host_from && (tp_n != 1 || host_from->hp.tp_n != 1))
+        throw std::runtime_error("qwen4: shared host experts are for whole models, not tensor-parallel shards");
+    if (host_from && host_from->queue().get_context() != q.get_context())
+        throw std::runtime_error("qwen4: shared host experts need one SYCL context holding both cards");
     f0_ = std::make_unique<GgufFile>(path);
     const GgufFile & f = *f0_;
     if (f.get("general.architecture").s != "qwen4exp") throw std::runtime_error("qwen4: not a qwen4exp model");
@@ -1958,7 +1962,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
     const size_t k = p1.find("-00001-of-00002.gguf");
     if (k == std::string::npos) throw std::runtime_error("qwen4: expected the first of two shards (...-00001-of-00002.gguf)");
     p1.replace(k, 20, "-00002-of-00002.gguf");
-    f1_ = std::make_unique<GgufFile>(p1);
+    if (!host_from) f1_ = std::make_unique<GgufFile>(p1);  // with host_from, its mapping holds the n-gram table
 
     const std::string a = "qwen4exp.";
     auto gi = [&](const std::string & n) { return (int) f.get(a + n).as_int(); };
@@ -2222,9 +2226,16 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.ple_conv1d = dev(b + "ple_conv1d.weight");
         }
         L.gate_inp = dev(b + "ffn_gate_inp.weight");
-        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
-        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
-        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        if (host_from) {  // the other model's pinned host copies (visible to this card: one context)
+            const Layer & H = host_from->layers.at(il);
+            L.gate_exps = H.gate_exps;
+            L.up_exps = H.up_exps;
+            L.down_exps = H.down_exps;
+        } else {
+            L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
+            L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
+            L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        }
         L.gate_inp_shexp = dev(b + "ffn_gate_inp_shexp.weight");
         L.gate_shexp = dev(b + "ffn_gate_shexp.weight");
         L.up_shexp = dev(b + "ffn_up_shexp.weight");
@@ -2238,6 +2249,12 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.head_up = dev(b + "nextn.hc_head_up.weight");
         }
         (void) opt;
+    }
+    if (host_from) {  // the n-gram table: the other model's mapping
+        ple_table = host_from->ple_table;
+        ple_type = host_from->ple_type;
+        ple_row_bytes = host_from->ple_row_bytes;
+        return;
     }
     const GgufTensor & pt = need(*f1_, "per_layer_token_embd.weight");
     ple_table = pt.data;

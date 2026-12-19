@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for copy-drafting speculative decoding in server/inkling_server.py (no GPU/.so required)."""
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -560,6 +561,69 @@ def test_metrics_endpoint_over_http():
     assert m['arcangel_http_requests_total{code="404",method="GET",path="other"}'] == 1
 
 
+
+def test_metrics_device_labels():
+    """Several cards: every per-request family has one series a card from the start, and a request counts on its card."""
+    m = srv.Metrics(devices=["1", "0"])
+    s = parse_metrics(m.render())
+    for dev in ("0", "1"):
+        assert s[f'arcangel_requests_total{{device="{dev}",finish="stop"}}'] == 0
+        assert s[f'arcangel_completion_tokens_total{{device="{dev}"}}'] == 0
+        assert s[f'arcangel_generation_tokens_per_second_count{{device="{dev}"}}'] == 0
+    assert "arcangel_completion_tokens_total" not in s  # no unlabelled series beside the cards'
+    assert s["arcangel_queue_wait_seconds_count"] == 0  # the queue is the cards' together
+    timing = {"prompt_tokens": 100, "prompt_processed": 80, "prompt_s": 0.5, "completion_tokens": 40, "gen_s": 0.5}
+    m.request_done(timing, "stop", 0.0, 0.6, 1.1, device="0")
+    s = parse_metrics(m.render())
+    assert s['arcangel_requests_total{device="0",finish="stop"}'] == 1
+    assert s['arcangel_requests_total{device="1",finish="stop"}'] == 0
+    assert s['arcangel_completion_tokens_total{device="0"}'] == 40
+    assert s['arcangel_completion_tokens_total{device="1"}'] == 0
+    assert s['arcangel_generation_tokens_per_second_bucket{device="0",le="80"}'] == 1
+    assert s['arcangel_generation_tokens_per_second_bucket{device="1",le="+Inf"}'] == 0
+    assert s['arcangel_prefill_tokens_per_second_sum{device="0"}'] == 160.0
+
+
+def test_metrics_device_label_one_engine(monkeypatch):
+    """One engine: no device label unless ARCANGEL_DEVICE names its card."""
+    monkeypatch.delenv("ARCANGEL_DEVICE", raising=False)
+    assert srv.device_label(SimpleNamespace()) is None
+    assert "arcangel_completion_tokens_total 0" in srv.Metrics(devices=[None]).render()
+    monkeypatch.setenv("ARCANGEL_DEVICE", "1")
+    assert srv.device_label(SimpleNamespace()) == "1"
+    assert srv.device_label(SimpleNamespace(device=0)) == "0"
+
+
+def test_metrics_gauges_one_series_a_card():
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    tok = StubTokenizer({}, make_specials())
+    e0 = MockEngine(400, 98304, lambda seq: 6)
+    e1 = MockEngine(400, 262144, lambda seq: 6)
+    e0.device, e1.device = 0, 1
+    e1.tokens = list(range(1000))
+    s = make_server(e1, tok)
+    s.engines = [e1, e0]
+    s.pool, s.busy = threading.Condition(), [True, False]
+    s.args.name, s.args.kv_bits, s.args.kv_bits_list = "test-model", 8, [8, 4]
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics(devices=["1", "0"])
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=True))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        m = parse_metrics(urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/metrics").read().decode())
+    finally:
+        httpd.shutdown()
+    assert m['arcangel_requests_running{device="1"}'] == 1
+    assert m['arcangel_requests_running{device="0"}'] == 0
+    assert m['arcangel_context_size_tokens{device="1"}'] == 262144
+    assert m['arcangel_context_size_tokens{device="0"}'] == 98304
+    assert m['arcangel_context_used_tokens{device="1"}'] == 1000
+    assert m['arcangel_context_used_tokens{device="0"}'] == 0
+    assert m['arcangel_kv_cache_bits{device="0"}'] == 4
+    assert m["arcangel_requests_waiting"] == 0
+
 def test_metrics_only_listener_serves_no_api():
     import threading
     import urllib.error
@@ -806,3 +870,189 @@ def test_the_bench_order_keeps_every_long_prompt_cached():
             e.read = list(e.tokens)
         if rep >= 2:
             assert read == {"code": 3, "edit": 0, "follow": 0, "long": 0, "short": 3}
+
+
+# several cards in one process (--devices): one engine a card, requests side by side
+
+def make_pool_server(engines, tok, max_tokens=40):
+    import threading
+    s = make_server(engines[0], tok, max_tokens=max_tokens)
+    s.engines = engines
+    s.pool = threading.Condition()
+    s.busy = [False] * len(engines)
+    s.used = [0.0] * len(engines)
+    s.stats_lock = threading.Lock()
+    for i, e in enumerate(engines):
+        e.device = i
+    return s
+
+
+def test_card_choice_follows_the_conversation():
+    """A prompt goes to the card holding most of it; a new conversation to an empty card, then the least recently used;
+    a prompt too long for the free card waits for one it fits."""
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 512, lambda seq: 6), MockEngine(400, 512, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    a, b = list(range(10, 200)), list(range(300, 500))
+    assert s.acquire_card(a) == 0  # both empty: the first listed (the main card)
+    e0.tokens = a + [7]
+    assert s.acquire_card(b) == 1  # card 0 busy
+    e1.tokens = b
+    s.release_card(0)
+    s.release_card(1)
+    assert s.acquire_card(b + [1, 2]) == 1  # its follow-up goes back to its card
+    assert s.acquire_card(a + [7, 8]) == 0
+    s.release_card(0)
+    s.release_card(1)
+    s.used = [5.0, 1.0]
+    assert s.acquire_card([3, 4, 5]) == 1  # nothing shared, none empty: the least recently used
+    s.release_card(1)
+    e1.n_ctx = 64  # a long prompt fits only card 0: it waits for that card rather than failing on card 1
+    s.busy[0] = True
+    import threading
+    got = []
+    t = threading.Thread(target=lambda: got.append(s.acquire_card(list(range(100)))))
+    t.start()
+    t.join(0.2)
+    assert t.is_alive() and not got
+    s.release_card(0)
+    t.join(5)
+    assert got == [0]
+
+
+def test_stats_and_stash_gauge_cover_every_card():
+    """/stats' top-level context is the card's that finished a request last, not always the first card's; the stash
+    gauge counts every card's stashes."""
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    e0, e1 = MockEngine(400, 512, lambda seq: 6), MockEngine(400, 256, lambda seq: 6)
+    s = make_pool_server([e0, e1], StubTokenizer({}, make_specials()))
+    s.args.name, s.args.kv_bits, s.args.kv_bits_list = "test-model", 8, [8, 4]
+    s.version, s.metrics = "9.9.9", srv.Metrics()
+    e0.tokens, e1.tokens = [1] * 10, [2] * 20
+    e0.stash, e1.stash = [(10, [1])], [(10, [2]), (11, [3])]
+    top = lambda st: (st["n_ctx"], st["ctx_used"], st["kv_bits"])
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        get = lambda path: urllib.request.urlopen(url + path, timeout=5).read().decode()
+        try:
+            assert top(json.loads(get("/stats"))) == (512, 10, 8)  # no request yet: the first card
+            s.release_card(1)
+            st = json.loads(get("/stats"))
+            m = parse_metrics(get("/metrics"))
+        finally:
+            httpd.shutdown()
+            worker.join()
+    assert top(st) == (256, 20, 4)
+    assert st["cards"] == [{"device": 0, "busy": False, "n_ctx": 512, "ctx_used": 10, "kv_bits": 8},
+                           {"device": 1, "busy": False, "n_ctx": 256, "ctx_used": 20, "kv_bits": 4}]
+    assert sum(v for k, v in m.items() if k.startswith("arcangel_stashed_conversations")) == 3
+
+
+def test_cards_run_requests_side_by_side_with_their_own_answers():
+    import threading
+    # each request's continuation depends only on its own sequence: running on the wrong card changes the output
+    nxt = lambda seq: (seq[-1] * 7 + len(seq)) % 300 + 10
+    prompts = [[1, 2, 3, 4, 5, 6] * 3, [9, 8, 7] * 5]
+    tok = StubTokenizer({}, make_specials())
+    serial = []
+    for p in prompts:
+        eng = MockEngine(400, 512, nxt)
+        s = make_server(eng, tok, max_tokens=40)
+        s.tok.encode = lambda _p, add_special_tokens=False, p=p: SimpleNamespace(ids=list(p))
+        s.generate({"messages": [], "temperature": 0.0}, lambda k, v: None)
+        serial.append(list(eng.committed_hist))
+
+    inside, peak, lk = [0], [0], threading.Lock()
+
+    class SlowEngine(MockEngine):
+        def step(self, tok_, pos):
+            with lk:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            time.sleep(0.002)  # a GPU call: the other card's request runs meanwhile
+            with lk:
+                inside[0] -= 1
+            return super().step(tok_, pos)
+
+    engines = [SlowEngine(400, 512, nxt), SlowEngine(400, 512, nxt)]
+    s = make_pool_server(engines, tok)
+    by_text = {f"p{i}": p for i, p in enumerate(prompts)}
+    s.render = lambda body: body["p"]
+    s.tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=list(by_text[text]))
+    gate = threading.Barrier(len(prompts))
+    results = [None] * len(prompts)
+
+    def run(i):
+        gate.wait()
+        results[i] = s.generate({"messages": [], "temperature": 0.0, "p": f"p{i}"}, lambda k, v: None)
+
+    th = [threading.Thread(target=run, args=(i,)) for i in range(len(prompts))]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join(timeout=30)
+    assert all(r is not None for r in results)
+    assert sorted(tuple(e.committed_hist) for e in engines) == sorted(tuple(h) for h in serial)
+    assert peak[0] == 2  # both cards were generating at the same time
+    assert not any(s.busy) and s.stats["requests"] == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_request_waiting_for_a_card_gives_up_when_its_client_leaves(stream):
+    """All cards busy: a client that hangs up leaves the queue without ever getting a card; one that stays is served
+    once a card is free."""
+    import json
+    import socket
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    engines = [MockEngine(400, 512, lambda seq: 6) for _ in range(2)]
+    tok = StubTokenizer({}, make_specials())
+    tok.encode = lambda text, add_special_tokens=False: SimpleNamespace(ids=[1, 2, 3, 4])
+    s = make_pool_server(engines, tok, max_tokens=5)
+    s.version, s.metrics, s.GONE_POLL = "9.9.9", srv.Metrics(), 0.02
+    s.args.name = "test-model"
+    s.busy = [True, True]
+
+    def until(cond):
+        end = time.time() + 5
+        while not cond():
+            assert time.time() < end, "timed out"
+            time.sleep(0.01)
+
+    def post(httpd):
+        c = socket.create_connection(httpd.server_address, timeout=5)
+        data = json.dumps({"messages": [], "temperature": 0.0, "stream": stream}).encode()
+        c.sendall(b"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+        return c
+
+    cancelled = lambda: parse_metrics(s.metrics.render()).get('arcangel_requests_total{finish="cancelled"}', 0)
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            leaves, stays = post(httpd), post(httpd)
+            until(lambda: s.metrics.waiting == 2)
+            leaves.close()
+            until(lambda: s.metrics.waiting == 1)  # with both cards still busy
+            until(lambda: cancelled() == 1)
+            time.sleep(5 * s.GONE_POLL)
+            assert s.metrics.waiting == 1 and s.busy == [True, True]  # the connected client still waits
+            s.release_card(1)
+            with stays, stays.makefile("rb") as f:
+                reply = f.read()
+            assert b" 200 " in reply.split(b"\r\n", 1)[0] and b'"finish_reason": "stop"' in reply
+            until(lambda: s.busy == [True, False])
+            assert cancelled() == 1 and s.stats["requests"] == 1
+            assert not engines[0].tokens and engines[1].tokens
+        finally:
+            s.release_card(0)
+            s.release_card(1)
+            httpd.shutdown()
+            worker.join()
