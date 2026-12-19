@@ -14,6 +14,13 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
+  many seconds without a chat completion the engine closes, giving the card's VRAM (and pinned host RAM) back. The
+  next chat completion loads the model again first (a 503 if it cannot). `/health`, `/stats`, `/metrics`,
+  `/v1/models` and `/tokenize` answer without waking it. Off by default.
+
 ## v1.3.0
 
 Release candidate on nightly.
