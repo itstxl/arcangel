@@ -1,0 +1,7 @@
+# Single discrete Arc GPU, 16-bit K/V. Context is capacity, not tested prompt length.
+# card	context	status	default	quality (speed is always nano-xxs)
+b570	8192	untested	nano-xxs	nano-hybrid
+b580	98304	tested	nano-xxs	nano-hybrid
+b50	98304	untested	nano-xxs	nano-q4
+b60	98304	untested	nano-q4	nano-q4
+b70	98304	untested	nano-q4	nano-q4

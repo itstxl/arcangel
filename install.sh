@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ArcAngel installer: a model (Inkling 2 Mini or Qwen4-35B-A3B, asked for) on an Intel Arc card, as a local
+# ArcAngel installer: a model (Inkling 2 Mini, Qwen4-35B-A3B or Mistral 5 Nano) on an Intel Arc card, as a local
 # OpenAI-compatible server.
 #
 #   ./install.sh                  interactive: detects the card, asks before changing anything
@@ -52,6 +52,14 @@ dflash2=1
 tp=0  # 1: the model split across two cards (tensor parallel, EXPERIMENTAL): Inkling's --setup dual, Qwen4's --dual
 family=inkling  # or qwen4 (--model qwen4, or picked from a menu when no --model is given)
 model_set=0
+nano_mtp=0 nano_mixed=0 nano_head="" nano_cold=""
+NANO_Q2_REPO=ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF
+NANO_Q2_REV=5b23cecc099385045e5a93341377e3996b42a536
+NANO_XXS_REPO=AtomicChat/NemoChonk-Nano-95B-A7B-GGUF
+NANO_XXS_REV=bba6846a4e3ac82f21905d03d70607fab2810fda
+NANO_Q4_REPO=unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF
+NANO_Q4_REV=25d0e9572ce7fec24a70273d1b1e745f5f052290
+NANO_PREFIX=NemoChonk-Nano-95B-A7B-Preview
 
 usage() {
   sed -n '2,/^set -euo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
@@ -70,6 +78,10 @@ Options:
   --model FILE       use a GGUF you already have instead of downloading
   --model qwen4      install Qwen4-35B-A3B (unsloth/Qwen4-35B-A3B-GGUF) instead of Inkling 2 Mini; its experts
                      stay in system RAM (Q2: 12.8 GiB, Q4: 20.4 GiB) with a hot-expert cache on the card
+  --model mistral5   install Mistral 5 Nano with tiered expert storage (preview)
+  --setup nano-xxs|nano-hybrid|nano-q2|nano-q4  Mistral recipes: IQ2_XXS, Q4 + IQ2_XXS (179 hot, CPU offload), IQ2_M or UD-Q4_K_XL
+  --mixed-experts    use 2-bit cold MXFP4 experts with Mistral; ARCANGEL_MISTRAL5_PROFILE keeps the hot experts native
+  --mtp              enable Mistral's MTP head (nano-q2 / nano-q4); download the separate head when using nano-q4
   --models-dir DIR   where to download models (default: $DATA/models)
   --ctx N            context length (default: the card's profile)
   --kv-bits 4|8      K/V cache precision (default: the card's profile)
@@ -93,11 +105,13 @@ while [ $# -gt 0 ]; do
     --docker) route=docker ;;
     --build-image) build_image=1 ;;
     --native) route=native ;;
-    --model) model_set=1; case $2 in qwen4|Qwen4) family=qwen4 ;; inkling) family=inkling ;; *) model=$2 ;; esac; shift ;;
+    --model) model_set=1; case $2 in qwen4|Qwen4) family=qwen4 ;; mistral5) family=mistral5 ;; inkling) family=inkling ;; *) model=$2 ;; esac; shift ;;
     --models-dir) models_dir=$2; shift ;;
     --ctx) ctx=$2; shift ;;
     --kv-bits) kv=$2; shift ;;
     --port) port=$2; shift ;;
+    --mixed-experts) nano_mixed=1 ;;
+    --mtp) nano_mtp=1 ;;
     --no-dflash2) dflash2=0 ;;
     --no-deps) deps=0 ;;
     --no-service) service=0 ;;
@@ -112,9 +126,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case ${model##*/} in Qwen4*|qwen4*) family=qwen4 ;; esac
+case ${model##*/} in Qwen4*|qwen4*) family=qwen4 ;; NemoChonk-Nano-*) family=mistral5 ;; esac
 # --setup names one model's recipes: q2 / q4 are Qwen4's, vram / offload / dual Inkling's
-case $setup in q2|q4) [ $model_set = 1 ] || family=qwen4; model_set=1 ;; vram|offload|dual) model_set=1 ;; esac
+case $setup in nano-xxs|nano-hybrid|nano-q2|nano-q4) family=mistral5; model_set=1 ;; q2|q4) [ $model_set = 1 ] || family=qwen4; model_set=1 ;; vram|offload|dual) model_set=1 ;; esac
 
 # ------------------------------------------------------------------------------------------------------
 # helpers
@@ -168,10 +182,69 @@ qwen4_files() {  # DIR: both files of the Qwen4 quant in DIR (downloads what is 
     mv "$dir/$f.part" "$dir/$f"
   done
 }
+nano_fetch() {
+  local repo=$1 revision=$2 name=$3 bytes=$4 dir=$5 f
+  f=$dir/${name##*/}
+  if [ -f "$f" ] && [ "$(stat -c %s "$f")" = "$bytes" ]; then return; fi
+  local have=0 avail
+  [ ! -f "$f.part" ] || have=$(stat -c %s "$f.part")
+  avail=$(df -PB1 "$dir" | awk 'NR == 2 { print $4 }')
+  [ "$have" -le "$bytes" ] || die "invalid partial download: $f.part"
+  [ "$avail" -ge $((bytes - have)) ] || die "need $(( (bytes - have) / 1048576 )) MiB free for ${name##*/} in $dir"
+  if [ "$have" -lt "$bytes" ]; then
+    echo "  downloading ${name##*/} to $dir (resumes if interrupted)"
+    curl -fL --retry 5 -C - -o "$f.part" "https://huggingface.co/$repo/resolve/$revision/$name" ||
+      die "download failed: run install.sh again to resume"
+  fi
+  [ "$(stat -c %s "$f.part")" = "$bytes" ] || die "incomplete download: $f.part"
+  mv "$f.part" "$f"
+}
+nano_find() {
+  local dir
+  for dir in "$models_dir/Mistral-5-Nano" "$models_dir" "$models_dir/$NANO_PREFIX-UD-Q4_K_XL" "$HOME/.local/share/llama.cpp/models"; do
+    if [ -f "$dir/$1" ]; then echo "$dir/$1"; return; fi
+  done
+}
+nano_files() {
+  local dir
+  if [ -z "$model" ]; then
+    model=$(nano_find "$gguf_name")
+    if [ -z "$model" ]; then model=$models_dir/Mistral-5-Nano/$gguf_name; fi
+    dir=$(dirname "$model")
+    mkdir -p "$dir"
+    if [ "$setup" = nano-xxs ]; then
+      nano_fetch "$NANO_XXS_REPO" "$NANO_XXS_REV" "$NANO_PREFIX-IQ2_XXS/$gguf_name" 28946523744 "$dir"
+    elif [ "$setup" = nano-q2 ]; then
+      nano_fetch "$NANO_Q2_REPO" "$NANO_Q2_REV" "$gguf_name" 37037981248 "$dir"
+    else
+      nano_fetch "$NANO_Q4_REPO" "$NANO_Q4_REV" "UD-Q4_K_XL/$gguf_name" 49524185280 "$dir"
+      nano_fetch "$NANO_Q4_REPO" "$NANO_Q4_REV" "UD-Q4_K_XL/$gguf2_name" 3858659584 "$dir"
+    fi
+  fi
+  [ -f "$model" ] || die "no such file: $model"
+  model=$(realpath "$model")
+  if [ "$setup" = nano-hybrid ]; then
+    dir=$(dirname "$model")
+    local cold_name=$NANO_PREFIX-IQ2_XXS.gguf
+    nano_cold=$(nano_find "$cold_name")
+    if [ -f "$dir/$cold_name" ] || [ -z "$nano_cold" ]; then nano_cold=$dir/$cold_name; fi
+    nano_fetch "$NANO_XXS_REPO" "$NANO_XXS_REV" "$NANO_PREFIX-IQ2_XXS/$cold_name" 28946523744 "$(dirname "$nano_cold")"
+    if [ "$route" = docker ] && [ "$nano_cold" != "$dir/$cold_name" ]; then
+      ln "$nano_cold" "$dir/$cold_name" || die "Docker needs $cold_name alongside the Q4 shards. Place a copy there and retry."
+    fi
+    nano_cold=$(realpath "$nano_cold")
+  fi
+  if [ "$nano_mtp" = 1 ] && [ "$setup" = nano-q4 ]; then
+    dir=$(dirname "$model")
+    nano_head=mtp-$NANO_PREFIX-Q8_0.gguf
+    nano_fetch "$NANO_Q4_REPO" "$NANO_Q4_REV" "$nano_head" 3530492736 "$dir"
+  fi
+  ok "$model"
+}
 ask() {  # ask "question" default(y/n) -> 0 for yes
   local a d=$2
   if [ $yes = 1 ]; then [ "$d" = y ]; return; fi
-  read -r -p "  $1 [$( [ "$d" = y ] && echo Y/n || echo y/N )] " a
+  read -r -p "  $1 [$( [ "$d" = y ] && echo Y/n || echo y/N )] " a || return 1
   a=${a:-$d}
   [[ $a =~ ^[Yy] ]]
 }
@@ -186,6 +259,15 @@ q4field() {  # q4field ID COLUMN (cards-qwen4.tsv)
   q4profiles | awk -F'\t' -v id="$1" -v c="$2" '$1 == id { print $c }'
 }
 
+nano_profiles() { awk -F'\t' '!/^#/ && NF == 5' "$REPO/cards-mistral5.tsv"; }
+
+if [ "${list:-0}" = 1 ] && [ $family = mistral5 ]; then
+  printf '%-6s %-22s  %s\n' card name 'Mistral 5 Nano (speed: nano-xxs, 16-bit K/V)'
+  while IFS=$'\t' read -r id n status def quality; do
+    printf '%-6s %-22s  %5dk context, default %s, quality %s, %s\n' "$id" "$(field "$id" 9)" "$((n / 1024))" "$def" "$quality" "$status"
+  done < <(nano_profiles)
+  exit 0
+fi
 if [ "${list:-0}" = 1 ] && [ $family = qwen4 ]; then
   printf '%-6s %-22s  %-26s  %s\n' card name "Q2 (--setup q2)" "Q4 (--setup q4)"
   while IFS=$'\t' read -r id q2c q2k q2s q4c q4k q4s _; do
@@ -237,6 +319,10 @@ if [ -z "$card" ]; then
     echo
     i=0; ids=()
     while IFS=$'\t' read -r id chip vram quant kvb n status _ name _rest; do
+      if [ "$family" = mistral5 ]; then
+        read -r n status quant < <(nano_profiles | awk -v card="$id" '$1 == card {print $2,$3,$4}') || continue
+        kvb=16
+      fi
       i=$((i + 1)); ids+=("$id")
       mark=""; [ "$id" = "$detected" ] && mark=" ${G}<- detected$([ "$ndetected" -ge 2 ] && echo " (x$ndetected)" || true)${N}"
       note=""; [ "$status" = untested ] && note=" (untested)"
@@ -259,15 +345,56 @@ if [ $model_set = 0 ] && [ $yes = 0 ] && [ $build_only = 0 ] && [ "$(q4field "$c
   echo "  Models:"
   echo "    1) Inkling 2 Mini   (Thinking Machines Lab) all in VRAM; the fastest (B580: ~135 tok/s new code)"
   echo "    2) Qwen4-35B-A3B    (Qwen) experts in system RAM, needs 32 GB of RAM (B580: ~107 tok/s new code)"
+  echo "    3) Mistral 5 Nano   (Mistral) experts in GPU memory, RAM and SSD (preview)"
   read -r -p "  Which model? [1] " pick
-  case ${pick:-1} in 1) family=inkling ;; 2) family=qwen4 ;; *) die "no such choice: $pick" ;; esac
+  case ${pick:-1} in 1) family=inkling ;; 2) family=qwen4 ;; 3) family=mistral5 ;; *) die "no such choice: $pick" ;; esac
 fi
 # --dual: Inkling's two-card recipe is a setup of its own
 if [ $family = inkling ] && [ $tp = 1 ]; then
   [ -z "$setup" ] || [ "$setup" = dual ] || die "--dual with Inkling: use --setup dual (its two-card recipe) instead of --setup $setup"
   setup=dual
 fi
-if [ $family = qwen4 ]; then
+if [ $family = mistral5 ]; then
+  [ $tp = 0 ] || die "Mistral 5 Nano uses one discrete Arc GPU"
+  read -r nano_ctx nano_status nano_default nano_quality < <(
+    nano_profiles | awk -v card="$card" '$1 == card {print $2,$3,$4,$5}') || die "no Mistral 5 Nano recipe for the $cname"
+  if [ "$nano_status" = untested ]; then warn "Nano on the $cname is sized from VRAM and untested"; fi
+  ctx=${ctx:-$nano_ctx} kv=16 offload="" dflash2=0
+  [[ $ctx =~ ^[0-9]+$ ]] && [ "$ctx" -ge 1 ] && [ "$ctx" -le 1048576 ] || die "invalid Mistral 5 Nano --ctx"
+  if [ -z "$setup" ] && [[ ${model##*/} == *UD-Q[48]_K_XL* ]]; then setup=nano-q4; fi
+  if [ -z "$setup" ] && [[ ${model##*/} == *IQ2_M* ]]; then setup=nano-q2; fi
+  if [ -z "$setup" ] && [ -n "$model" ]; then setup=nano-xxs; fi
+  if [ -z "$setup" ] && [ "$yes" = 0 ] && [ "$build_only" = 0 ]; then
+    echo "  1) Speed    nano-xxs (AtomicChat IQ2_XXS, 27 GiB)"
+    if [ "$nano_quality" = nano-hybrid ]; then
+      echo "  2) Quality  nano-hybrid (179 hot Q4 experts per layer, IQ2_XXS cold, CPU offload, 76.7 GiB)"
+    else
+      echo "  2) Quality  nano-q4 (Unsloth UD-Q4_K_XL, 49.7 GiB)"
+    fi
+    def=1; if [ "$nano_default" = "$nano_quality" ]; then def=2; fi
+    read -r -p "  Which recipe? [$def] " pick
+    case ${pick:-$def} in 1) setup=nano-xxs ;; 2) setup=$nano_quality ;; *) die "no such choice: $pick" ;; esac
+  fi
+  setup=${setup:-$nano_default}
+  case $setup in
+    nano-xxs|xxs) setup=nano-xxs; quant=IQ2_XXS; gguf_name=$NANO_PREFIX-IQ2_XXS.gguf
+      [ "$nano_mtp" = 0 ] || die "the IQ2_XXS file has no MTP head: use --setup nano-q2 or nano-q4 with --mtp" ;;
+    nano-q2|q2) setup=nano-q2; quant=IQ2_M; gguf_name=$NANO_PREFIX-IQ2_M.gguf ;;
+    nano-hybrid|nano-q4|q4)
+      if [ "$setup" = nano-hybrid ]; then
+        [ -s "$REPO/profiles/nano-q4.routes" ] || die "missing profiles/nano-q4.routes"
+        [ "$nano_mtp" = 0 ] || die "use nano-q4 or nano-q2 for --mtp"
+        [ -z "$model" ] || [ "${model##*/}" = "$NANO_PREFIX-UD-Q4_K_XL-00001-of-00002.gguf" ] || die "nano-hybrid needs the first Unsloth UD-Q4_K_XL shard"
+        [ -z "$model" ] || [ -f "${model%-00001-of-00002.gguf}-00002-of-00002.gguf" ] || die "missing second Q4 shard"
+      else setup=nano-q4; fi
+      quant=UD-Q4_K_XL; gguf_name=$NANO_PREFIX-UD-Q4_K_XL-00001-of-00002.gguf
+      gguf2_name=$NANO_PREFIX-UD-Q4_K_XL-00002-of-00002.gguf ;;
+    *) die "with --model mistral5, --setup is nano-xxs, nano-hybrid, nano-q2 or nano-q4" ;;
+  esac
+  [ -z "$model" ] || gguf_name=${model##*/}
+  if [ "$setup" = nano-hybrid ]; then quant="Hybrid 179 (Q4 + IQ2_XXS)"; fi
+  ok "$cname, Mistral 5 Nano $setup: $quant, $ctx context, 16-bit K/V cache"
+elif [ $family = qwen4 ]; then
   if [ "$setup" = dual ]; then tp=1; setup=""; fi
   [ "$(q4field "$card" 2)" != - ] && [ -n "$(q4field "$card" 2)" ] ||
     die "no Qwen4 recipe for the $cname yet (an integrated GPU: its memory is the system's, the expert cache would hold the experts twice)"
@@ -423,6 +550,11 @@ elif [ -z "$route" ]; then
     route=native
   fi
 fi
+case $family in
+  mistral5) model_id=mistral-5-nano; display_name="Mistral 5 Nano"; [ "$route" != docker ] || build_image=1 ;;
+  qwen4) model_id=qwen4-35b-a3b; display_name="Qwen4-35B-A3B" ;;
+  *) model_id=inkling-2-mini; display_name="Inkling 2 Mini" ;;
+esac
 if [ "$route" = docker ]; then
   [ $docker_ok = 1 ] || die "the Docker route needs Docker with the compose plugin, usable without sudo (add yourself to the 'docker' group, or use rootless Docker)"
   [ "$port" = 8082 ] || warn "the Docker route publishes port 8082 (set in compose.yaml); --port is ignored"
@@ -433,7 +565,7 @@ fi
 # the plan: everything the installer will do, confirmed once (then no more questions)
 if [ $yes = 0 ] && [ $build_only = 0 ]; then
   have_model=""
-  if [ -n "$model" ]; then have_model=$model; else
+  if [ -n "$model" ]; then have_model=$model; elif [ "$family" = mistral5 ]; then have_model=$(nano_find "$gguf_name"); else
     for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models" "$models_dir/Qwen4-35B-A3B" \
              "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B"; do
       [ -f "$d/$gguf_name" ] && { have_model=$d/$gguf_name; break; }
@@ -450,6 +582,14 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
   echo "  runs:      $([ "$route" = docker ] && echo "in Docker (compose.yaml, settings in $REPO/.env)" || echo natively)"
   if [ -n "$have_model" ]; then
     echo "  model:     use $have_model"
+  elif [ $family = mistral5 ]; then
+    case $setup in
+      nano-xxs) weights="IQ2_XXS (27.0 GiB)" ;;
+      nano-q2) weights="IQ2_M (34.5 GiB)" ;;
+      *) weights="both UD-Q4_K_XL shards (49.7 GiB)" ;;
+    esac
+    echo "  model:     download $weights into $models_dir/Mistral-5-Nano"
+    if [ "$nano_mtp" = 1 ] && [ "$setup" = nano-q4 ]; then echo "  drafter:   download the separate MTP head (3.29 GiB)"; fi
   elif [ $family = qwen4 ]; then
     sz=$(qwen4_size "$gguf_name")
     echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) and the shared n-gram table"
@@ -458,6 +598,9 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
     sz=$(curl -fsSL "https://huggingface.co/api/models/$GGUF_REPO/tree/main" 2>/dev/null |
          python3 -c "import json,sys; print(next((f.get('size',0) for f in json.load(sys.stdin) if f['path']=='$gguf_name'),0))" 2>/dev/null || echo 0)
     echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) to $models_dir"
+  fi
+  if [ "$setup" = nano-hybrid ]; then
+    echo "  experts:   179 hot per layer with CPU offload, plus IQ2_XXS cold (27 GiB, reused when available)"
   fi
   if [ $dflash2 = 1 ]; then
     d2plan=$DATA/dflash2
@@ -729,7 +872,10 @@ fetch_asset() {  # NAME SHA
   fi
   mv "$f.part" "$f"
 }
-if [ $family = qwen4 ]; then
+if [ $family = mistral5 ]; then
+  assets=""
+  nano_files
+elif [ $family = qwen4 ]; then
   assets=""  # the server builds Qwen4's tokenizer and chat template from the GGUF
   if [ -z "$model" ]; then
     for d in "$models_dir/Qwen4-35B-A3B" "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B" "$models_dir" "$HOME/models"; do
@@ -803,7 +949,7 @@ fi
 cmake -S "$REPO" -B "$build" "${gen[@]}" -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release \
   -DINK_AOT_TARGETS="$chip" >/dev/null
 cmake --build "$build" --target inkling ink-probe bench-decode bench-prefill test-forward -j"$(nproc)" |
-  grep -Ev '^\[|^ninja: |^Build succeeded|^Compilation from IR|^$' || true
+  awk '!/^\[|^ninja: |^Build succeeded|^Compilation from IR|^$/' || die "build failed (run: cmake --build $build)"
 [ -f "$build/libinkling.so" ] || die "build failed (run: cmake --build $build)"
 ok "$build/libinkling.so"
 if [ $build_only = 1 ]; then
@@ -813,7 +959,9 @@ fi
 
 # check the formats and the card's memory against the model (reads the header, moves ~64 MiB through the GPU)
 export LD_LIBRARY_PATH=$ONEAPI_ROOT/compiler/latest/lib:$ONEAPI_ROOT/tbb/latest/lib:$ONEAPI_ROOT/umf/latest/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-if [ $family = qwen4 ]; then
+if [ $family = mistral5 ]; then
+  echo "  Nano allocates the expert cache from available VRAM at startup (RAM cache leaves 6 GiB available)."
+elif [ $family = qwen4 ]; then
   python3 - "$quant" "$ctx" "$kv" <<'PY' || true
 import sys
 quant, ctx, bits = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
@@ -863,8 +1011,11 @@ mkdir -p "$CONF_DIR"
 cat > "$CONF_DIR/arcangel.env" <<EOF
 # ArcAngel settings, read by $REPO/server/run.sh. Written by install.sh; edit freely.
 ARCANGEL_CARD=$card
-ARCANGEL_MODEL=$model
-$([ $family = qwen4 ] && echo "# Qwen4-35B-A3B: tokenizer and chat template come from the GGUF (ARCANGEL_ASSETS stays unset); drafts from its MTP block" || echo "ARCANGEL_ASSETS=$assets")
+ARCANGEL_MODEL=$(printf %q "$model")
+$([ $family = inkling ] && echo "ARCANGEL_ASSETS=$assets" || echo "# The tokenizer and chat template come from the GGUF.")
+$([ $family != mistral5 ] || printf '%s\n' "ARCANGEL_MISTRAL5_MIXED=$nano_mixed" "ARCANGEL_MTP=$nano_mtp")
+$([ "$setup" != nano-hybrid ] || printf 'ARCANGEL_MISTRAL5_COLD=%q\nARCANGEL_MISTRAL5_PROFILE=%q\nARCANGEL_MISTRAL5_HOT_EXPERTS=179\nARCANGEL_MISTRAL5_CPU_EXPERTS=2\nARCANGEL_MISTRAL5_CPU_MXFP4=1\n' "$nano_cold" "$REPO/profiles/nano-q4.routes")
+$([ -z "$nano_head" ] || printf 'ARCANGEL_MISTRAL5_MTP=%q\n' "$(dirname "$model")/$nano_head")
 ARCANGEL_CTX=$ctx
 ARCANGEL_KV_BITS=$kv
 ARCANGEL_SETUP=$setup
@@ -874,7 +1025,7 @@ $([ $tp != 1 ] || printf '%s\n' "# EXPERIMENTAL: the model split across two card
 # speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580). With
 # offloading too (ARCANGEL_OFFLOAD_SPEC=0 turns it off there). Or a DSpark draft GGUF path (full VRAM only; slower than
 # plain on discrete cards).
-ARCANGEL_SPEC=copy
+ARCANGEL_SPEC=$([ $family != mistral5 ] && echo copy || true)
 # the DFlash2 draft model: guesses new text too, checked only when its confidence says it pays (~+17% on top of copy
 # drafting on a B580). "off" turns it off; the server also starts without it if it does not fit.
 ARCANGEL_DFLASH2=$([ $dflash2 = 1 ] && echo "$DATA/dflash2" || echo off)
@@ -893,7 +1044,7 @@ if [ $service = 1 ] && have systemctl; then
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/arcangel.service" <<EOF
 [Unit]
-Description=ArcAngel: $([ $family = qwen4 ] && echo "Qwen4-35B-A3B" || echo "Inkling 2 Mini") on Intel Arc, OpenAI API on 127.0.0.1:$port
+Description=ArcAngel: $display_name on Intel Arc, OpenAI API on 127.0.0.1:$port
 # Not started at login unless you enable it: it holds most of the card's memory while running.
 
 [Service]
@@ -921,7 +1072,9 @@ fi  # native route
 # ARCANGEL_DFLASH2) are set.
 if [ "$route" = docker ]; then
 step "2/6 Model"
-if [ $family = qwen4 ]; then
+if [ $family = mistral5 ]; then
+  nano_files
+elif [ $family = qwen4 ]; then
   if [ -z "$model" ]; then
     for d in "$models_dir/Qwen4-35B-A3B" "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B" "$models_dir" "$HOME/models"; do
       [ -f "$d/$gguf_name" ] && { model=$d/$gguf_name; break; }
@@ -935,7 +1088,7 @@ elif [ -z "$model" ]; then
     [ -f "$d/$gguf_name" ] && { model=$d/$gguf_name; break; }
   done
 fi
-if [ $family = qwen4 ]; then :
+if [ $family != inkling ]; then :
 elif [ -n "$model" ]; then
   [ -f "$model" ] || die "no such file: $model"
   ok "using $model"
@@ -986,12 +1139,31 @@ set_env N_CTX "$ctx"
 set_env KV_BITS "$kv"
 if [ -n "$offload" ]; then set_env INK_OFFLOAD "$offload"; else unset_env INK_OFFLOAD; fi
 if [ "$chip" = bmg_g21 ]; then unset_env INK_AOT_TARGETS; else set_env INK_AOT_TARGETS "$chip"; fi
+if [ "$setup" = nano-hybrid ]; then
+  set_env ARCANGEL_MISTRAL5_COLD "/models/${nano_cold##*/}"
+  set_env ARCANGEL_MISTRAL5_PROFILE /opt/arcangel/profiles/nano-q4.routes
+  set_env ARCANGEL_MISTRAL5_HOT_EXPERTS 179
+  set_env ARCANGEL_MISTRAL5_CPU_EXPERTS 2
+  set_env ARCANGEL_MISTRAL5_CPU_MXFP4 1
+else
+  for key in COLD PROFILE HOT_EXPERTS CPU_EXPERTS CPU_MXFP4; do unset_env "ARCANGEL_MISTRAL5_$key"; done
+fi
 # speculative decoding: the server reads these from the container's environment
-set_env ARCANGEL_SPEC copy
+if [ $family = mistral5 ]; then
+  unset_env ARCANGEL_SPEC
+  set_env ARCANGEL_MISTRAL5_MIXED "$nano_mixed"
+  set_env ARCANGEL_MTP "$nano_mtp"
+  if [ -n "$nano_head" ]; then set_env ARCANGEL_MISTRAL5_MTP "/models/$nano_head"; else unset_env ARCANGEL_MISTRAL5_MTP; fi
+else
+  set_env ARCANGEL_SPEC copy
+  unset_env ARCANGEL_MTP
+  unset_env ARCANGEL_MISTRAL5_MTP
+  unset_env ARCANGEL_MISTRAL5_MIXED
+fi
 set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
 if [ $tp = 1 ]; then set_env ARCANGEL_TP 2; else unset_env ARCANGEL_TP; fi
 # Qwen4: the server writes the tokenizer and chat template it builds from the GGUF to $XDG_CACHE_HOME/arcangel
-[ $family = qwen4 ] && set_env XDG_CACHE_HOME /tmp
+[ $family = inkling ] || set_env XDG_CACHE_HOME /tmp
 grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2|ARCANGEL_TP)=' "$REPO/.env" | sed 's/^/    /'
 
 step "4/6 Image"
@@ -1009,8 +1181,8 @@ if [ $build_image = 0 ]; then
   fi
 fi
 if [ $pulled = 0 ]; then
-  docker compose --project-directory "$REPO" build 2>&1 | grep -E '^ *(Image|#[0-9]+ ERROR|ERROR)|failed' || true
-  docker image inspect arcangel >/dev/null 2>&1 || die "the image did not build (run: docker compose --project-directory $REPO build)"
+  docker compose --project-directory "$REPO" build 2>&1 | awk '/^ *(Image|#[0-9]+ ERROR|ERROR)|failed/' ||
+    die "the image did not build (run: docker compose --project-directory $REPO build)"
   ok "image arcangel (built here for $chip)"
 fi
 
@@ -1056,10 +1228,9 @@ if [ $opencode = 1 ] && { [ -f "$OPENCODE_JSON" ] || have opencode; }; then
   if ask "Add ArcAngel to opencode ($OPENCODE_JSON)?" y; then
     mkdir -p "$(dirname "$OPENCODE_JSON")"
     [ -f "$OPENCODE_JSON" ] && cp "$OPENCODE_JSON" "$OPENCODE_JSON.bak-arcangel"
-    if python3 - "$OPENCODE_JSON" "$port" "$ctx" "$cname" "$quant" "$family" <<'EOF'
+    if python3 - "$OPENCODE_JSON" "$port" "$ctx" "$cname" "$quant" "$model_id" "$display_name" <<'EOF'
 import json, sys
-path, port, ctx, card, quant, family = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
-mid, mname = ("qwen4-35b-a3b", "Qwen4-35B-A3B") if family == "qwen4" else ("inkling-2-mini", "Inkling 2 Mini")
+path, port, ctx, card, quant, mid, mname = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:]
 try:
     cfg = json.load(open(path))
 except FileNotFoundError:
@@ -1076,7 +1247,7 @@ cfg.setdefault("provider", {})["arcangel"] = {
 json.dump(cfg, open(path, "w"), indent=2)
 EOF
     then
-      ok "provider 'arcangel', model arcangel/$([ $family = qwen4 ] && echo qwen4-35b-a3b || echo inkling-2-mini) (backup: $OPENCODE_JSON.bak-arcangel)"
+      ok "provider 'arcangel', model arcangel/$model_id (backup: $OPENCODE_JSON.bak-arcangel)"
     else
       warn "could not edit $OPENCODE_JSON (comments in it?): add the provider by hand, see README.md"
     fi
@@ -1100,10 +1271,14 @@ if [ $service = 1 ] && [ $start = 1 ] && have systemctl; then
     done
     if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
       journalctl --user -u arcangel -n 20 --no-pager -o cat | grep 'engine ready' | tail -1 | sed 's/^/  /'
+      if [ "$family" = mistral5 ]; then
+        ok "server ready on http://127.0.0.1:$port/v1"
+      else
       reply=$(curl -sf "http://127.0.0.1:$port/v1/chat/completions" -H 'Content-Type: application/json' \
         -d '{"messages":[{"role":"user","content":"Reply with just the word: ready"}],"max_tokens":300}' |
         python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"].strip())' 2>/dev/null || true)
       ok "server answers on http://127.0.0.1:$port/v1 (test reply: ${reply:-?})"
+      fi
     else
       warn "the server did not come up; last log lines:"
       journalctl --user -u arcangel -n 15 --no-pager -o cat | sed 's/^/    /'
@@ -1114,7 +1289,9 @@ fi
 
 echo
 echo "${B}Done.${N} ArcAngel: $cname, $setup setup, $gguf_name, $((ctx / 1024))k context."
-if [ $family = qwen4 ]; then
+if [ $family = mistral5 ]; then
+  echo "  switch:      ./install.sh --model mistral5 --card $card --setup $([ "$setup" = nano-xxs ] && echo "$nano_quality" || echo nano-xxs)$([ "$route" = docker ] && echo " --docker")"
+elif [ $family = qwen4 ]; then
   echo "  switch:      ./install.sh --model qwen4 --card $card --setup $([ $setup = q2 ] && echo q4 || echo q2)$([ $tp = 1 ] && echo " --dual")$([ "$route" = docker ] && echo " --docker")"
 else
 echo "  switch:      ./install.sh --card $card --setup $([ $setup = vram ] && echo offload || echo vram)$([ "$route" = docker ] && echo " --docker")"
@@ -1131,5 +1308,5 @@ elif [ "$route" = docker ]; then
 else
   echo "  start:       $REPO/server/run.sh"
 fi
-echo "  API:         http://127.0.0.1:$port/v1 (model name: $([ $family = qwen4 ] && echo qwen4-35b-a3b || echo inkling-2-mini))"
+echo "  API:         http://127.0.0.1:$port/v1 (model name: $model_id)"
 echo "  settings:    $CONF_DIR/arcangel.env"

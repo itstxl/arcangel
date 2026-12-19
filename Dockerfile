@@ -64,13 +64,16 @@ WORKDIR /src
 
 # bmg_g31 is required for Arc Pro B70; the other profiles use bmg_g21.
 ARG INK_AOT_TARGETS=bmg_g21
+# GPU code modules compiled at once when linking, a few GB of RAM each (empty: the builder's CPUs, at most 8; 1: one at
+# a time). Lower it, or cap the builder's memory, on machines with little RAM.
+ARG INK_LINK_JOBS=
 RUN --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
     --mount=type=bind,source=src,target=/src/src \
     --mount=type=bind,source=tools,target=/src/tools \
     --mount=type=bind,source=tests,target=/src/tests \
     cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2026.1/bin/icpx \
-        -DINK_AOT_TARGETS="$INK_AOT_TARGETS" -DINK_MKL=ON \
+        -DINK_AOT_TARGETS="$INK_AOT_TARGETS" -DINK_MKL=ON ${INK_LINK_JOBS:+-DINK_LINK_JOBS="$INK_LINK_JOBS"} \
     && cmake --build /build --target inkling \
     && mkdir -p /onemkl \
     && cp -L /opt/intel/oneapi/mkl/2026.1/lib/libmkl_sycl_blas.so.6 /opt/intel/oneapi/mkl/2026.1/lib/libmkl_core.so.3 \
@@ -97,6 +100,7 @@ COPY <<EOF /etc/ld.so.conf.d/onemkl.conf
 EOF
 COPY --link --from=build /assets/tokenizer.json /assets/chat_template.jinja /assets/chat_template.sha256 server/
 COPY server/inkling_server.py server/
+COPY profiles/nano-q4.routes profiles/
 
 RUN echo /opt/arcangel/lib > /etc/ld.so.conf.d/oneapi.conf && ldconfig
 ENV PYTHONDONTWRITEBYTECODE=1

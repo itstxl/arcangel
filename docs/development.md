@@ -6,6 +6,10 @@ cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Releas
 cmake --build build
 ```
 
+The GPU code is compiled per kernel (`INK_DEVICE_SPLIT=per_kernel`) by up to 8 `ocloc` processes at once
+(`INK_LINK_JOBS`, at most a few GB of RAM): the library's device link takes ~3 minutes instead of ~27 one module at a
+time (24 threads; same load time and speed on an Arc Pro B50). `-DINK_LINK_JOBS=1 -DINK_DEVICE_SPLIT=` goes back.
+
 `INK_AOT_TARGETS` is `bmg_g21` (B570, B580, Pro B50, Pro B60), `bmg_g31` (Pro B70), `lnl_m` (Arc 130V and 140V), or
 a comma-separated list. Stop the server before benchmarking: the GPU is usually the desktop's too.
 
@@ -43,6 +47,8 @@ tests/format_test.sh build $M ~/arcangel-format-test   # Q8_0 / Q5_K expert form
 the model onto the GPU. Server tests: `PYTHONPATH=server python -m pytest tests/test_spec_server.py`. On a card
 nothing else uses, `tests/sleep_cycle.py --model $M` closes and reopens the engine ten times (what
 `--sleep-idle-seconds` does) and fails if free VRAM drifts down, which would mean a leak on close.
+Qwen4 prompt snapshots on a real card (a restored snapshot continues like the uninterrupted run):
+`PYTHONPATH=server python tests/snapshot_ktail_qwen4.py --model path/to/Qwen4-...-00001-of-00002.gguf`.
 
 <details><summary>Repository layout</summary>
 
