@@ -1,6 +1,7 @@
 #include "weight_ops.h"
 // Qwen4-35B-A3B: model loading and a straightforward engine (correctness first). docs/qwen4.md.
 #include "qwen4.h"
+#include <sycl/ext/oneapi/experimental/enqueue_functions.hpp>
 #include "qwen4_cpu.h"
 #include "sample.h"
 
@@ -49,7 +50,8 @@ constexpr uint32_t IQ3_XXSR = 2018, IQ3_SR = 2021, IQ4_XSR = 2023;
 //   Q4_KE: [nibbles: R x nb x 16 (byte k: values k, 16 + k)][d, dmin, scales[12]: R x nsb x 16]
 //   Q5_KE: [nibbles as Q4_KE][high bits: R x nb x 4 (bit i: value i)][d, dmin, scales[12]: R x nsb x 16]
 //   Q6_KE: as Q6_KP below, per expert matrix: [ql: R x nsb x 128][qh: R x nsb x 64][scales[16], d: R x nsb x 18]
-constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
+//   Q8_0E: raw Q8_0 experts in planes (lossless, the file's bytes): [int8 values: R x cols][f16 d: R x nb]
+constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034, Q8_0E = 2035;
 // Q6_K in planes (lossless, the file's bytes): [ql: R x nsb x 128][qh: R x nsb x 64][per superblock: scales[16], d]
 constexpr uint32_t Q6_KP = 2014;
 
@@ -329,8 +331,8 @@ inline float silu(float x) { return x * sigm(x); }
 // float sum), the weights in a repacked R layout (dense) or their file layout (experts: IQ3_XXS, IQ3_S, IQ4_XS)
 
 bool is_q8(uint32_t kt) {
-    return kt == Q4_KE || kt == Q5_KE || kt == Q6_KE || kt == Q6_KP || kt == q::Q5_K || kt == q::Q6_K || kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::Q4_K || kt == q::Q8_0R || kt == q::Q4_KR || kt == q::Q5_KR || kt == q::Q6_KR || kt == q::IQ3_XXS || kt == q::IQ3_S ||
-           kt == q::IQ4_XS;
+    return kt == Q4_KE || kt == Q5_KE || kt == Q6_KE || kt == Q8_0E || kt == Q6_KP || kt == q::Q5_K || kt == q::Q6_K || kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::Q4_K || kt == q::Q8_0 || kt == q::Q5_1 || kt == q::Q8_0R || kt == q::Q4_KR || kt == q::Q5_KR || kt == q::Q6_KR ||
+           kt == q::IQ3_XXS || kt == q::IQ3_S || kt == q::IQ4_XS;
 }
 
 void quant_x(sycl::queue & q, const float * x, int n, const Q8 & o) {
@@ -380,6 +382,10 @@ template <uint32_t T> inline RowRef exp_row(const uint8_t * base, int r, int row
     } else if constexpr (T == Q6_KE) {
         return {base + (size_t) r * nsb * 128, base + (size_t) rows_e * nsb * 128 + (size_t) r * nsb * 64,
                 base + (size_t) rows_e * nsb * 192 + (size_t) r * nsb * 18};
+    } else if constexpr (T == Q8_0E) {
+        return {base + (size_t) r * cols, base + (size_t) rows_e * cols + (size_t) r * nb * 2, nullptr};
+    } else if constexpr (T == q::Q5_1) {
+        return {base + (size_t) r * rb, nullptr, nullptr};  // raw rows (the generic case); named for clarity
     } else {
         return {base + (size_t) r * rb, nullptr, nullptr};
     }
@@ -393,14 +399,28 @@ struct BlkW {
 template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, int ib, const Cb & cb) {
     BlkW o;
     o.mn = 0.0f;
-    if constexpr (T == q::Q8_0R) {
-        const sycl::int4 * wv = (const sycl::int4 *) (rr.p + 32 * ib);
-        const sycl::int4 a = wv[0], b = wv[1];
-        for (int k = 0; k < 4; ++k) {
-            o.w[k] = a[k];
-            o.w[4 + k] = b[k];
-        }
+    if constexpr (T == q::Q8_0R || T == Q8_0E) {
+        const sycl::vec<int32_t, 8> wv = *(const sycl::vec<int32_t, 8> *) (rr.p + 32 * ib);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o.w[k] = wv[k];
         o.s0 = o.s1 = h2f_bits(*(const uint16_t *) (rr.a + 2 * ib));
+    } else if constexpr (T == q::Q8_0) {
+        // raw 34-byte blocks: f16 d, then 32 int8 values
+        const uint8_t * b = rr.p + (size_t) ib * 34;
+        for (int k = 0; k < 8; ++k) o.w[k] = (int32_t) q::rd32(b + 2 + 4 * k);
+        o.s0 = o.s1 = h2f_bits(*(const uint16_t *) b);
+    } else if constexpr (T == q::Q5_1) {
+        // raw 24-byte blocks: f16 d, f16 m, qh[4], qs[16] (value = d * q + m; BlkW subtracts mn, so mn = -m)
+        const uint8_t * b = rr.p + (size_t) ib * 24;
+        const float d = h2f_bits(*(const uint16_t *) b), m = h2f_bits(*(const uint16_t *) (b + 2));
+        const uint32_t qh = q::rd32(b + 4);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qs4 = q::rd32(b + 8 + 4 * k);
+            o.w[k] = (int32_t) ((qs4 & 0x0F0F0F0Fu) | hi16x4((qh >> (4 * k)) & 0xFu));
+            o.w[4 + k] = (int32_t) (((qs4 >> 4) & 0x0F0F0F0Fu) | hi16x4((qh >> (16 + 4 * k)) & 0xFu));
+        }
+        o.s0 = o.s1 = d;
+        o.mn = -m;
     } else if constexpr (T == q::Q4_KR) {
         const int b = ib / 8, j = ib % 8, g = j / 2, sh = (j & 1) ? 4 : 0;
         const uint32_t * wp = (const uint32_t *) (rr.p + b * 128 + g * 32);
@@ -769,6 +789,8 @@ template <typename F> void dispatch_q8(uint32_t kt, F && f) {
         case q::Q4_K: f(std::integral_constant<uint32_t, q::Q4_K>{}); break;  // raw (experts: the MTP block, Q4_K_XL)
         case q::Q5_K: f(std::integral_constant<uint32_t, q::Q5_K>{}); break;  // raw experts
         case q::Q6_K: f(std::integral_constant<uint32_t, q::Q6_K>{}); break;  // raw experts
+        case q::Q8_0: f(std::integral_constant<uint32_t, q::Q8_0>{}); break;  // raw experts
+        case q::Q5_1: f(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // raw experts (UD-Q5_K_XL)
         case IQ3_XXSR: f(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
         case IQ3_SR: f(std::integral_constant<uint32_t, IQ3_SR>{}); break;
         case IQ4_XSR: f(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
@@ -776,6 +798,7 @@ template <typename F> void dispatch_q8(uint32_t kt, F && f) {
         case Q4_KE: f(std::integral_constant<uint32_t, Q4_KE>{}); break;
         case Q5_KE: f(std::integral_constant<uint32_t, Q5_KE>{}); break;
         case Q6_KE: f(std::integral_constant<uint32_t, Q6_KE>{}); break;
+        case Q8_0E: f(std::integral_constant<uint32_t, Q8_0E>{}); break;
         default: throw std::runtime_error("qwen4: no int8 kernel for format " + std::to_string(kt));
     }
 }
@@ -1434,7 +1457,7 @@ void mm_experts(sycl::queue & q, uint32_t type, int ntiles, const int32_t * tp, 
     dispatch_q8(type, [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         if constexpr (T == q::IQ3_XXS || T == q::IQ3_S || T == q::IQ4_XS || T == IQ3_XXSR || T == IQ3_SR || T == IQ4_XSR || T == q::Q4_K ||
-                      T == q::Q5_K || T == q::Q6_K || T == Q4_KE || T == Q5_KE || T == Q6_KE)
+                      T == q::Q5_K || T == q::Q6_K || T == q::Q8_0 || T == q::Q5_1 || T == Q4_KE || T == Q5_KE || T == Q6_KE || T == Q8_0E)
             k_mme<T, GU>(q, ntiles, tp, base, base2, rb, cols, rows, xrow, x, y);
         else
             throw std::runtime_error("qwen4: expert format " + std::to_string(T));
@@ -1806,13 +1829,14 @@ namespace ink::qwen4 {
 
 
 // the planes of the repacked expert formats (see IQ3_XXSR), every expert's matrix on its own; threads over experts
-void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp) {
+void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp, size_t dst_stride = 0) {
     const size_t nb = cols / 32, nsb = cols / 256;
     const size_t bs = type == q::IQ3_XXS ? 98 : type == q::IQ3_S ? 110 : 136;
     const size_t mat = (size_t) rows * nsb * bs;
+    const size_t dstride = dst_stride ? dst_stride : mat;
     auto one = [&](int e) {
         const uint8_t * s0 = src + (size_t) e * mat;
-        uint8_t * d0 = dst + (size_t) e * mat;
+        uint8_t * d0 = dst + (size_t) e * dstride;
         for (int r = 0; r < rows; ++r)
             for (size_t sb = 0; sb < nsb; ++sb) {
                 const uint8_t * b = s0 + ((size_t) r * nsb + sb) * bs;
@@ -1851,13 +1875,24 @@ void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols,
 }
 
 // K-quant experts into Q4_KE / Q5_KE / Q6_KE (lossless, the same bytes; layouts at the top)
-void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp) {
+void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp, size_t dst_stride = 0) {
+    if (type == q::Q5_1) return;  // UD-Q5_K_XL: Q5_1 experts stay in their raw file layout (24-byte blocks)
     const size_t nb = cols / 32, nsb = cols / 256, R = rows;
-    const size_t bs = type == q::Q4_K ? 144 : type == q::Q5_K ? 176 : 210;
-    const size_t mat = R * nsb * bs;
+    const size_t bs = type == q::Q8_0 ? 34 : type == q::Q4_K ? 144 : type == q::Q5_K ? 176 : 210;
+    const size_t mat = R * (type == q::Q8_0 ? nb : nsb) * bs;
+    const size_t dstride = dst_stride ? dst_stride : mat;
     auto one = [&](int e) {
         const uint8_t * s0 = src + (size_t) e * mat;
-        uint8_t * d0 = dst + (size_t) e * mat;
+        uint8_t * d0 = dst + (size_t) e * dstride;
+        if (type == q::Q8_0) {  // planar: the int8 values contiguous, the f16 scales contiguous after them
+            for (size_t r = 0; r < R; ++r)
+                for (size_t j = 0; j < nb; ++j) {
+                    const uint8_t * b = s0 + (r * nb + j) * 34;
+                    std::memcpy(d0 + r * cols + j * 32, b + 2, 32);
+                    std::memcpy(d0 + R * cols + (r * nb + j) * 2, b, 2);
+                }
+            return;
+        }
         for (size_t r = 0; r < R; ++r)
             for (size_t sb = 0; sb < nsb; ++sb) {
                 const uint8_t * b = s0 + (r * nsb + sb) * bs;
@@ -2064,7 +2099,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
 
     // placement: experts in pinned host memory (read by the GPU over PCIe), everything else in VRAM
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
-    auto load = [&](const GgufTensor & t0, bool host) {
+    auto load = [&](const GgufTensor & t0, bool host, bool allow_repack = true) {
         Ranges rows, cols;
         plan(t0.name, rows, cols);
         std::vector<uint8_t> sbuf;
@@ -2073,7 +2108,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             if (!keep_pages) f.release(t0.data, t0.n_bytes);
         };
         Wt w;
-        if (!host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
+        if (allow_repack && !host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
             // planar Q6_K (Q6_KP): the file's bytes, 6.56 bits a value (Q6_KR's int8 values read 8.6)
             const size_t rows = (size_t) t.ne[1], nsb = (size_t) t.ne[0] / 256;
             const size_t lb = rows * nsb * 128, hb = rows * nsb * 64, mb = rows * nsb * 18;
@@ -2104,12 +2139,58 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             w.arb2 = nsb * 18;
             return w;
         }
-        if (!host && repack && t.ne[1] > 1 && (t.type == q::Q8_0 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
+        if (allow_repack && !host && repack && t.ne[1] > 1 &&
+            (t.type == q::Q8_0 || t.type == q::Q5_1 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
             uint64_t tot = 0;
             const W k = load_weight(q_, &t, t.name, tot, allocs_, true);
             rel();
             device_bytes += tot;
             w.type = t.type;
+            w.ktype = k.ktype;
+            for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
+            w.p = k.p;
+            w.row_bytes = k.row_bytes;
+            w.aux = k.aux;
+            w.arb = k.aux_row_bytes;
+            w.aux2 = k.aux2;
+            w.arb2 = k.aux2_row_bytes;
+            return w;
+        }
+        if (allow_repack && !host && repack && t.ne[1] > 1 && t.type == q::BF16 && t.ne[0] % 32 == 0) {
+            const size_t n_blocks = (size_t) t.n_bytes / 64;
+            std::vector<uint8_t> q8(n_blocks * 34);
+            const uint16_t * src = (const uint16_t *) t.data;
+            for (size_t bi = 0; bi < n_blocks; ++bi) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const float v = sycl::bit_cast<float>((uint32_t) src[bi * 32 + j] << 16);
+                    vals[j] = v;
+                    amax = std::max(amax, std::fabs(v));
+                }
+                const float d = amax / 127.0f;
+                const uint16_t dh = sycl::bit_cast<uint16_t>((sycl::half) d);
+                const float df = (float) sycl::bit_cast<sycl::half>(dh);
+                const float id = df > 0.0f ? 1.0f / df : 0.0f;
+                uint8_t * dst_b = q8.data() + bi * 34;
+                std::memcpy(dst_b, &dh, 2);
+                int8_t * qs = (int8_t *) (dst_b + 2);
+                for (int j = 0; j < 32; ++j) {
+                    int qi = (int) std::lrintf(vals[j] * id);
+                    if (qi > 127) qi = 127;
+                    else if (qi < -127) qi = -127;
+                    qs[j] = (int8_t) qi;
+                }
+            }
+            GgufTensor tq = t;
+            tq.type = q::Q8_0;
+            tq.data = q8.data();
+            tq.n_bytes = q8.size();
+            uint64_t tot = 0;
+            const W k = load_weight(q_, &tq, t.name, tot, allocs_, true);
+            f.release(t.data, t.n_bytes);
+            device_bytes += tot;
+            w.type = q::Q8_0;
             w.ktype = k.ktype;
             for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
             w.p = k.p;
@@ -2153,14 +2234,14 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
         allocs_.push_back(dst);
         const bool rp = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
                         (t.type == q::IQ3_XXS || t.type == q::IQ3_S || t.type == q::IQ4_XS);
-        const bool rpk = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
-                         (t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K);
+        const bool rpk = allow_repack && host && t.ne[2] > 1 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
+                         ((t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K) ? t.ne[0] % 256 == 0 : t.type == q::Q8_0 && t.ne[0] % 32 == 0);
         if (rp) {
             repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
             w.ktype = t.type == q::IQ3_XXS ? IQ3_XXSR : t.type == q::IQ3_S ? IQ3_SR : IQ4_XSR;
         } else if (rpk) {
             repack_experts_k(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
-            w.ktype = t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
+            w.ktype = t.type == q::Q8_0  ? Q8_0E : t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
         } else if (host) {
             std::memcpy(dst, t.data, t.n_bytes);
         } else {
@@ -2171,13 +2252,14 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
         w.p = dst;
         return w;
     };
-    auto dev = [&](const std::string & n) { return load(need(f, n), false); };
+    auto dev = [&](const std::string & n, bool allow_repack = true) { return load(need(f, n), false, allow_repack); };
     auto opt = [&](const std::string & n) { const GgufTensor * t = f.tensor(n); return t ? load(*t, false) : Wt{}; };
-    tok_embd = dev("token_embd.weight");
+    tok_embd = dev("token_embd.weight", false);  // row lookup via q::decode32: the raw GGUF layout
     output = dev("output.weight");
     out_hc_norm = dev("output_hc_norm.weight");
     out_hc_down = dev("output_hc_down.weight");
     out_hc_up = dev("output_hc_up.weight");
+    host_slab = getenv("Q4_NO_HOST_INTERLEAVE") == nullptr;
     layers.resize(blocks);
     for (int il = 0; il < blocks; ++il) {
         Layer & L = layers[il];
@@ -2203,8 +2285,8 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.wo = dev(b + "attn_output.weight");
             L.q_norm = dev(b + "attn_q_norm.weight");
             L.k_norm = dev(b + "attn_k_norm.weight");
-            L.idx_q = dev(b + "indexer.q_proj.weight");
-            L.idx_k = dev(b + "indexer.k_proj.weight");
+            L.idx_q = dev(b + "indexer.q_proj.weight", false);
+            L.idx_k = dev(b + "indexer.k_proj.weight", false);
             L.idx_q_norm = dev(b + "indexer.q_norm.weight");
             L.idx_k_norm = dev(b + "indexer.k_norm.weight");
         }
@@ -2217,9 +2299,51 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.ple_conv1d = dev(b + "ple_conv1d.weight");
         }
         L.gate_inp = dev(b + "ffn_gate_inp.weight");
-        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
-        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
-        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        if (host_slab) {
+            // Direct-into-slab load: allocate one [gate|up|down] slab per layer and repack straight from GGUF mmap.
+            const GgufTensor & tg = need(f, b + "ffn_gate_exps.weight");
+            const GgufTensor & tu = need(f, b + "ffn_up_exps.weight");
+            const GgufTensor & td = need(f, b + "ffn_down_exps.weight");
+            const size_t g = (size_t) tg.ne[1] * row_bytes_of(tg.type, tg.ne[0]);
+            const size_t u = (size_t) tu.ne[1] * row_bytes_of(tu.type, tu.ne[0]);
+            const size_t d = (size_t) td.ne[1] * row_bytes_of(td.type, td.ne[0]);
+            const size_t total = (g + u + d + 255) / 256 * 256;
+            const size_t slab_bytes = (size_t) hp.n_expert * total;
+            uint8_t * slab = sycl::malloc_host<uint8_t>(slab_bytes, q_);
+            if (!slab) throw std::runtime_error("qwen4: host expert slab allocation failed");
+            allocs_.push_back(slab);
+            host_bytes += slab_bytes;
+            auto load_slab = [&](const GgufTensor & t, uint8_t * dst, size_t mat) {
+                Wt w{};
+                w.type = w.ktype = t.type;
+                for (int i = 0; i < 3; ++i) w.ne[i] = t.ne[i];
+                w.row_bytes = row_bytes_of(t.type, t.ne[0]);
+                const bool rp = t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
+                                (t.type == q::IQ3_XXS || t.type == q::IQ3_S || t.type == q::IQ4_XS);
+                const bool rpk = t.ne[2] > 1 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
+                                 ((t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K) ? t.ne[0] % 256 == 0 : t.type == q::Q8_0 && t.ne[0] % 32 == 0);
+                if (rp) {
+                    repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2], total);
+                    w.ktype = t.type == q::IQ3_XXS ? IQ3_XXSR : t.type == q::IQ3_S ? IQ3_SR : IQ4_XSR;
+                } else if (rpk) {
+                    repack_experts_k(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2], total);
+                    w.ktype = t.type == q::Q8_0 ? Q8_0E : t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
+                } else {
+                    for (size_t e = 0; e < (size_t) t.ne[2]; ++e)
+                        std::memcpy(dst + e * total, t.data + e * mat, mat);
+                }
+                f.release(t.data, t.n_bytes);
+                w.p = dst;
+                return w;
+            };
+            L.gate_exps = load_slab(tg, slab, g);
+            L.up_exps   = load_slab(tu, slab + g, u);
+            L.down_exps = load_slab(td, slab + g + u, d);
+        } else {
+            L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
+            L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
+            L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        }
         L.gate_inp_shexp = dev(b + "ffn_gate_inp_shexp.weight");
         L.gate_shexp = dev(b + "ffn_gate_shexp.weight");
         L.up_shexp = dev(b + "ffn_up_shexp.weight");
@@ -2302,6 +2426,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     kv_bits_ = getenv("Q4_KV") ? atoi(getenv("Q4_KV")) : kv_bits;
     if (kv_bits_ != 16 && kv_bits_ != 8 && kv_bits_ != 4) throw std::runtime_error("qwen4 engine: K/V bits 16, 8 or 4");
     const Hp & h = m.hp;
+    slab_ = m.host_slab;  // Model built the per-expert [gate|up|down] slab: all three section strides are es.total
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: 4096 (+8-9% over 2048 at 8k / 16k on a B580: half the PCIe expert traffic a token; the lent
         // cache slots hold its scratch, the cache keeps its size; 8192: +2% more, 90 MB left), 2048 (~25% faster prompts
@@ -2521,9 +2646,13 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             const auto t0 = std::chrono::steady_clock::now();
             for (int n = 0; n < bstage_n_; ++n) {
                 uint8_t * st = bstage_ + (size_t) n * max_expert_;
-                cq.memcpy(st, L0.gate_exps.p + (size_t) n * es.g, es.g);
-                cq.memcpy(st + es.g, L0.up_exps.p + (size_t) n * es.u, es.u);
-                cq.memcpy(st + es.g + es.u, L0.down_exps.p + (size_t) n * es.d, es.d);
+                if (slab_) {  // one contiguous host copy per expert
+                    cq.memcpy(st, L0.gate_exps.p + (size_t) n * es.total, es.g + es.u + es.d);
+                } else {
+                    cq.memcpy(st, L0.gate_exps.p + (size_t) n * es.g, es.g);
+                    cq.memcpy(st + es.g, L0.up_exps.p + (size_t) n * es.u, es.u);
+                    cq.memcpy(st + es.g + es.u, L0.down_exps.p + (size_t) n * es.d, es.d);
+                }
             }
             cq.wait();
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2602,10 +2731,11 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         for (int il = 0; il < nL; ++il) {
             const Layer & L = m.layers[il];
             const ExpertSizes & es = esz_[il];
+            const size_t sg = slab_ ? es.total : es.g, su = slab_ ? es.total : es.u, sd = slab_ ? es.total : es.d;
             for (int e = 0; e < h.n_expert; ++e) {
-                hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * es.g;
-                hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * es.u;
-                hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * es.d;
+                hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * sg;
+                hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * su;
+                hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * sd;
             }
         }
         q_.memcpy(hptr_dev_, hp.data(), hp.size() * sizeof(void *));
@@ -2701,9 +2831,13 @@ void Engine::load_slot(int il, int sl, int e) {
     const Layer & L = m_.layers[il];
     const ExpertSizes & es = esz_[il];
     uint8_t * dst = slot_ptr(il, sl);
-    q_.memcpy(dst, L.gate_exps.p + (size_t) e * es.g, es.g);
-    q_.memcpy(dst + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
-    q_.memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+    if (slab_) {  // [gate|up|down] contiguous in the slab: one copy, same bytes and slot layout
+        q_.memcpy(dst, L.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+    } else {
+        q_.memcpy(dst, L.gate_exps.p + (size_t) e * es.g, es.g);
+        q_.memcpy(dst + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
+        q_.memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+    }
     if (slot_e_[il][sl] >= 0) cmap_[il][slot_e_[il][sl]] = -1;
     slot_e_[il][sl] = e;
     cmap_[il][e] = sl;
@@ -2758,12 +2892,13 @@ void Engine::check_cache() {
             const int e = slot_e_[il][sl];
             if (e < 0) continue;
             q_.memcpy(v.data(), slot_ptr(il, sl), v.size()).wait();
-            const bool ok = !std::memcmp(v.data(), L.gate_exps.p + (size_t) e * es.g, es.g) &&
-                            !std::memcmp(v.data() + es.g, L.up_exps.p + (size_t) e * es.u, es.u) &&
-                            !std::memcmp(v.data() + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+            const size_t sg = slab_ ? es.total : es.g, su = slab_ ? es.total : es.u, sd = slab_ ? es.total : es.d;
+            const bool ok = !std::memcmp(v.data(), L.gate_exps.p + (size_t) e * sg, es.g) &&
+                            !std::memcmp(v.data() + es.g, L.up_exps.p + (size_t) e * su, es.u) &&
+                            !std::memcmp(v.data() + es.g + es.u, L.down_exps.p + (size_t) e * sd, es.d);
             if (!ok && bad < 10) {
                 size_t first = 0;
-                const uint8_t * hp[3] = {L.gate_exps.p + (size_t) e * es.g, L.up_exps.p + (size_t) e * es.u, L.down_exps.p + (size_t) e * es.d};
+                const uint8_t * hp[3] = {L.gate_exps.p + (size_t) e * sg, L.up_exps.p + (size_t) e * su, L.down_exps.p + (size_t) e * sd};
                 for (size_t i = 0; i < v.size(); ++i) {
                     const uint8_t hv = i < es.g ? hp[0][i] : i < es.g + es.u ? hp[1][i - es.g] : hp[2][i - es.g - es.u];
                     if (hv != v[i]) {
@@ -2839,6 +2974,13 @@ void Engine::refresh_cache(bool trunk) {
 }
 
 Engine::~Engine() {
+    {
+        std::lock_guard<std::mutex> lk(ple_mtx_);
+        ple_stop_ = true;
+        ple_pos_ = -1;
+    }
+    ple_cv_.notify_all();
+    if (ple_th_.joinable()) ple_th_.join();  // stop the PLE worker before its buffers go away
     q_.wait();
     if (cq_) cq_->wait();
     if (cq2_) cq2_->wait();
@@ -3152,18 +3294,19 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
         return logits_host_;
     }
     const int D = h.n_embd, HD = h.hc * D;
-    // embedding row (IQ4_NL) -> the 4 streams
+    // embedding row (any quant.h block format) -> the 4 streams
     {
         const Wt & E = m_.tok_embd;
         const uint8_t * row = E.p + (size_t) tok * E.row_bytes;
         float * r = res_;
         const uint32_t et = E.type;
+        const q::BlockShape bs = q::shape(et);
+        if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
         q_.parallel_for(sycl::range<1>(D / 32), [=](sycl::id<1> c) {
             float v[32];
-            const q::BlockShape bs = q::shape(et);
             const int e0 = (int) c[0] * 32;
-            if (et == q::IQ4_NL) q::decode32(q::IQ4_NL, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
-            else q::decode32(et, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
+            if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { v[j] = x; }, q::Tabs{});
+            else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[s * D + e0 + j] = v[j];
         });
@@ -3328,16 +3471,19 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
         const Wt & E = m_.tok_embd;
         const uint8_t * ep = E.p;
         const size_t erb = E.row_bytes;
+        const uint32_t et = E.type;
+        const q::BlockShape bs = q::shape(et);
+        if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
         float * r = b_res_;
         q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
             const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
             float v[32];
             const uint8_t * row = ep + (size_t) dt[tt] * erb;
-            q::decode32(q::IQ4_NL, row + (e0 / 32) * 18, 0, v);
+            if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { v[j] = x; }, q::Tabs{});
+            else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
-        if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
     }
     tick(0);
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
@@ -3354,9 +3500,13 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
             idx[e] = -1;
             if (cmap_[l][e] >= 0 || n >= bstage_n_) continue;
             uint8_t * st = bstage_ + ((size_t) (l % 2) * bstage_n_ + n) * max_expert_;
-            cq_->memcpy(st, Ll.gate_exps.p + (size_t) e * es.g, es.g);
-            cq_->memcpy(st + es.g, Ll.up_exps.p + (size_t) e * es.u, es.u);
-            cq_->memcpy(st + es.g + es.u, Ll.down_exps.p + (size_t) e * es.d, es.d);
+            if (slab_) {  // one contiguous host copy per expert
+                cq_->memcpy(st, Ll.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+            } else {
+                cq_->memcpy(st, Ll.gate_exps.p + (size_t) e * es.g, es.g);
+                cq_->memcpy(st + es.g, Ll.up_exps.p + (size_t) e * es.u, es.u);
+                cq_->memcpy(st + es.g + es.u, Ll.down_exps.p + (size_t) e * es.d, es.d);
+            }
             idx[e] = n++;
         }
         pf_ev_[l % 2] = cq_->ext_oneapi_submit_barrier();
@@ -3432,10 +3582,16 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     q_.memcpy(dt, toks, (size_t) R * sizeof(int32_t));
     const uint8_t * ep = m_.tok_embd.p;
     const size_t erb = m_.tok_embd.row_bytes;
+    const uint32_t et = m_.tok_embd.type;
+    const q::BlockShape bs = q::shape(et);
+    if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
     float * e = b_mixed_;
     q_.parallel_for(sycl::range<1>((size_t) R * D / 32), [=](sycl::id<1> c) {
         const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-        q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, e + (size_t) r * D + e0);
+        const uint8_t * row = ep + (size_t) dt[r] * erb;
+        float * vv = e + (size_t) r * D + e0;
+        if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { vv[j] = x; }, q::Tabs{});
+        else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, vv);
     });
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
@@ -3474,7 +3630,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
         const Wt & O = m_.output;
         const int V = (int) h.n_vocab, sp0 = h.draft_special0 > 0 ? h.draft_special0 : V, nsp = V - sp0;
         int nv = V;
-        if (dv > 0 && dv + nsp < V && O.ktype == Q6_KP && nlog == 1) {
+        if (dv > 0 && dv + nsp < V && (O.ktype == Q6_KP || O.ktype == q::Q8_0R) && O.aux && O.aux2 && nlog == 1) {
             auto sub = [&](int r0, int nr) {
                 Wt w = O;
                 w.p = O.p + (size_t) r0 * O.row_bytes;
@@ -3837,15 +3993,19 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
             if (k == nst && nst < stage_n_ && !zc) {
                 staged[nst++] = e;
                 uint8_t * st = stage_ + (size_t) k * max_expert_;
-                q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
-                q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
-                q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+                if (slab_) {  // one contiguous host copy per expert
+                    q_.memcpy(st, L.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+                } else {
+                    q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
+                    q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
+                    q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+                }
             }
             g = k < nst ? stage_ + (size_t) k * max_expert_ : nullptr;
             if (!g) {  // staging full: read the pinned copy directly
-                pg_h[i] = L.gate_exps.p + (size_t) e * es.g;
-                pu_h[i] = L.up_exps.p + (size_t) e * es.u;
-                pd_h[i] = L.down_exps.p + (size_t) e * es.d;
+                pg_h[i] = L.gate_exps.p + (size_t) e * (slab_ ? es.total : es.g);
+                pu_h[i] = L.up_exps.p + (size_t) e * (slab_ ? es.total : es.u);
+                pd_h[i] = L.down_exps.p + (size_t) e * (slab_ ? es.total : es.d);
                 continue;
             }
         }
@@ -5203,16 +5363,20 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         } else if (!pf_on_ && nstage < bstage_n_ && !getenv("Q4_ZEROCOPY")) {
             // copied (DMA) into the prompt staging area: the matrix kernels read scattered blocks, which PCIe serves badly
             uint8_t * st = bstage_ + (size_t) nstage++ * max_expert_;
-            q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
-            q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
-            q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+            if (slab_) {  // one contiguous host copy per expert
+                q_.memcpy(st, L.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+            } else {
+                q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
+                q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
+                q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+            }
             g = st;
             u = g + es.g;
             d = u + es.u;
         } else {
-            g = L.gate_exps.p + (size_t) e * es.g;
-            u = L.up_exps.p + (size_t) e * es.u;
-            d = L.down_exps.p + (size_t) e * es.d;
+            g = L.gate_exps.p + (size_t) e * (slab_ ? es.total : es.g);
+            u = L.up_exps.p + (size_t) e * (slab_ ? es.total : es.u);
+            d = L.down_exps.p + (size_t) e * (slab_ ? es.total : es.d);
         }
         for (int s = 0; s < cnt[e]; s += tile) {
             tp[2 * nt] = off[e] + s;
@@ -5368,7 +5532,7 @@ template <uint32_t F>
 void k_fmv(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, const float * xd, const float * xs) {
     const size_t groups = ((size_t) S.total + 15) / 16;
     const int nb = cols / 32;
-    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         int r = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]);
         if (r >= S.total) return;
@@ -5401,7 +5565,7 @@ template <uint32_t F, int NR, int U>
 void k_fmv2(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, const float * xd, const float * xs) {
     const size_t groups = ((size_t) S.total / NR + 15) / 16;
     const int nb = cols / 32;
-    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         int r = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]) * NR;
         if (r >= S.total) return;
@@ -5461,7 +5625,7 @@ void k_fmv3(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
     constexpr int RPG = 16 / KS;
     const size_t groups = ((size_t) S.total + RPG - 1) / RPG;
     const int nb = cols / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(16 * FT, cgh);
         cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
@@ -5509,7 +5673,7 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
     constexpr int RPG = 16 / KS * NR;
     const size_t groups = ((size_t) S.total + RPG - 1) / RPG;
     const int nb = cols / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(KS > 1 ? 16 * NR * NT : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
@@ -5541,15 +5705,21 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
 #pragma unroll
                         for (int t = 0; t < NT; ++t)
                             if (NT == 1 || t < T) {
-                                const sycl::int4 * xv = (const sycl::int4 *) (xq + (size_t) t * cols + 32 * ib);
-                                const sycl::int4 x0 = xv[0], x1 = xv[1];
-                                const float xdb = xd[t * nb + ib], xsb = xs[t * nb + ib];
+                                const sycl::vec<int32_t, 8> xv = *(const sycl::vec<int32_t, 8> *) (xq + (size_t) t * cols + 32 * ib);
+                                const float xdb = xd[t * nb + ib];
+                                constexpr bool no_mn = (FX == q::Q8_0R || FX == Q8_0E || FX == q::Q8_0);
+                                const float xsb = no_mn ? 0.0f : xs[t * nb + ib];
 #pragma unroll
                                 for (int j = 0; j < NR; ++j) {
                                     int32_t i0 = 0, i1 = 0;
-                                    for (int k = 0; k < 4; ++k) i0 = dp4a(b[j].w[k], x0[k], i0);
-                                    for (int k = 0; k < 4; ++k) i1 = dp4a(b[j].w[4 + k], x1[k], i1);
-                                    acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1) - b[j].mn * xsb;
+#pragma unroll
+                                    for (int k = 0; k < 4; ++k) i0 = dp4a(b[j].w[k], xv[k], i0);
+#pragma unroll
+                                    for (int k = 0; k < 4; ++k) i1 = dp4a(b[j].w[4 + k], xv[4 + k], i1);
+                                    if constexpr (no_mn)
+                                        acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1);
+                                    else
+                                        acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1) - b[j].mn * xsb;
                                 }
                             }
                     }
@@ -5608,6 +5778,10 @@ template <uint32_t F> void fmv_v(sycl::queue & q, const FSegs & S, int cols, int
         }
         if (S.total > 65536 && ev4) return fmv_t<F, 4, 1>(q, S, cols, T, xq, xd, xs);
         if (!ev2) return fmv_t<F, 1, 2>(q, S, cols, T, xq, xd, xs);
+        if constexpr (F == q::Q8_0R) {
+            static const bool ks1 = !getenv("Q4_NO_Q8_KS1");
+            if (ks1 && S.total >= 2048) return fmv_t<F, 2, 1>(q, S, cols, T, xq, xd, xs);
+        }
         if (cols >= 4096) return fmv_t<F, 2, 4>(q, S, cols, T, xq, xd, xs);
         return fmv_t<F, 2, 2>(q, S, cols, T, xq, xd, xs);
     }
@@ -5653,7 +5827,7 @@ void fmv(sycl::queue & q, uint32_t kt, const FSegs & S, int cols, int T, const i
 template <uint32_t F>
 void k_fmvf(sycl::queue & q, const FSegs S, int cols, int T, const float * x, int ldx) {
     const size_t groups = ((size_t) S.total + 15) / 16;
-    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         int r = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]);
         if (r >= S.total) return;
@@ -5704,7 +5878,7 @@ template <uint32_t F, int NT, int KS>
 void k_fmvf2(sycl::queue & q, const FSegs S, int cols, int T, const float * x, int ldx) {
     constexpr int RPG = 16 / KS;
     const size_t groups = ((size_t) S.total + RPG - 1) / RPG;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(KS > 1 ? 16 * NT : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
@@ -5800,6 +5974,13 @@ void fmvf(sycl::queue & q, uint32_t kt, const FSegs & S, int cols, int T, const 
     }
 }
 
+// a dense weight by its ktype, whatever its layout family: the float kernels take F32 / F16 / BF16, fmv the rest
+void fmv_any(sycl::queue & q, const Wt & w, const FSegs & S, int cols, int T, const int8_t * xq, const float * xd, const float * xs,
+             const float * x) {
+    if (w.ktype == q::F32 || w.ktype == q::F16 || w.ktype == q::BF16) fmvf(q, w.ktype, S, cols, T, x, cols);
+    else fmv(q, w.ktype, S, cols, T, xq, xd, xs);
+}
+
 // quantize 32 consecutive values held 8 per work-item by 4 neighbouring lanes (lane & ~3 .. +3) of a sub-group
 inline void quant32x8(const sycl::sub_group & sg, const float (&v)[8], int8_t * q, float * d, float * s, bool writer) {
     float am = 0.0f, su = 0.0f;
@@ -5837,7 +6018,7 @@ namespace {
 void k_hcpre(sycl::queue & q, int T, float * res, const float * out, const float * inj, int inj_stride, const float * w,
              float * xn, int8_t * xq, float * xd, float * xs, float eps) {
     constexpr int D = 2048, HD = 8192;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> red(64, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -5889,68 +6070,87 @@ void k_hcpre(sycl::queue & q, int T, float * res, const float * out, const float
 template <int NT>
 void k_hcpd(sycl::queue & q, int T, const float * rin, float * rout, const float * out, const float * inj, int inj_stride, const float * w,
             float * xn, const Wt & down, float * lo, int ldlo, float alpha, float eps) {
-    constexpr int D = 2048, HD = 8192, NBK = HD / 32, KS = 4, NR = HCPD_NR, RPG = 16 / KS * NR;
+    constexpr int D = 2048, HD = 8192, NBK = HD / 32, KS = 4, NR = HCPD_NR, RPG = 32 / KS * NR;
     const int rows = (int) down.ne[1];
     const int groups = (rows + RPG - 1) / RPG;
     if (down.ktype != q::Q8_0R || down.ne[0] != HD || rows % NR) throw std::runtime_error("qwen4 fused: hc down format");
     const uint8_t * wp = down.p, * wa = down.aux;
     const size_t rb = down.row_bytes, arb = down.arb;
-    q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<int8_t, 1> xq8(NT * HD, cgh);
-        sycl::local_accessor<float, 1> xdl(NT * NBK, cgh), red(16, cgh), part(16 * NR * NT, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) groups * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
+        sycl::local_accessor<sycl::int4, 1> xq8(NT * (HD / 16), cgh);
+        sycl::local_accessor<float, 1> xdl(NT * NBK, cgh), red(32, cgh), part(32 * NR * NT, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) groups * 512, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(0), l = (int) it.get_local_id(0), sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
-            const int e0 = l * 32, s = l / 64;
-            const bool writer = l % groups == g;
-            for (int t = 0; t < T; ++t) {
+            const int half = l >> 8, lt = l & 255, sgl = sgid & 15;
+            const int e0 = lt * 32, s = lt >> 6;
+            const bool writer = lt % groups == g;
+            for (int tb = 0; tb < T; tb += 2) {
+                const int t = tb + half;
+                const bool active = t < T;
                 float v[32];
-                const float * r = rin + (size_t) t * HD + e0;
-#pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const sycl::float4 a = *(const sycl::float4 *) (r + 4 * k);
-                    v[4 * k] = a[0], v[4 * k + 1] = a[1], v[4 * k + 2] = a[2], v[4 * k + 3] = a[3];
-                }
-                if (out) {
-                    const float gsc = 2.0f / (1.0f + sycl::exp(-inj[(size_t) t * inj_stride + s]));
-                    const float * o = out + (size_t) t * D + (e0 % D);
+                float ss = 0.0f;
+                if (active) {
+                    const float * r = rin + (size_t) t * HD + e0;
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
-                        const sycl::float4 a = *(const sycl::float4 *) (o + 4 * k);
-                        v[4 * k] += a[0] * gsc, v[4 * k + 1] += a[1] * gsc, v[4 * k + 2] += a[2] * gsc, v[4 * k + 3] += a[3] * gsc;
+                        const sycl::float4 a = *(const sycl::float4 *) (r + 4 * k);
+                        v[4 * k] = a[0], v[4 * k + 1] = a[1], v[4 * k + 2] = a[2], v[4 * k + 3] = a[3];
                     }
-                    if (rout && writer) {
-                        float * ro = rout + (size_t) t * HD + e0;
+                    if (out) {
+                        const float gsc = 2.0f / (1.0f + sycl::exp(-inj[(size_t) t * inj_stride + s]));
+                        const float * o = out + (size_t) t * D + (e0 % D);
 #pragma unroll
-                        for (int k = 0; k < 8; ++k) *(sycl::float4 *) (ro + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+                        for (int k = 0; k < 8; ++k) {
+                            const sycl::float4 a = *(const sycl::float4 *) (o + 4 * k);
+                            v[4 * k] += a[0] * gsc, v[4 * k + 1] += a[1] * gsc, v[4 * k + 2] += a[2] * gsc, v[4 * k + 3] += a[3] * gsc;
+                        }
+                        if (rout && writer) {
+                            float * ro = rout + (size_t) t * HD + e0;
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) *(sycl::float4 *) (ro + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+                        }
                     }
+#pragma unroll
+                    for (int k = 0; k < 32; ++k) ss += v[k] * v[k];
                 }
-                float ss = 0.0f;
-#pragma unroll
-                for (int k = 0; k < 32; ++k) ss += v[k] * v[k];
                 ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
-                if (lane == 0) red[sgid] = ss;
+                if (lane == 0 && active) red[half * 16 + sgl] = ss;
                 sycl::group_barrier(it.get_group());
-                const float tot = red[4 * s] + red[4 * s + 1] + red[4 * s + 2] + red[4 * s + 3];
-                const float sc = 1.0f / sycl::sqrt(tot / (float) D + eps);
-                const float * wr = w + e0;
-                float am = 0.0f;
+                if (active) {
+                    const float tot = red[half * 16 + 4 * s] + red[half * 16 + 4 * s + 1] + red[half * 16 + 4 * s + 2] + red[half * 16 + 4 * s + 3];
+                    const float sc = 1.0f / sycl::sqrt(tot / (float) D + eps);
+                    const float * wr = w + e0;
+                    float am = 0.0f;
 #pragma unroll
-                for (int k = 0; k < 32; ++k) {
-                    v[k] = v[k] * sc * wr[k];
-                    am = sycl::fmax(am, sycl::fabs(v[k]));
+                    for (int k = 0; k < 8; ++k) {
+                        const sycl::float4 ww = *(const sycl::float4 *) (wr + 4 * k);
+                        v[4 * k] = v[4 * k] * sc * ww[0];
+                        v[4 * k + 1] = v[4 * k + 1] * sc * ww[1];
+                        v[4 * k + 2] = v[4 * k + 2] * sc * ww[2];
+                        v[4 * k + 3] = v[4 * k + 3] * sc * ww[3];
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k]));
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k + 1]));
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k + 2]));
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k + 3]));
+                    }
+                    if (writer) {
+                        float * xo = xn + (size_t) t * HD + e0;
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) *(sycl::float4 *) (xo + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+                    }
+                    const float dd = am / 127.0f, id = dd > 0.0f ? 1.0f / dd : 0.0f;
+                    sycl::vec<int8_t, 16> q0, q1;
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) {
+                        q0[k] = (int8_t) sycl::round(v[k] * id);
+                        q1[k] = (int8_t) sycl::round(v[16 + k] * id);
+                    }
+                    *(sycl::vec<int8_t, 16> *) &xq8[(size_t) t * (HD / 16) + 2 * lt] = q0;
+                    *(sycl::vec<int8_t, 16> *) &xq8[(size_t) t * (HD / 16) + 2 * lt + 1] = q1;
+                    xdl[t * NBK + lt] = dd;
                 }
-                if (writer) {
-                    float * xo = xn + (size_t) t * HD + e0;
-#pragma unroll
-                    for (int k = 0; k < 8; ++k) *(sycl::float4 *) (xo + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
-                }
-                const float dd = am / 127.0f, id = dd > 0.0f ? 1.0f / dd : 0.0f;
-                int8_t * qd = &xq8[(size_t) t * HD + e0];
-#pragma unroll
-                for (int k = 0; k < 32; ++k) qd[k] = (int8_t) sycl::round(v[k] * id);
-                xdl[t * NBK + l] = dd;
-                sycl::group_barrier(it.get_group());  // red is reused by the next token
+                sycl::group_barrier(it.get_group());  // red reused by next pair / xq8 read by GEMV
             }
             const int rl = sgid / KS, ks = sgid % KS, r0 = g * RPG + rl * NR;
             float acc[NR][NT] = {};
@@ -5963,13 +6163,15 @@ void k_hcpd(sycl::queue & q, int T, const float * rin, float * rout, const float
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
                         if (NT == 1 || t < T) {
-                            const int8_t * xp = &xq8[(size_t) t * HD + 32 * ib];
-                            const sycl::int4 x0 = *(const sycl::int4 *) xp, x1 = *(const sycl::int4 *) (xp + 16);
+                            const sycl::int4 x0 = xq8[(size_t) t * (HD / 16) + 2 * ib];
+                            const sycl::int4 x1 = xq8[(size_t) t * (HD / 16) + 2 * ib + 1];
                             const float xdb = xdl[t * NBK + ib];
 #pragma unroll
                             for (int j = 0; j < NR; ++j) {
                                 int32_t i0 = 0, i1 = 0;
+#pragma unroll
                                 for (int k = 0; k < 4; ++k) i0 = dp4a(b[j].w[k], x0[k], i0);
+#pragma unroll
                                 for (int k = 0; k < 4; ++k) i1 = dp4a(b[j].w[4 + k], x1[k], i1);
                                 acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1);
                             }
@@ -6013,7 +6215,7 @@ void k_hcupmix(sycl::queue & q, int T, const float * lo, int lo_stride, const Wt
     const uint8_t * wa = up.aux;
     const size_t arb = up.arb;
     if (up.ktype != q::Q8_0R || up.ne[0] != RK) throw std::runtime_error("qwen4 fused: hc up format");
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> sx(FT * RK, cgh), smix(FT * 32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 32) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6078,25 +6280,15 @@ void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const W
     const uint8_t * wa = up.aux;
     const size_t arb = up.arb;
     if (up.ktype != q::Q8_0R || up.ne[0] != RK) throw std::runtime_error("qwen4 fused: hc up format");
-    q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> sx(NT * RK, cgh), part(NT * 128, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 32) * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sx(NT * RK, cgh), smix(NT * 32, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 32) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(0), l = (int) it.get_local_id(0), lane = (int) sg.get_local_id()[0];
             const int sgid = (int) sg.get_group_id()[0];
-            for (int i = l; i < T * RK; i += 1024) {
+            for (int i = l; i < T * RK; i += 256) {
                 const float v = lo[(size_t) (i / RK) * lo_stride + i % RK];
                 sx[i] = v / (1.0f + sycl::exp(-v));
-            }
-            const int il = sgid / 2, i = g * 32 + il;
-            // issue the weight loads before the barrier
-            sycl::vec<int8_t, 16> wv[2];
-            float sc[2];
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int row = (2 * (sgid % 2) + e) * D + i;
-                wv[e] = *(const sycl::vec<int8_t, 16> *) (wp + (size_t) row * RK + lane * 16);
-                sc[e] = h2f_bits(*(const uint16_t *) (wa + (size_t) row * arb + 2 * (lane / 2)));
             }
             sycl::group_barrier(it.get_group());
             float xv[NT][16];
@@ -6104,31 +6296,49 @@ void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const W
             for (int t = 0; t < NT; ++t)
 #pragma unroll
                 for (int k = 0; k < 16; ++k) xv[t][k] = sx[t * RK + lane * 16 + k];
-            float pm[NT] = {};
-#pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const int c = 2 * (sgid % 2) + e;
-                float dt[NT] = {};
+                const int il = sgid * 2 + e, i = g * 32 + il;
+                float mix0[NT] = {}, mix1[NT] = {};
 #pragma unroll
-                for (int k = 0; k < 16; ++k) {
-                    const float wk = (float) wv[e][k];
+                for (int c = 0; c < 4; ++c) {
+                    const int row = c * D + i;
+                    const sycl::int4 w4 = *(const sycl::int4 *) (wp + (size_t) row * RK + lane * 16);
+                    const float sc = h2f_bits(*(const uint16_t *) (wa + (size_t) row * arb + 2 * (lane / 2)));
+                    float dt[NT] = {};
 #pragma unroll
-                    for (int t = 0; t < NT; ++t) dt[t] += wk * xv[t][k];
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t u = (uint32_t) w4[k];
+                        const float w0 = (float) (int8_t) u;
+                        const float w1 = (float) (int8_t) (u >> 8);
+                        const float w2 = (float) (int8_t) (u >> 16);
+                        const float w3 = (float) (int8_t) (u >> 24);
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            dt[t] += w0 * xv[t][4 * k];
+                            dt[t] += w1 * xv[t][4 * k + 1];
+                            dt[t] += w2 * xv[t][4 * k + 2];
+                            dt[t] += w3 * xv[t][4 * k + 3];
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const float gt = sycl::reduce_over_group(sg, dt[t] * sc, sycl::plus<float>());
+                        if (lane == 0 && (NT == 1 || t < T)) {
+                            const float term = xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
+                            if (c < 2) mix0[t] += term;
+                            else mix1[t] += term;
+                        }
+                    }
                 }
+                if (lane == 0)
 #pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    const float gt = sycl::reduce_over_group(sg, dt[t] * sc[e], sycl::plus<float>());
-                    if (NT == 1 || t < T) pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
-                }
+                    for (int t = 0; t < NT; ++t) smix[t * 32 + il] = (mix0[t] + mix1[t]) * 0.25f;
             }
-            if (lane == 0)
-#pragma unroll
-                for (int t = 0; t < NT; ++t) part[t * 128 + sgid] = pm[t];
             sycl::group_barrier(it.get_group());
             if (sgid < T) {  // sub-group t quantizes token t's 32 values (2 a lane)
                 const int t = sgid;
-                const float v0 = (part[t * 128 + 4 * lane] + part[t * 128 + 4 * lane + 1]) * 0.25f;
-                const float v1 = (part[t * 128 + 4 * lane + 2] + part[t * 128 + 4 * lane + 3]) * 0.25f;
+                const float v0 = smix[t * 32 + 2 * lane];
+                const float v1 = smix[t * 32 + 2 * lane + 1];
                 const float am = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
                 const float su = sycl::reduce_over_group(sg, v0 + v1, sycl::plus<float>());
                 const float dd = am / 127.0f, id = dd > 0.0f ? 1.0f / dd : 0.0f;
@@ -6169,7 +6379,7 @@ void k_dconv(sycl::queue & q, int T, const float * qkvz, int QW, float * hist, f
     // NK key heads, NV value heads of 128 (16 / 32; a tensor-parallel shard holds half of each)
     constexpr int H = 3;
     const int KD = NK * 128, CH = 2 * KD + NV * 128, NG = CH / 128;
-    q.parallel_for(sycl::nd_range<1>((size_t) (NG + 1) * 128, 128), [=](sycl::nd_item<1> it) {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>((size_t) (NG + 1) * 128, 128), [=](sycl::nd_item<1> it) {
         const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0);
         if (gi == NG) {
             if (l < NV)
@@ -6210,7 +6420,7 @@ void k_drec(sycl::queue & q, int T, const float * cv, const float * gb, float * 
     constexpr int S = 128;
     const int KD = NK * S, VD = NV * S, CH = 2 * KD + VD;
     const float scale = 1.0f / sycl::sqrt((float) S);
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> ys(S, cgh), red(2 * 32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) NV * 4 * S, 4 * S), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6291,7 +6501,7 @@ void k_drec2(sycl::queue & q, int T, const float * qkvz, int QW, float * hist, f
     constexpr int S = 128, H = 3;
     const int KD = NK * S, VD = NV * S, CH = 2 * KD + VD;  // NV = 2 NK (value heads kh and kh + NK share key head kh)
     const float scale = 1.0f / sycl::sqrt((float) S);
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> cvs(FT * 4 * S, cgh), gbs(FT * 4, cgh), ys(2 * S, cgh), red(2 * 64, cgh), nred(64, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) NK * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6332,10 +6542,9 @@ void k_drec2(sycl::queue & q, int T, const float * qkvz, int QW, float * hist, f
                 if (lane == 0 && sgid < 16) nred[sgid] = ss;
                 sycl::group_barrier(it.get_group());
                 if (l < 2 * S) {
-                    float tot = 0.0f;
                     const int b0 = (l / S) * 8;
-                    for (int k = 0; k < 8; ++k) tot += nred[b0 + k];
-                    cvs[(t * 4 + l / S) * S + l % S] = v / sycl::sqrt(tot + eps);
+                    const float tot = sycl::reduce_over_group(sg, lane < 8 ? nred[b0 + lane] : 0.0f, sycl::plus<float>());
+                    cvs[(t * 4 + l / S) * S + l % S] = v * (1.0f / sycl::sqrt(tot + eps));
                 }
                 sycl::group_barrier(it.get_group());
             }
@@ -6381,8 +6590,7 @@ void k_drec2(sycl::queue & q, int T, const float * qkvz, int QW, float * hist, f
                 sycl::group_barrier(it.get_group());
                 float fo = 0.0f;
                 if (m < S) {
-                    float tot = 0.0f;
-                    for (int k = 0; k < 8; ++k) tot += red[hf * 64 + k];
+                    const float tot = sycl::reduce_over_group(sg, lane < 8 ? red[hf * 64 + lane] : 0.0f, sycl::plus<float>());
                     const float z = qkvz[(size_t) t * QW + CH + (size_t) hh * S + m];
                     fo = v / sycl::sqrt(tot / (float) S + eps) * nw[m] / (1.0f + sycl::exp(-z));
                 }
@@ -6426,7 +6634,7 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
     constexpr int HD = 256, ID = 128;
     const int NH = NKV * 8;
     const size_t rb = kv_rb(bits);
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
     sycl::local_accessor<float, 1> tmp(HD, cgh);
     cgh.parallel_for(sycl::nd_range<1>((size_t) T * (NH + NKV + 1) * HD, HD), [=](sycl::nd_item<1> it) {
         const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0), t = gi / (NH + NKV + 1), hh = gi % (NH + NKV + 1);
@@ -6465,7 +6673,7 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
 void k_pool(sycl::queue & q, int T, const int * posd, const float * kring, int kring_n, const float * kn, float * kpl, float base, int rd,
             float eps) {
     constexpr int ID = 128, P = 4;
-    q.parallel_for(sycl::nd_range<1>((size_t) T * ID, ID), [=](sycl::nd_item<1> it) {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>((size_t) T * ID, ID), [=](sycl::nd_item<1> it) {
         const int t = (int) it.get_group(0), l = (int) it.get_local_id(0), p = posd[0] + t;
         if (p % P != P - 1) return;  // uniform over the work-group
         const int b = p / P;
@@ -6512,7 +6720,7 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
     const int NH = NKV * G;
     const size_t rb = kv_rb(bits);
     const float scale = 1.0f / 16.0f;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * 256, cgh), hm(G, cgh), hl(G, cgh), hc(G, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * FMAXC * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6603,7 +6811,7 @@ void k_fattn(sycl::queue & q, int T, const int * posd, const float * qf, const s
     constexpr int G = 8;
     const int NH = NKV * G;
     const float scale = 1.0f / 16.0f;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * 256, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * FMAXC * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6684,7 +6892,7 @@ void k_fattcomb(sycl::queue & q, int T, const int * posd, const float * qf, cons
                 const float * part, int8_t * aq, float * ad, float * as, int NKV) {
     constexpr int G = 8;
     const int NH = NKV * G, VD = NH * 256;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> red(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NH * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6750,7 +6958,7 @@ struct ExpPtrs {
 void k_ftopk(sycl::queue & q, int T, const float * lg, int32_t * ids, float * wts, const uint8_t ** pg, const uint8_t ** pu,
              const uint8_t ** pd, float * sgate, const ExpPtrs E) {
     constexpr int NE = 256;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> p(NE, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NE, NE), [=](sycl::nd_item<1> it) {
             const auto grp = it.get_group();
@@ -6807,7 +7015,7 @@ void k_ftopk(sycl::queue & q, int T, const float * lg, int32_t * ids, float * wt
 // developer aid: the top 12 of each token's router logits
 void k_top12(sycl::queue & q, int T, const float * lg, int32_t * ids) {
     constexpr int NE = 256;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> p(NE, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NE, NE), [=](sycl::nd_item<1> it) {
             const auto grp = it.get_group();
@@ -6866,7 +7074,7 @@ constexpr int CPUJ_INTS = 1 + CPUJ_MAX + CPUJ_MAX * FT;
 void k_ftopk2(sycl::queue & q, int T, const float * lg, int32_t * ids, float * wts, const uint8_t ** pg, const uint8_t ** pu,
               const uint8_t ** pd, float * sgate, const DCache C) {
     constexpr int NE = 256;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> p(NE, cgh), scs(NE, cgh);
         sycl::local_accessor<int, 1> cm(NE, cgh), se(NE, cgh), used(NE, cgh), prot(NE, cgh), sid(FT * NUF, cgh), nj(1, cgh);
         cgh.parallel_for(sycl::nd_range<1>(NE, NE), [=](sycl::nd_item<1> it) {
@@ -7100,51 +7308,79 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         const bool miss = S.used[e] > 0 && S.cm[e] < 0 && !C.forcehit;
         missd = miss;
         const int nmiss = sycl::reduce_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
-        if (C.cpuj) {  // CPU mode: the misses by score, highest first (the cache admits the first nadm); listed in
-                       // index order first, then each ranked among the misses only (was a loop over all 256)
-            const int mi = sycl::exclusive_scan_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
-            if (miss) S.ul[mi] = e;
-            sycl::group_barrier(grp);
-            if (miss) {
-                int mr = 0;
-                const float sc = S.scs[e];
-                for (int j = 0; j < nmiss; ++j) {
-                    const int o = S.ul[j];
-                    const float so = S.scs[o];
-                    mr += so > sc || (so == sc && o < e);
-                }
-                S.ml[mr] = e;
-            }
-        } else {
-            const int mi = sycl::exclusive_scan_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
-            if (miss) S.ml[mi] = e;
-        }
         const int nadm = C.cpuj ? sycl::min(nmiss, C.nadm) : nmiss;
-        float key = INFINITY;
-        if (e < C.S) {
-            const int old = S.se[e];
-            key = old < 0 ? -1.0f : S.used[old] ? INFINITY : S.scs[old];
-        }
-        S.p[e] = key;
-        const int ncand = sycl::reduce_over_group(grp, key < INFINITY ? 1 : 0, sycl::plus<int>());
-        sycl::group_barrier(grp);
-        if (nadm > 0 && key < INFINITY) {  // nadm uniform
-            int rk = 0;
-            for (int j = 0; j < C.S; ++j) {
-                const float kj = S.p[j];
-                rk += kj < key || (kj == key && j < e);
+        if (nadm == 1) {
+            int best_m;
+            if (C.cpuj) {
+                const float msc = miss ? S.scs[e] : -INFINITY;
+                const float best_msc = sycl::reduce_over_group(grp, msc, sycl::maximum<float>());
+                best_m = sycl::reduce_over_group(grp, (miss && msc == best_msc) ? e : 1 << 30, sycl::minimum<int>());
+            } else {
+                best_m = sycl::reduce_over_group(grp, miss ? e : 1 << 30, sycl::minimum<int>());
             }
-            if (rk < nadm) {
-                const int m = S.ml[rk], old = S.se[e];
-                if (old >= 0) S.cm[old] = -1;  // distinct slots hold distinct experts, none of them missing
-                S.se[e] = m;
-                S.cm[m] = e;
+            float key = INFINITY;
+            if (e < C.S) {
+                const int old = S.se[e];
+                key = old < 0 ? -1.0f : S.used[old] ? INFINITY : S.scs[old];
+            }
+            const float best_k = sycl::reduce_over_group(grp, key, sycl::minimum<float>());
+            const int best_sl = sycl::reduce_over_group(grp, (key == best_k && key < INFINITY) ? e : 1 << 30, sycl::minimum<int>());
+            if (best_k < INFINITY && e == best_sl) {
+                const int old = S.se[e];
+                if (old >= 0) S.cm[old] = -1;
+                S.se[e] = best_m;
+                S.cm[best_m] = e;
                 S.prot[e] = 1;
-                C.jobs[1 + 2 * rk] = m;
-                C.jobs[2 + 2 * rk] = e;
+                C.jobs[1] = best_m;
+                C.jobs[2] = e;
             }
+            if (e == 0) S.nj[0] = best_k < INFINITY ? 1 : 0;
+        } else if (nadm > 1) {
+            if (C.cpuj) {  // CPU mode: the misses by score, highest first (the cache admits the first nadm); listed in
+                           // index order first, then each ranked among the misses only (was a loop over all 256)
+                const int mi = sycl::exclusive_scan_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
+                if (miss) S.ul[mi] = e;
+                sycl::group_barrier(grp);
+                if (miss) {
+                    int mr = 0;
+                    const float sc = S.scs[e];
+                    for (int j = 0; j < nmiss; ++j) {
+                        const int o = S.ul[j];
+                        const float so = S.scs[o];
+                        mr += so > sc || (so == sc && o < e);
+                    }
+                    S.ml[mr] = e;
+                }
+            } else {
+                const int mi = sycl::exclusive_scan_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
+                if (miss) S.ml[mi] = e;
+            }
+            float key = INFINITY;
+            if (e < C.S) {
+                const int old = S.se[e];
+                key = old < 0 ? -1.0f : S.used[old] ? INFINITY : S.scs[old];
+            }
+            S.p[e] = key;
+            const int ncand = sycl::reduce_over_group(grp, key < INFINITY ? 1 : 0, sycl::plus<int>());
+            sycl::group_barrier(grp);
+            if (key < INFINITY) {
+                int rk = 0;
+                for (int j = 0; j < C.S; ++j) {
+                    const float kj = S.p[j];
+                    rk += kj < key || (kj == key && j < e);
+                }
+                if (rk < nadm) {
+                    const int m = S.ml[rk], old = S.se[e];
+                    if (old >= 0) S.cm[old] = -1;  // distinct slots hold distinct experts, none of them missing
+                    S.se[e] = m;
+                    S.cm[m] = e;
+                    S.prot[e] = 1;
+                    C.jobs[1 + 2 * rk] = m;
+                    C.jobs[2 + 2 * rk] = e;
+                }
+            }
+            if (e == 0) S.nj[0] = sycl::min(nadm, ncand);
         }
-        if (e == 0) S.nj[0] = sycl::min(nadm, ncand);
         if (C.stat) {
             const int nused = sycl::reduce_over_group(grp, S.used[e] > 0 ? 1 : 0, sycl::plus<int>());
             if (e == 0) {
@@ -7177,13 +7413,11 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
                 S.upos[e] = -1 - posc;
                 C.cpuj[1 + posc] = e;
             }
-            if (e < CPUJ_MAX * FT) cw[e] = 0.0f;
+            if (e < nc * FT) cw[e] = 0.0f;
             if (e == 0) C.cpuj[0] = nc;
         }
-        if (e < FT * NUF * FT / 2) {
-            U.uw[2 * e] = 0.0f;
-            U.uw[2 * e + 1] = 0.0f;
-        }
+        if (2 * e < nu * FT) U.uw[2 * e] = 0.0f;
+        if (2 * e + 1 < nu * FT) U.uw[2 * e + 1] = 0.0f;
         if (e == 0) U.nu[0] = nu;
         sycl::group_barrier(grp);
         if (e < T * NUF) {
@@ -7261,11 +7495,9 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
                     xs4[i] = *(const sycl::float4 *) (x + (size_t) (i / 512) * ldx + (i % 512) * 4);
                 sycl::group_barrier(it.get_group());
             }
-            if (C.cpuj && it.get_group(0) == 0) {  // CPU mode: the activations into pinned host memory, early (the writes
-                                                   // cross PCIe while the router runs; the tail's fence then finds them done)
+            if (C.cpuj && it.get_group(0) == 0) {  // CPU mode: the activations into pinned host memory, early (overlaps GEMV)
                 const int nx = T * C.D / 4;
                 for (int i = (int) it.get_local_id(0); i < nx; i += 256) ((sycl::float4 *) C.cxf)[i] = ((const sycl::float4 *) C.xf)[i];
-                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
             }
             float acc[NT] = {};
             if (r < ROWS) {
@@ -7292,6 +7524,8 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
                 sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> a(lg[(size_t) lane * LGS + r]);
                 a.store(v);
             }
+            if (C.cpuj && it.get_group(0) == 0)
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
             sycl::group_barrier(it.get_group());
             if (it.get_local_id(0) == 0) {
@@ -7314,8 +7548,10 @@ inline void exp_copy_rows(const uint8_t * src, uint8_t * dst, int r0, int nr, in
     const size_t nb = cols / 32, nsb = cols / 256;
     size_t off[3] = {}, str[3] = {};
     int np = 0;
-    if constexpr (F == q::Q4_K || F == q::Q5_K || F == q::Q6_K) {  // raw rows, rb bytes each (a multiple of 4)
+    if constexpr (F == q::Q4_K || F == q::Q5_K || F == q::Q6_K || F == q::Q8_0 || F == q::Q5_1) {  // raw rows, rb bytes each (a multiple of 4)
         off[0] = 0, str[0] = rb, np = 1;
+    } else if constexpr (F == Q8_0E) {
+        off[0] = 0, str[0] = cols, off[1] = (size_t) rows_e * cols, str[1] = nb * 2, np = 2;
     } else if constexpr (F == IQ3_XXSR) {
         off[0] = 0, str[0] = nb * 8, off[1] = (size_t) rows_e * nb * 8, str[1] = nb * 4, off[2] = (size_t) rows_e * nb * 12, str[2] = nsb * 2, np = 3;
     } else if constexpr (F == IQ3_SR) {
@@ -7353,7 +7589,7 @@ void k_fgu4(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     constexpr int NDC = 8;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb, nsh = T * nrb, ndc = T * NUF * NDC;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(CBX ? cbx_words<F>() : cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + nsh + ndc) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7443,7 +7679,7 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     constexpr int NDC = 8;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb, nsh = nrb, ndc = T * NUF * NDC;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(NT * 32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + nsh + ndc) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7558,7 +7794,7 @@ void k_fdown5(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
               const float * sgate, float * out) {
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) D / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const Cb cb = stage_cb<FD>(it, &gcb[0]);
@@ -7603,7 +7839,7 @@ void k_fgu(sycl::queue & q, int P, int per_tok, int FF, int D, const uint8_t * c
            const Wt wg, const Wt wu, const int8_t * xq, const float * xd, const float * xs, int8_t * aq, float * ad, float * as) {
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     const int nrb = FF / 32, nb = D / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) P * nrb * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7663,7 +7899,7 @@ void k_fdown(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd, 
              float * out) {
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(CBX ? cbx_words<FD>() : cbk ? 512 : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * D / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             Cb cb{nullptr, nullptr};
@@ -7700,7 +7936,7 @@ void k_fgu2(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
             float * sd, float * ss) {
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + T * nrb) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7787,7 +8023,7 @@ void k_fdown2(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
               float * out) {
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * D / (16 * NR) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const Cb cb = stage_cb<FD>(it, &gcb[0]);
@@ -7853,7 +8089,7 @@ void k_fgu3(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
             float * sd, float * ss) {
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(64, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + T * nrb) * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7933,7 +8169,7 @@ void k_fdown3(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     constexpr int NE = NUF + 1, WGS = 2 * NE * 16;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> part(2 * NE, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * D / 2 * WGS, WGS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7980,7 +8216,7 @@ void k_fdown3(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
 
 // greedy: the argmax of each token's logits
 void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out) {
-    q.parallel_for(sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) {
         const int t = (int) it.get_group(0), l = (int) it.get_local_id(0);
         const float * v = lg + (size_t) t * V;
         float bv = -INFINITY;
@@ -8008,7 +8244,7 @@ namespace {
 void k_fple(sycl::queue & q, int T, const float * key, const float * val, float * res, const float * nk, const float * nq, const float * nc,
             const uint8_t * cw, uint32_t cwt, float * hist, float * psave, float * nrm, float eps) {
     constexpr int D = 2048, HD = 8192, K = 4, DIL = 3, HIST = 9;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> red(3 * 64, cgh);
         cgh.parallel_for(sycl::nd_range<1>(1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -8144,6 +8380,10 @@ void Engine::fused_alloc() {
     f_sd_ = dev(FT * 16);
     f_ss_ = dev(FT * 16);
     f_emb_ = dev(FT * D);
+    f_eq_ = sycl::malloc_device<int8_t>((size_t) FT * h.n_embd, q_);
+    allocs_.push_back(f_eq_);
+    f_eqd_ = dev((size_t) FT * h.n_embd / 32);
+    f_eqs_ = dev((size_t) FT * h.n_embd / 32);
     f_key_ = dev(FT * HD);
     f_val_ = dev(FT * D);
     f_nrm_ = dev(FT * HD);
@@ -8264,13 +8504,50 @@ void Engine::fill_layer(int il, int T) {
     k_fill(q_, C, T, kprof ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u + es.d);
 }
 
+// the persistent PLE worker: one thread for the engine's lifetime instead of an OS thread per token. fbody hands a
+// pass over with ple_start(), the device pass runs, and the pass waits with ple_wait() at the PLE layer.
+void Engine::ple_loop() {
+    for (;;) {
+        int pos0, T;
+        {
+            std::unique_lock<std::mutex> lk(ple_mtx_);
+            ple_cv_.wait(lk, [&] { return ple_stop_ || ple_pos_ >= 0; });
+            if (ple_stop_) return;
+            pos0 = ple_pos_;
+            T = ple_T_;
+            ple_pos_ = -1;
+        }
+        fple_rows(pos0, T);
+        {
+            std::lock_guard<std::mutex> lk(ple_mtx_);
+            if (ple_pos_ < 0) ple_ready_ = true;  // a newer pass may have replaced this job while it ran
+        }
+        ple_cv_.notify_one();
+    }
+}
+
+void Engine::ple_start(int pos0, int T) {
+    if (!ple_th_.joinable()) ple_th_ = std::thread([this] { ple_loop(); });
+    {
+        std::lock_guard<std::mutex> lk(ple_mtx_);
+        ple_pos_ = pos0;
+        ple_T_ = T;
+        ple_ready_ = false;
+    }
+    ple_cv_.notify_one();
+}
+
+void Engine::ple_wait() {
+    std::unique_lock<std::mutex> lk(ple_mtx_);
+    ple_cv_.wait(lk, [&] { return ple_ready_; });
+}
+
 // the n-gram rows of the pass (host, from the mapped table: page faults when not resident) into f_emb_host_
 void Engine::fple_rows(int pos0, int T) {
     static const bool hp = getenv("Q4_HOSTPROF") != nullptr;
     const auto p0 = std::chrono::steady_clock::now();
-    std::vector<float> rows;
-    ple_rows(pos0, T, rows);
-    std::memcpy(f_emb_host_, rows.data(), rows.size() * sizeof(float));
+    ple_rows(pos0, T, ple_buf_);  // ple_buf_ is reused between passes: no allocation per token
+    std::memcpy(f_emb_host_, ple_buf_.data(), ple_buf_.size() * sizeof(float));
     if (hp) {
         static double acc = 0;
         static int n = 0;
@@ -8386,12 +8663,14 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev, int sig) 
     static const bool cskip = getenv("Q4_CPU_SKIP") != nullptr;  // timing experiment only (wrong output): the handoff alone
     const int nc = cskip ? 0 : cpuj_host_[0];
     if (nc > 0) {
-        const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p, es.g, es.u, es.d, D, FF};
+        // host experts live in the per-expert [gate|up|down] slab: every section stride is es.total (slab_)
+        const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p,
+                               slab_ ? es.total : es.g, slab_ ? es.total : es.u, slab_ ? es.total : es.d, D, FF};
         cpu_->run(CL, nc, cpuj_host_ + 1, (const float *) (cpuj_host_ + 1 + CPUJ_MAX), FT, T, cxf_host_, cy_host_);
         if (sig < 0) {
             const float * cy = cy_host_;
             float * o = f_out_;
-            q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
+            sycl::ext::oneapi::experimental::parallel_for(q_, sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
         }
     } else if (sig >= 0) {
         std::memset(cy_host_, 0, (size_t) T * D * sizeof(float));  // the queued add kernel reads it
@@ -8417,9 +8696,13 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev, int sig) 
         for (int j = 0; j < jb[0]; ++j) {
             const int m = jb[1 + 2 * j], v = jb[2 + 2 * j];
             uint8_t * dst = slot_ptr(il, v);
-            fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.g, es.g);
-            fq_->memcpy(dst + es.g, L.up_exps.p + (size_t) m * es.u, es.u);
-            ev = fq_->memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) m * es.d, es.d);
+            if (slab_) {  // one contiguous host copy per admitted expert
+                ev = fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.total, es.g + es.u + es.d);
+            } else {
+                fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.g, es.g);
+                fq_->memcpy(dst + es.g, L.up_exps.p + (size_t) m * es.u, es.u);
+                ev = fq_->memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) m * es.d, es.d);
+            }
         }
         fill_ev_[il] = ev;
         fill_pend_[il] = 1;
@@ -8510,7 +8793,9 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
         auto gu5_s = [&](auto ftag) {
             if (L.gate_shexp.ktype == q::Q5_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q5_KR>{});
             else if (L.gate_shexp.ktype == q::Q4_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q4_KR>{});
+            else if (L.gate_shexp.ktype == q::Q6_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q6_KR>{});
             else if (L.gate_shexp.ktype == q::Q8_0R) gu5(ftag, std::integral_constant<uint32_t, q::Q8_0R>{});
+            else if (L.gate_shexp.ktype == Q6_KP) gu5(ftag, std::integral_constant<uint32_t, Q6_KP>{});
             else throw std::runtime_error("qwen4 fused: shared expert format");
         };
         switch (L.gate_exps.ktype) {
@@ -8519,8 +8804,13 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
             case IQ4_XSR: gu5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
             case q::Q4_K: gu5_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
             case q::Q5_K: gu5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
+            case q::Q6_K: gu5_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+            case q::Q8_0: gu5_s(std::integral_constant<uint32_t, q::Q8_0>{}); break;
+            case q::Q5_1: gu5_s(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // UD-Q5_K_XL, raw file layout
             case Q4_KE: gu5_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
             case Q5_KE: gu5_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
+            case Q6_KE: gu5_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
+            case Q8_0E: gu5_s(std::integral_constant<uint32_t, Q8_0E>{}); break;
             default: throw std::runtime_error("qwen4 fused: expert gate format");
         }
         MK("moe gu");
@@ -8538,18 +8828,23 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
         auto dn5_s = [&](auto dtag) {
             if (L.down_shexp.ktype == q::Q5_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
             else if (L.down_shexp.ktype == q::Q4_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
+            else if (L.down_shexp.ktype == q::Q6_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q6_KR>{});
             else if (L.down_shexp.ktype == q::Q8_0R) dn5(dtag, std::integral_constant<uint32_t, q::Q8_0R>{});
+            else if (L.down_shexp.ktype == Q6_KP) dn5(dtag, std::integral_constant<uint32_t, Q6_KP>{});
             else throw std::runtime_error("qwen4 fused: shared down format");
         };
         switch (L.down_exps.ktype) {
             case IQ3_SR: dn5_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
             case IQ4_XSR: dn5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
             case IQ3_XXSR: dn5_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
+            case q::Q4_K: dn5_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
             case q::Q5_K: dn5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
             case q::Q6_K: dn5_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+            case q::Q8_0: dn5_s(std::integral_constant<uint32_t, q::Q8_0>{}); break;
             case Q4_KE: dn5_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
             case Q5_KE: dn5_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
             case Q6_KE: dn5_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
+            case Q8_0E: dn5_s(std::integral_constant<uint32_t, Q8_0E>{}); break;
             default: throw std::runtime_error("qwen4 fused: expert down format");
         }
         if (cpum) {
@@ -8622,9 +8917,12 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
 
 void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const Hp & h = m_.hp;
-    std::future<void> ple_fut;
     static const bool ple_async = !getenv("Q4_PLE_SYNC");
-    if (!rec && ple_async && cpu_) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
+    bool ple_run = false;
+    if (!rec && ple_async && cpu_) {
+        ple_start(pos0, T);  // the persistent PLE worker, not an OS thread per token
+        ple_run = true;
+    }
     const int D = h.n_embd, HD = h.hc * D, V = h.n_vocab;
     const float eps = h.eps;
     // Q4_SKIP (timing experiments only, wrong output): comma list of hc, dn, qsa, moe, head
@@ -8660,11 +8958,16 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         const int32_t * dt = f_tok_;
         const uint8_t * ep = m_.tok_embd.p;
         const size_t erb = m_.tok_embd.row_bytes;
+        const uint32_t et = m_.tok_embd.type;
+        const q::BlockShape bs = q::shape(et);
+        if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
         float * r = f_res_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
+        sycl::ext::oneapi::experimental::parallel_for(q_, sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
             const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
+            const uint8_t * row = ep + (size_t) dt[tt] * erb;
             float v[32];
-            q::decode32(q::IQ4_NL, ep + (size_t) dt[tt] * erb + (e0 / 32) * 18, 0, v);
+            if (bs.elems == 1) q::decode32f(et, row + (size_t) e0 * bs.bytes, 0, [&](int j, float x) { v[j] = x; }, q::Tabs{});
+            else q::decode32(et, row + (size_t) (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
@@ -8676,7 +8979,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     float * rc = f_res_, * ro = f_res2_;
     auto mixer = [&](const Wt & norm, const Wt & down, const Wt & up, float * lo) {
         if (sk_hc) return;
-        if (pd1) {
+        if (pd1 && down.ktype == q::Q8_0R) {
             hcpd(q_, T, rc, add_out ? ro : nullptr, add_out, add_inj, 264, norm.f32(), f_xn_, down, lo, 264, 1.0f / (float) h.hc, eps);
             if (add_out) std::swap(rc, ro);
             MK("hc down");
@@ -8698,19 +9001,33 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     for (int il = 0; il < h.n_layer; ++il) {
         const Layer & L = m_.layers[il];
         if (il == h.ple_layer && !sk_ple) {
-            if (!rec) {  // started on a helper thread with the pass (the host is busy with layer 0's CPU experts by now)
-                if (ple_fut.valid()) ple_fut.get();
+            if (!rec) {  // started on the PLE worker with the pass (the host is busy with layer 0's CPU experts by now)
+                if (ple_run) ple_wait();
                 else fple_rows(pos0, T);
             }
             q_.memcpy(f_emb_, f_emb_host_, (size_t) T * D * sizeof(float));
+            static const bool plemrg = !getenv("Q4_NO_PLE_MERGE") && L.ple_key.ktype == L.ple_value.ktype;
+            if (is_q8(L.ple_key.ktype) || is_q8(L.ple_value.ktype)) {
+                quant_x(q_, f_emb_, T * D, Q8{f_eq_, f_eqd_, f_eqs_});  // the int8 copies of f_emb_ (f_eqd_/f_eqs_ are this step's scratch)
+            }
             if (add_out) {  // combine the previous block first (the n-gram gate reads the residual)
                 k_hcpre(q_, T, rc, add_out, add_inj, 264, L.hc_attn_norm.f32(), f_xn_, xq, xd, xs, eps);
                 add_out = add_inj = nullptr;
             }
-            FSegs sp;
-            sp.add(L.ple_key, f_key_, HD);
-            sp.add(L.ple_value, f_val_, D);
-            fmvf(q_, L.ple_key.ktype, sp, D, T, f_emb_, D);
+            if (plemrg) {
+                FSegs sp;
+                sp.add(L.ple_key, f_key_, HD);
+                sp.add(L.ple_value, f_val_, D);
+                if (is_q8(L.ple_key.ktype)) fmv(q_, L.ple_key.ktype, sp, D, T, f_eq_, f_eqd_, f_eqs_);
+                else fmvf(q_, L.ple_key.ktype, sp, D, T, f_emb_, D);
+            } else {
+                FSegs sp;
+                sp.add(L.ple_key, f_key_, HD);
+                fmv_any(q_, L.ple_key, sp, D, T, f_eq_, f_eqd_, f_eqs_, f_emb_);
+                sp = FSegs{};
+                sp.add(L.ple_value, f_val_, D);
+                fmv_any(q_, L.ple_value, sp, D, T, f_eq_, f_eqd_, f_eqs_, f_emb_);
+            }
             k_fple(q_, T, f_key_, f_val_, rc, L.ple_norm_key.f32(), L.ple_norm_query.f32(), L.ple_norm_conv.f32(), L.ple_conv1d.p,
                    L.ple_conv1d.type, ple_hist_, save_on_ ? ple_save_ : nullptr, f_nrm_, eps);
             MK("ple");
@@ -8747,7 +9064,11 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             FSegs s1, s2;
             s1.add(L.qkv_gate, f_qkvz_, QW);
             static const bool mrg = !getenv("Q4_NO_BAMERGE");
-            if (mrg && L.qkv_gate.ktype == q::Q5_KR && L.beta_alpha.ktype == q::Q8_0R && QW % 16 == 0) {
+            if (mrg && L.qkv_gate.ktype == L.beta_alpha.ktype && is_q8(L.qkv_gate.ktype) && QW % 16 == 0) {
+                s1.add(L.beta_alpha, f_ba_, 64);
+                fmv(q_, L.qkv_gate.ktype, s1, D, T, xq, xd, xs);
+                MK("dn qkvz");
+            } else if (mrg && L.qkv_gate.ktype == q::Q5_KR && L.beta_alpha.ktype == q::Q8_0R && QW % 16 == 0) {
                 // one launch: qkvz rows (Q5_KR) then the 64 beta / alpha rows (Q8_0R); 16 rows a work-group
                 s1.add(L.beta_alpha, f_ba_, 2 * h.ssm_heads);
                 if (T == 1) k_fmv4<q::Q5_KR, 1, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
@@ -8756,12 +9077,12 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 MK("dn qkvz");
             } else {
                 s2.add(L.beta_alpha, f_ba_, 2 * h.ssm_heads);
-                fmv(q_, L.qkv_gate.ktype, s1, D, T, xq, xd, xs);
+                fmv_any(q_, L.qkv_gate, s1, D, T, xq, xd, xs, nullptr);
                 MK("dn qkvz");
-                fmv(q_, L.beta_alpha.ktype, s2, D, T, xq, xd, xs);
+                fmv_any(q_, L.beta_alpha, s2, D, T, xq, xd, xs, nullptr);
                 MK("dn ba");
             }
-            static const bool rec2 = getenv("Q4_DREC2") != nullptr;  // fused conv + recurrence: measured slower (16 work-groups)
+            static const bool rec2 = getenv("Q4_NO_DREC2") == nullptr;  // fused conv + recurrence: -0.26 ms/pass on B580
             if (rec2) {
                 k_drec2(q_, T, f_qkvz_, QW, conv_[il], save_on_ ? conv_save_[il] : nullptr, L.conv1d.f32(), f_ba_, L.dt_bias.f32(), L.ssm_a.f32(),
                         ssm_[il], save_on_ ? ssm_save_[il] : nullptr, L.ssm_norm.f32(), xq, xd, xs, eps, h.ssm_groups, h.ssm_heads);
@@ -8780,10 +9101,22 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("dn out");
         } else {
             FSegs s1, sk;
-            s1.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
-            s1.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
-            s1.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
-            fmv(q_, L.wq.ktype, s1, D, T, xq, xd, xs);
+            if (L.wq.ktype == L.wk.ktype && L.wq.ktype == L.wv.ktype) {
+                s1.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
+                s1.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
+                s1.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
+                fmv_any(q_, L.wq, s1, D, T, xq, xd, xs, f_mixed_);
+            } else {
+                FSegs sq;
+                sq.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
+                fmv_any(q_, L.wq, sq, D, T, xq, xd, xs, nullptr);
+                FSegs sk2;
+                sk2.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
+                fmv_any(q_, L.wk, sk2, D, T, xq, xd, xs, nullptr);
+                FSegs sv;
+                sv.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
+                fmv_any(q_, L.wv, sv, D, T, xq, xd, xs, nullptr);
+            }
             MK("qsa qkv");
             sk.add(L.idx_k, f_kr_, h.idx_dim);
             fmvf(q_, L.idx_k.ktype, sk, D, T, f_mixed_, D);
@@ -8887,15 +9220,22 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 case IQ4_XSR: gu(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
                 case q::Q4_K: gu(std::integral_constant<uint32_t, q::Q4_K>{}); break;
                 case q::Q5_K: gu(std::integral_constant<uint32_t, q::Q5_K>{}); break;
+                case q::Q6_K: gu(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+                case q::Q8_0: gu(std::integral_constant<uint32_t, q::Q8_0>{}); break;
+                case q::Q5_1: gu(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // UD-Q5_K_XL, raw file layout
                 case Q4_KE: gu(std::integral_constant<uint32_t, Q4_KE>{}); break;
                 case Q5_KE: gu(std::integral_constant<uint32_t, Q5_KE>{}); break;
+                case Q6_KE: gu(std::integral_constant<uint32_t, Q6_KE>{}); break;
+                case Q8_0E: gu(std::integral_constant<uint32_t, Q8_0E>{}); break;
                 default: throw std::runtime_error("qwen4 fused: expert gate format");
             }
             MK("moe gu");
             switch (L.gate_shexp.ktype) {
                 case q::Q5_KR: k_fgu<q::Q5_KR, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
                 case q::Q4_KR: k_fgu<q::Q4_KR, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
+                case q::Q6_KR: k_fgu<q::Q6_KR, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
                 case q::Q8_0R: k_fgu<q::Q8_0R, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
+                case Q6_KP: k_fgu<Q6_KP, true>(q_, T, 1, h.n_ff_shexp, D, nullptr, nullptr, 0, L.gate_shexp, L.up_shexp, xq, xd, xs, f_sq_, f_sd_, f_ss_); break;
                 default: throw std::runtime_error("qwen4 fused: shared expert format");
             }
             MK("moe gu shared");
@@ -8908,7 +9248,9 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             auto dn_s = [&](auto dtag) {
                 if (L.down_shexp.ktype == q::Q5_KR) dn(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
                 else if (L.down_shexp.ktype == q::Q4_KR) dn(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
+                else if (L.down_shexp.ktype == q::Q6_KR) dn(dtag, std::integral_constant<uint32_t, q::Q6_KR>{});
                 else if (L.down_shexp.ktype == q::Q8_0R) dn(dtag, std::integral_constant<uint32_t, q::Q8_0R>{});
+                else if (L.down_shexp.ktype == Q6_KP) dn(dtag, std::integral_constant<uint32_t, Q6_KP>{});
                 else throw std::runtime_error("qwen4 fused: shared down format");
             };
             switch (L.down_exps.ktype) {
@@ -8918,9 +9260,12 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 case q::Q4_K: dn_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
                 case q::Q5_K: dn_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
                 case q::Q6_K: dn_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+                case q::Q8_0: dn_s(std::integral_constant<uint32_t, q::Q8_0>{}); break;
+                case q::Q5_1: dn_s(std::integral_constant<uint32_t, q::Q5_1>{}); break;  // UD-Q5_K_XL, raw file layout
                 case Q4_KE: dn_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
                 case Q5_KE: dn_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
                 case Q6_KE: dn_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
+                case Q8_0E: dn_s(std::integral_constant<uint32_t, Q8_0E>{}); break;
                 default: throw std::runtime_error("qwen4 fused: expert down format");
             }
         }
@@ -8953,7 +9298,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         FSegs so;
         so.add(m_.output, f_logits_, V);
         MK("final mix");
-        if (!sk_head) fmv(q_, m_.output.ktype, so, D, T, xq, xd, xs);
+        if (!sk_head) fmv_any(q_, m_.output, so, D, T, xq, xd, xs, nullptr);
         MK("head");
         k_argmax(q_, T, f_logits_, V, f_am_);
         q_.memcpy(f_am_host_, f_am_, (size_t) T * sizeof(int32_t));
@@ -9291,3 +9636,4 @@ void Engine::ftest() {
 }
 
 }  // namespace ink::qwen4
+

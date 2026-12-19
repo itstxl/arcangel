@@ -9,6 +9,7 @@
 #include <liburing.h>
 #endif
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -20,7 +21,7 @@ namespace ink {
 const TypeInfo * type_info(uint32_t type) {
     // block sizes from ggml/src/ggml-common.h
     static const std::map<uint32_t, TypeInfo> table = {
-        {0, {"F32", 1, 4}},        {1, {"F16", 1, 2}},        {6, {"Q5_0", 32, 22}},     {30, {"BF16", 1, 2}},
+        {0, {"F32", 1, 4}},        {1, {"F16", 1, 2}},        {6, {"Q5_0", 32, 22}},     {7, {"Q5_1", 32, 24}},     {30, {"BF16", 1, 2}},
         {8, {"Q8_0", 32, 34}},     {12, {"Q4_K", 256, 144}},  {13, {"Q5_K", 256, 176}},
         {14, {"Q6_K", 256, 210}},  {16, {"IQ2_XXS", 256, 66}}, {17, {"IQ2_XS", 256, 74}},
         {18, {"IQ3_XXS", 256, 98}}, {19, {"IQ1_S", 256, 50}},  {22, {"IQ2_S", 256, 82}},
@@ -290,6 +291,10 @@ void GgufFile::prefetch(const uint8_t * p, size_t n) const {
 
 void GgufFile::release(const uint8_t * p, size_t n) const {
     if (!map_ || n == 0) return;
+    // A/B escape hatch: Q4_NO_DROP_GGUF=1 keeps the shard in the page cache (baseline comparison, M1 commit 4).
+    // The eviction itself is Linux-only already (madvise/posix_fadvise below); this only gates it off.
+    static const bool drop = getenv("Q4_NO_DROP_GGUF") == nullptr;
+    if (!drop) return;
     const uint8_t * base = (const uint8_t *) map_;
     const size_t pg = 4096, off = (size_t) (p - base);
     const size_t a = (off + pg - 1) / pg * pg, b = (off + n) / pg * pg;  // whole pages inside the range only

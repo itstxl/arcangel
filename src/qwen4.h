@@ -9,11 +9,14 @@
 #include <sycl/sycl.hpp>
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ink::qwen4 {
@@ -85,6 +88,7 @@ public:
     uint32_t ple_type = 0;
     size_t ple_row_bytes = 0;
     uint64_t device_bytes = 0, host_bytes = 0;
+    bool host_slab = false;  // per layer the host experts live in one contiguous [gate|up|down] slab (M1 commit 4)
 
 private:
     sycl::queue & q_;
@@ -241,6 +245,17 @@ private:
     // into f_logits_ and their argmax into f_am_host_ (host)
     void fforward(int T, int pos0, bool copy_logits);
     void fple_rows(int pos0, int T);
+    // persistent PLE worker: fbody hands a pass's n-gram rows over (no OS thread per token); the worker decodes them
+    // into ple_buf_ (reused between passes) and f_emb_host_, the pass waits with ple_wait() when it needs them
+    void ple_loop();
+    void ple_start(int pos0, int T);
+    void ple_wait();
+    std::thread ple_th_;
+    std::mutex ple_mtx_;
+    std::condition_variable ple_cv_;
+    int ple_pos_ = -1, ple_T_ = 0;  // the handed pass (-1: idle)
+    bool ple_stop_ = false, ple_ready_ = false;
+    std::vector<float> ple_buf_;
     bool verify_logits_ = true;  // verify(): copy every token's logits (verify_argmax: only the argmax)
     struct FGraph;  // a recorded fused pass: segments split at the QSA layers' host-driven indexer steps
     void fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec);
@@ -256,7 +271,8 @@ private:
     float * f_qf_ = nullptr, * f_kf_ = nullptr, * f_vf_ = nullptr, * f_kr_ = nullptr, * f_lg_ = nullptr, * f_wts_ = nullptr;
     float * f_sg_ = nullptr, * f_ad_ = nullptr, * f_as_ = nullptr, * f_sd_ = nullptr, * f_ss_ = nullptr, * f_emb_ = nullptr;
     float * f_key_ = nullptr, * f_val_ = nullptr, * f_nrm_ = nullptr, * f_logits_ = nullptr, * f_emb_host_ = nullptr;
-    int8_t * f_q_ = nullptr, * f_aq_ = nullptr, * f_sq_ = nullptr;
+    float * f_eqd_ = nullptr, * f_eqs_ = nullptr;  // PLE's int8 copies of f_emb_ (d, s per 32-value block)
+    int8_t * f_q_ = nullptr, * f_aq_ = nullptr, * f_sq_ = nullptr, * f_eq_ = nullptr;
     int32_t * f_ids_ = nullptr, * f_tok_ = nullptr, * f_pos_ = nullptr, * f_am_ = nullptr, * f_tok_host_ = nullptr, * f_pos_host_ = nullptr,
             * f_am_host_ = nullptr;
     const uint8_t ** f_ptr_ = nullptr;
@@ -300,6 +316,7 @@ private:
     struct ExpertSizes { size_t g = 0, u = 0, d = 0, total = 0; };
     std::vector<ExpertSizes> esz_;
     size_t max_expert_ = 0;
+    bool slab_ = false;  // host experts interleaved per expert in a slab: all three section strides are es.total
     int slots_ = 0, since_refresh_ = 0;
     long hits_ = 0, misses_ = 0;
     std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_) of the hot-expert cache
