@@ -3970,8 +3970,143 @@ void Engine::save(int id) {
             q_.memcpy(sn.ktail.data() + ((size_t) a * P + (t % P)) * ID, kr + (size_t) (t % kring_) * ID, ID * sizeof(float));
         ++a;
     }
+    sn.kv.reset();
+    sn.kp.reset();
+    sn.full = false;
     q_.wait();
     sn.toks = toks_;
+}
+
+size_t Engine::stash_bytes_per_token() const {
+    const Hp & h = m_.hp;
+    size_t na = 0;
+    for (uint8_t * k : kc_) na += k != nullptr;
+    return na * (2 * (size_t) h.n_head_kv * kv_rb(kv_bits_) + (size_t) h.idx_dim * sizeof(float) / h.idx_pool);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// session cache blobs (server/session_cache.py)
+
+void Engine::kv_layout(int64_t * out) const {
+    const Hp & h = m_.hp;
+    int64_t na = 0, nr = 0;
+    for (uint8_t * k : kc_) na += k != nullptr;
+    for (int il = 0; il < h.n_layer; ++il) nr += h.recurrent[il];
+    const int64_t rowb = (int64_t) h.n_head_kv * kv_rb(kv_bits_);
+    const int64_t HD = (int64_t) h.hc * h.n_embd;
+    const int64_t state = (nr * h.ssm_heads * h.ssm_state * h.ssm_state + nr * (h.ssm_conv - 1) * h.conv_ch() +
+                           (int64_t) (h.ple_conv - 1) * h.ple_ngram * HD + HD + na * h.idx_pool * h.idx_dim) * (int64_t) sizeof(float);
+    out[0] = SESSION_FORMAT;
+    out[1] = na;
+    out[2] = 2 * rowb * na;                          // K and V of one token, every attention layer
+    out[3] = (int64_t) h.idx_dim * sizeof(float) * na;  // one pooled block, every attention layer
+    out[4] = h.idx_pool;
+    out[5] = state;
+    out[6] = kv_bits_;
+    out[7] = n_ctx_;
+}
+
+void Engine::rows_read(int p0, int p1, int b0, int b1, void * dst) {
+    const Hp & h = m_.hp;
+    if (p0 < 0 || p1 < p0 || p1 > (int) toks_.size() || b0 < 0 || b1 < b0 || b1 > (int) toks_.size() / h.idx_pool)
+        throw std::runtime_error("qwen4: rows_read: range outside the sequence");
+    const size_t rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_), n = (size_t) (p1 - p0), nb = (size_t) (b1 - b0), ID = h.idx_dim;
+    uint8_t * o = (uint8_t *) dst;
+    for (size_t il = 0; il < kc_.size(); ++il) {
+        if (!kc_[il]) continue;
+        if (n) {
+            q_.memcpy(o, kc_[il] + (size_t) p0 * rowb, n * rowb);
+            q_.memcpy(o + n * rowb, vc_[il] + (size_t) p0 * rowb, n * rowb);
+        }
+        o += 2 * n * rowb;
+        if (nb) q_.memcpy(o, kpl_[il] + (size_t) b0 * ID, nb * ID * sizeof(float));
+        o += nb * ID * sizeof(float);
+    }
+    q_.wait();
+}
+
+void Engine::rows_write(int p0, int p1, int b0, int b1, const void * src) {
+    const Hp & h = m_.hp;
+    if (p0 < 0 || p1 < p0 || p1 > n_ctx_ || b0 < 0 || b1 < b0 || b1 > n_ctx_ / h.idx_pool + 1)
+        throw std::runtime_error("qwen4: rows_write: range outside the context");
+    const size_t rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_), n = (size_t) (p1 - p0), nb = (size_t) (b1 - b0), ID = h.idx_dim;
+    const uint8_t * s = (const uint8_t *) src;
+    for (size_t il = 0; il < kc_.size(); ++il) {
+        if (!kc_[il]) continue;
+        if (n) {
+            q_.memcpy(kc_[il] + (size_t) p0 * rowb, s, n * rowb);
+            q_.memcpy(vc_[il] + (size_t) p0 * rowb, s + n * rowb, n * rowb);
+        }
+        s += 2 * n * rowb;
+        if (nb) q_.memcpy(kpl_[il] + (size_t) b0 * ID, s, nb * ID * sizeof(float));
+        s += nb * ID * sizeof(float);
+    }
+    q_.wait();
+}
+
+void Engine::state_save(int id, void * dst) {
+    auto it = snaps_.find(id);
+    if (it == snaps_.end()) throw std::runtime_error("qwen4: state_save: no snapshot " + std::to_string(id));
+    const Snap & sn = it->second;
+    int64_t lay[8];
+    kv_layout(lay);
+    const size_t want = (sn.ssm.size() + sn.conv.size() + sn.ple.size() + sn.pending.size() + sn.ktail.size()) * sizeof(float);
+    if ((int64_t) want != lay[5]) throw std::runtime_error("qwen4: state_save: snapshot of an unexpected size");
+    float * o = (float *) dst;
+    for (const std::vector<float> * v : {&sn.ssm, &sn.conv, &sn.ple, &sn.pending, &sn.ktail}) {
+        std::memcpy(o, v->data(), v->size() * sizeof(float));
+        o += v->size();
+    }
+}
+
+void Engine::state_load(int id, const int32_t * toks, int n, const void * src) {
+    const Hp & h = m_.hp;
+    if (n < 0 || n >= n_ctx_) throw std::runtime_error("qwen4: state_load: sequence longer than the context");
+    int nr = 0, na = 0;
+    for (int il = 0; il < h.n_layer; ++il) nr += h.recurrent[il];
+    for (float * kr : kraw_) na += kr != nullptr;
+    const size_t HD = (size_t) h.hc * h.n_embd;
+    Snap sn;
+    sn.ssm.resize((size_t) nr * h.ssm_heads * h.ssm_state * h.ssm_state);
+    sn.conv.resize((size_t) nr * (h.ssm_conv - 1) * h.conv_ch());
+    sn.ple.resize((size_t) (h.ple_conv - 1) * h.ple_ngram * HD);
+    sn.pending.resize(HD);
+    sn.ktail.resize((size_t) na * h.idx_pool * h.idx_dim);
+    const float * s = (const float *) src;
+    for (std::vector<float> * v : {&sn.ssm, &sn.conv, &sn.ple, &sn.pending, &sn.ktail}) {
+        std::memcpy(v->data(), s, v->size() * sizeof(float));
+        s += v->size();
+    }
+    sn.toks.assign(toks, toks + n);
+    snaps_[id] = std::move(sn);
+}
+
+void Engine::stash(int src, int dst) {
+    const Hp & h = m_.hp;
+    auto it = snaps_.find(src);
+    if (it == snaps_.end()) throw std::runtime_error("qwen4: stash: no snapshot " + std::to_string(src));
+    Snap sn = it->second;  // the recurrent state (and, for a stash of a stash, its shared rows)
+    if (!sn.full) {
+        const size_t p = sn.toks.size(), rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_);
+        const size_t ID = h.idx_dim, nb = p / h.idx_pool;
+        size_t na = 0;
+        for (uint8_t * k : kc_) na += k != nullptr;
+        sn.kv = std::shared_ptr<uint8_t[]>(new uint8_t[std::max<size_t>(1, na * 2 * p * rowb)]);
+        sn.kp = std::shared_ptr<float[]>(new float[std::max<size_t>(1, na * nb * ID)]);
+        size_t a = 0;
+        for (size_t il = 0; il < kc_.size(); ++il) {
+            if (!kc_[il]) continue;
+            if (p) {
+                q_.memcpy(sn.kv.get() + (2 * a) * p * rowb, kc_[il], p * rowb);
+                q_.memcpy(sn.kv.get() + (2 * a + 1) * p * rowb, vc_[il], p * rowb);
+            }
+            if (nb) q_.memcpy(sn.kp.get() + a * nb * ID, kpl_[il], nb * ID * sizeof(float));
+            ++a;
+        }
+        q_.wait();
+        sn.full = true;
+    }
+    snaps_[dst] = std::move(sn);
 }
 
 int Engine::restore(int id) {
@@ -3992,12 +4127,20 @@ int Engine::restore(int id) {
     if (pending_h_) q_.memcpy(pending_h_, sn.pending.data(), HD * sizeof(float));
     // the incomplete block's raw indexer keys back into the ring (save() kept them)
     const int P = h.idx_pool, ID = h.idx_dim, p = (int) sn.toks.size();
+    const size_t rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_), nb = (size_t) p / P;
     size_t a = 0;
     for (size_t il = 0; il < kraw_.size(); ++il) {
         if (!kraw_[il]) continue;
         if (!sn.ktail.empty())
             for (int t = p - p % P; t < p; ++t)
                 q_.memcpy(kraw_[il] + (size_t) (t % kring_) * ID, sn.ktail.data() + (a * P + (t % P)) * ID, ID * sizeof(float));
+        if (sn.full) {  // a stashed conversation: its K/V rows and pooled keys too
+            if (p) {
+                q_.memcpy(kc_[il], sn.kv.get() + (2 * a) * p * rowb, (size_t) p * rowb);
+                q_.memcpy(vc_[il], sn.kv.get() + (2 * a + 1) * p * rowb, (size_t) p * rowb);
+            }
+            if (nb) q_.memcpy(kpl_[il], sn.kp.get() + a * nb * ID, nb * ID * sizeof(float));
+        }
         ++a;
     }
     q_.wait();

@@ -109,7 +109,7 @@ class Engine:
             raise RuntimeError("engine: " + L.ink_error().decode())
         self.n_ctx = n_ctx
         self.n_vocab = L.ink_n_vocab(self.h)
-        # 0: Inkling 2 Mini, 1: Qwen4, 2: Mistral 5 Nano
+        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling), 2: Mistral 5 Nano
         self.arch = 0
         if hasattr(L, "ink_arch"):
             L.ink_arch.argtypes = [ctypes.c_void_p]
@@ -122,7 +122,8 @@ class Engine:
             L.ink_alive.argtypes = [ctypes.c_void_p]
         self.has_mtp = False
         if self.arch in (1, 2):
-            self.STASH_MIN = 1 << 30
+            if self.arch == 2:
+                self.STASH_MIN = 1 << 30  # Mistral 5 Nano: no conversation stashes
             self.has_mtp = self.arch == 1
             if hasattr(L, "ink_has_mtp"):
                 L.ink_has_mtp.argtypes = [ctypes.c_void_p]
@@ -166,6 +167,14 @@ class Engine:
         # plus the f16 scale per 32 values (the sliding-window slots add a fixed ~10-20 MB per stash)
         n_full_stash = 8 + (1 if self.has_dspark else 0)
         self.stash_bpt = n_full_stash * 2 * 1024 * (kv_bits / 8 + 2 / 32)
+        # host RAM a stashed token takes, from the engine when it knows (Qwen4: K/V of its attention layers and the
+        # indexer's pooled keys, ~13.4 KB with 8-bit K/V); else the Inkling estimate above
+        if hasattr(L, "ink_stash_bytes_per_token"):
+            L.ink_stash_bytes_per_token.argtypes = [ctypes.c_void_p]
+            L.ink_stash_bytes_per_token.restype = ctypes.c_longlong
+            bpt = L.ink_stash_bytes_per_token(self.h)
+            if bpt > 0:
+                self.stash_bpt = bpt
         if stash_ram_gb is None:  # default: a quarter of the machine's RAM
             try:
                 kb = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])
@@ -292,13 +301,20 @@ class Engine:
             return
         sid = self.next_id
         self.next_id += 1
+        t0 = time.time()
         self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
         self.stash.append((sid, ptoks))
         if self.stash_logits is None:
             self.stash_logits = {}
         if self.prompt_logits is not None:
             self.stash_logits[sid] = self.prompt_logits
+        print(f"cache: stashed a conversation in RAM ({len(ptoks)} tokens, "
+              f"{len(ptoks) * self.stash_bpt / 2**30:.2f} GiB, {time.time() - t0:.2f} s); {self._stash_note()}", flush=True)
         self._trim_stash()
+
+    def _stash_note(self):
+        used = sum(len(p) for _, p in self.stash or []) * self.stash_bpt
+        return f"{len(self.stash or [])} stashed, {used / 2**30:.2f} of {self.stash_budget / 2**30:.1f} GiB"
 
     def _trim_stash(self, keep=0):
         """Keep at most STASH_MAX stashes and within the host RAM budget (oldest go first); never drops the
@@ -307,10 +323,13 @@ class Engine:
             return
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
                               sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
-            old, _ = self.stash.pop(0)
+            old, p = self.stash.pop(0)
             self.lib.ink_drop(self.h, old)
             if self.stash_logits:
                 self.stash_logits.pop(old, None)
+            why = "more than " + str(self.STASH_MAX) if len(self.stash) >= self.STASH_MAX else "over the RAM budget"
+            print(f"cache: dropped the oldest stashed conversation ({len(p)} tokens, {why}); "
+                  f"{self._stash_note()}", flush=True)
 
     def load_prompt(self, toks):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
@@ -335,14 +354,18 @@ class Engine:
             self._stash_active()
             self.stash.append((sid, ptoks))  # most recently used last
             self._trim_stash(keep=1)  # it is restored next
+            t_sw = time.time()
             pos = self.check(self.lib.ink_restore(self.h, sid))
             self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
             self.tokens, self.prompt_len = list(ptoks), pos
             self.prompt_logits = (self.stash_logits or {}).get(sid)
             lcp = self.lcp(self.tokens, toks)
-            print(f"cache: switched to a stashed conversation ({pos} tokens)", flush=True)
-        elif lcp < self.STASH_MIN and self.prompt_len >= self.STASH_MIN:
-            self._stash_active()  # about to overwrite a long conversation
+            print(f"cache: switched to a stashed conversation ({pos} tokens, restored in "
+                  f"{time.time() - t_sw:.2f} s)", flush=True)
+        elif self.prompt_len >= self.STASH_MIN and self.prompt_len - lcp >= self.STASH_MIN:
+            # about to overwrite a long conversation (also when the two share a long start, e.g. an agent's system
+            # prompt and tools: what matters is how much of the live one would be lost)
+            self._stash_active()
         have = self.tokens
         if lcp == len(have) and lcp < len(toks):
             start = lcp  # the prompt extends what the engine holds
