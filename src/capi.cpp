@@ -7,6 +7,7 @@
 #include "fast.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "mistral5.h"
 #include "qwen4.h"
 #include "qwen4_tp.h"
 #include "tp_engine.h"
@@ -39,6 +40,7 @@ struct Handle {
     std::unique_ptr<ink::Dflash2Engine> dflash2;
     std::map<int, ink::Dflash2Engine::Snapshot> dflash2_snaps;
     // Qwen4 (GGUF architecture qwen4exp): its own model and engine (src/qwen4.h); eng stays null
+    std::unique_ptr<ink::mistral5::Engine> mistral5;
     std::unique_ptr<ink::qwen4::Model> q4m;
     std::unique_ptr<ink::qwen4::Runner> q4;  // an Engine, or a TpPair (ARCANGEL_TP=2: both shards' models inside it)
 };
@@ -100,7 +102,15 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             }
             return ink::tp_pick_devices();
         };
-        if (h->file->find("general.architecture") && h->file->get("general.architecture").s == "qwen4exp") {
+        const auto * architecture = h->file->find("general.architecture");
+        if (architecture && architecture->s == "nemochonk") {
+            if (tp_on) throw std::runtime_error("mistral5: two-card setup is unavailable");
+            h->file.reset();
+            h->q = ink::make_queue();
+            h->mistral5 = std::make_unique<ink::mistral5::Engine>(h->q, path, n_ctx, prompt_chunk);
+            return h.release();
+        }
+        if (architecture && architecture->s == "qwen4exp") {
             h->file.reset();  // the Qwen4 model maps both shards itself
             if (tp_on) {
                 h->q4 = std::make_unique<ink::qwen4::TpPair>(path, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16, tp_devs());
@@ -148,14 +158,23 @@ void ink_close(void * hp) { delete (Handle *) hp; }
 
 int ink_n_vocab(void * hp) {
     Handle * h = (Handle *) hp;
+    if (h->mistral5) return h->mistral5->vocab();
     return h->q4 ? h->q4->hp().n_vocab : h->eng->hp().n_vocab;
 }
 int ink_chunk(void * hp) {
     Handle * h = (Handle *) hp;
+    if (h->mistral5) return h->mistral5->chunk();
     return h->q4 ? h->q4->batch_cap() : h->eng->prefill_chunk();
 }
-// 0: Inkling 2 Mini, 1: Qwen4 (qwen4exp)
-int ink_arch(void * hp) { return ((Handle *) hp)->q4 ? 1 : 0; }
+// 0: Inkling 2 Mini, 1: Qwen4, 2: Mistral 5 Nano
+int ink_arch(void * hp) {
+    const auto * h = (Handle *) hp;
+    return h->mistral5 ? 2 : h->q4 ? 1 : 0;
+}
+int ink_has_mtp(void * hp) {
+    const auto * h = (Handle *) hp;
+    return h->mistral5 ? h->mistral5->has_mtp() : h->q4 && h->q4->has_mtp();
+}
 // 1 while the engine can still serve; 0 once it has failed for good ("tensor parallel: a shard failed
 // earlier; restart the engine": every later call throws). Lets a server exit non-zero, so its supervisor restarts it.
 int ink_alive(void * hp) {
@@ -169,8 +188,9 @@ int ink_alive(void * hp) {
 int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) {
     return guarded([&] {
         Handle * h = (Handle *) hp;
-        if (!h->q4 || !h->q4->has_mtp()) throw std::runtime_error("no MTP drafter in this model");
-        const auto d = h->q4->draft(token, pos, k);
+        if (!ink_has_mtp(hp)) throw std::runtime_error("no MTP drafter in this model");
+        if (k < 0 || (h->mistral5 && k > 8) || !out_toks) throw std::runtime_error("invalid MTP draft length or buffer");
+        const auto d = h->mistral5 ? h->mistral5->draft(token, pos, k) : h->q4->draft(token, pos, k);
         for (size_t i = 0; i < d.size(); ++i) out_toks[i] = d[i];
         return (int) d.size();
     });
@@ -180,6 +200,7 @@ int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
+    if (h && h->mistral5) return 8;
     if (h && h->q4) return h->q4->spec_max();
     return h && h->eng ? h->eng->max_check() : ink::FastEngine::VFAST;  // 8 with CPU experts (offload)
 }
@@ -189,6 +210,11 @@ int ink_max_check(void * hp) {
 int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            const auto & l = h->mistral5->verify(toks, n, pos0);
+            if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
+            return 0;
+        }
         if (h->q4) {
             const auto & l = h->q4->verify(std::vector<int32_t>(toks, toks + n), pos0);
             if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
@@ -205,6 +231,13 @@ int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits)
 int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t * out_toks) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            const auto & l = h->mistral5->verify(toks, n, pos0);
+            const size_t vocab = h->mistral5->vocab();
+            if (out_toks)
+                for (int t = 0; t < n; ++t) out_toks[t] = argmax_of(l.data() + t * vocab, vocab);
+            return 0;
+        }
         if (h->q4) {
             const auto out = h->q4->verify_argmax(std::vector<int32_t>(toks, toks + n), pos0);
             if (out_toks) std::memcpy(out_toks, out.data(), out.size() * sizeof(int32_t));
@@ -222,7 +255,7 @@ int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t 
 int ink_draft(void * hp, int32_t token, int pos, int n_pass, float * logits) {
     return guarded([&] {
         if (((Handle *) hp)->tp) throw std::runtime_error("early-exit drafts are not supported with tensor parallel");
-        if (((Handle *) hp)->q4) throw std::runtime_error("early-exit drafts are an Inkling feature");
+        if (((Handle *) hp)->mistral5 || ((Handle *) hp)->q4) throw std::runtime_error("early-exit drafts are an Inkling feature");
         const auto & l = ((Handle *) hp)->eng->draft(token, pos, n_pass);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
@@ -232,6 +265,10 @@ int ink_draft(void * hp, int32_t token, int pos, int n_pass, float * logits) {
 int ink_commit(void * hp, int keep) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            h->mistral5->commit(keep);
+            return 0;
+        }
         if (h->q4) {
             h->q4->commit(keep);
             return 0;
@@ -245,6 +282,7 @@ int ink_commit(void * hp, int keep) {
 int ink_dspark_open(void * hp, const char * path) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) throw std::runtime_error("mistral5: use its MTP drafter");
         if (h->q4) throw std::runtime_error("DSpark is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->tp) throw std::runtime_error("DSpark is not supported with tensor parallel (copy drafting and DFlash2 are)");
         h->dspark_file = std::make_unique<ink::GgufFile>(path);
@@ -271,6 +309,7 @@ int ink_dspark_inject(void * hp, int n, int pos0) {
 int ink_dspark_draft_greedy(void * hp, int32_t last_tok, int pos0, int k, int32_t * out_toks) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (!h->dspark) throw std::runtime_error("drafter is unavailable");
         h->dspark->draft_greedy(last_tok, pos0, k, out_toks);
         return 0;
     });
@@ -279,6 +318,7 @@ int ink_dspark_draft_greedy(void * hp, int32_t last_tok, int pos0, int k, int32_
 int ink_dspark_backbone(void * hp, int32_t last_tok, int pos0, int k) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (!h->dspark) throw std::runtime_error("drafter is unavailable");
         h->dspark->draft_backbone(last_tok, pos0, k);
         return 0;
     });
@@ -287,6 +327,7 @@ int ink_dspark_backbone(void * hp, int32_t last_tok, int pos0, int k) {
 int ink_dspark_markov_step(void * hp, int slot, int32_t prev_tok, float * out_logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (!h->dspark) throw std::runtime_error("drafter is unavailable");
         h->dspark->draft_markov_step(slot, prev_tok, out_logits);
         return 0;
     });
@@ -295,6 +336,11 @@ int ink_dspark_markov_step(void * hp, int slot, int32_t prev_tok, float * out_lo
 int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            const auto & l = h->mistral5->forward(toks, n, pos0);
+            if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
+            return 0;
+        }
         if (h->q4) {
             const auto & l = h->q4->prefill(std::vector<int32_t>(toks, toks + n), pos0);
             if (logits) std::memcpy(logits, l.data(), (size_t) h->q4->hp().n_vocab * sizeof(float));
@@ -310,6 +356,11 @@ int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits
 int ink_step(void * hp, int32_t tok, int pos, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            const auto & l = h->mistral5->forward(&tok, 1, pos);
+            if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
+            return 0;
+        }
         if (h->q4) {
             const auto & l = h->q4->step(tok, pos);
             if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
@@ -325,6 +376,10 @@ int ink_step(void * hp, int32_t tok, int pos, float * logits) {
 int ink_step_argmax(void * hp, int32_t tok, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            const auto & l = h->mistral5->forward(&tok, 1, pos);
+            return (int) argmax_of(l.data(), l.size());
+        }
         if (h->q4) return (int) h->q4->step_argmax(tok, pos);
         CostTimer ct{h->dflash2.get(), 1, pos};
         return h->tp ? h->tp->step_argmax(tok, pos) : h->eng->step_argmax(tok, pos);
@@ -336,6 +391,7 @@ int ink_step_argmax(void * hp, int32_t tok, int pos) {
 int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) throw std::runtime_error("mistral5: use host sampling");
         if (h->q4) return (int) h->q4->step_sample(tok, pos, temp, seed);
         CostTimer ct{h->dflash2.get(), 1, pos};
         return h->tp ? h->tp->step_sample(tok, pos, temp, seed) : h->eng->step_sample(tok, pos, temp, seed);
@@ -345,6 +401,7 @@ int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) 
 int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float temp, uint64_t seed, int32_t * next) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) throw std::runtime_error("mistral5: use host sampling");
         if (h->q4) {
             const auto r = h->q4->verify_sample(std::vector<int32_t>(toks, toks + n), pos0, temp, seed);
             *next = r[1];
@@ -362,6 +419,7 @@ int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float te
 int ink_dflash2_open(void * hp, const char * dir) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) throw std::runtime_error("mistral5: use its MTP drafter");
         if (h->q4) throw std::runtime_error("DFlash2 is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->dspark) throw std::runtime_error("DFlash2 and DSpark cannot both be open");
         try {
@@ -401,6 +459,7 @@ int ink_dflash2_draft(void * hp, int32_t last_tok, int pos, int max_k, const int
                       float * out_conf) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (!h->dflash2) throw std::runtime_error("drafter is unavailable");
         const int avail = h->dflash2->next_draft(last_tok, pos, recent, n_recent, out_toks);
         if (out_conf) std::memcpy(out_conf, h->dflash2->last_conf(), 7 * sizeof(float));
         const int k = avail > 0 ? h->dflash2->pick(std::min(max_k, avail), pos) : 0;
@@ -412,6 +471,10 @@ int ink_dflash2_draft(void * hp, int32_t last_tok, int pos, int max_k, const int
 int ink_save(void * hp, int id, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            h->mistral5->save(id, pos);
+            return 0;
+        }
         if (h->q4) {
             if (pos != (int) h->q4->restore_pos_probe()) throw std::runtime_error("qwen4: snapshots are taken at the end of the sequence");
             h->q4->save(id);
@@ -435,6 +498,7 @@ int ink_save(void * hp, int id, int pos) {
 int ink_restore(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) return h->mistral5->restore(id);
         if (h->q4) return h->q4->restore(id);
         auto it = h->snaps.find(id);
         if (it == h->snaps.end() || it->second.pos < 0) return -1;
@@ -470,6 +534,7 @@ int ink_restore(void * hp, int id) {
 int ink_stash(void * hp, int src, int dst) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) throw std::runtime_error("mistral5: conversation stashes are unavailable");
         if (h->q4) {
             h->q4->stash(src, dst);
             return 0;
@@ -567,6 +632,10 @@ long long ink_stash_bytes_per_token(void * hp) {
 int ink_drop(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->mistral5) {
+            h->mistral5->drop(id);
+            return 0;
+        }
         if (h->q4) {
             h->q4->drop(id);
             return 0;

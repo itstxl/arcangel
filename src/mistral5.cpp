@@ -1,0 +1,2001 @@
+#include "mistral5.h"
+
+#include "device.h"
+#include "gguf_file.h"
+#include "mistral5_cpu.h"
+#include "mistral5_experts.h"
+#include "mistral5_kernels.h"
+#include "quant.h"
+#include "weight_ops.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <thread>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+
+namespace ink::mistral5 {
+
+namespace {
+
+constexpr int streams = 3;
+constexpr int fast_check = 8;  // seed and up to seven proposals (MTP or copied from the context)
+constexpr int steps = 3;
+constexpr int conv_width = 4;
+constexpr int key_width = 128;
+constexpr int value_width = 64;
+constexpr int wg = 128;
+constexpr size_t mib = size_t{1} << 20;
+
+struct Weight {
+    const uint8_t * data = nullptr;
+    uint32_t type = 0;
+    int cols = 0, rows = 0;
+    size_t stride = 0;
+    const uint8_t * aux = nullptr;  // Q8_0R (repacked Q8_0): the f16 scale plane; data holds the int8 rows
+    const float * floats() const { return reinterpret_cast<const float *>(data); }
+};
+
+struct Connection {
+    Weight read, write, mix;
+};
+
+struct Layer {
+    Connection attn, ffn;
+    Weight attn_norm, wq, wk, wv, wo;
+    Weight gate, alpha, beta, decay, dt, conv, state_norm;
+    Weight idx_q, idx_k, idx_q_norm, idx_q_bias, idx_k_norm, idx_k_bias, idx_proj;
+    Weight ffn_norm, up, down, moe_read, router, bias, pre_exp_norm, project_in, project_out, routed_norm;
+    Weight mtp_proj, mtp_enorm, mtp_hnorm, mtp_final;
+    ExpertTensor expert_up, expert_down;
+    ExpertTensor cold_up, cold_down;  // hybrid: the cold experts' tensors in ARCANGEL_MISTRAL5_COLD
+    std::unique_ptr<ExpertCache> experts;
+    bool recurrent = false;
+    int mlp = 0, expert_hidden = 0;
+    float * history = nullptr, * state = nullptr;
+    float * saved_history = nullptr, * saved_state = nullptr;
+    sycl::half * keys = nullptr, * values = nullptr, * index_keys = nullptr;
+    std::vector<int32_t> last_experts;
+    std::vector<int32_t> predicted;  // ARCANGEL_MISTRAL5_PREDICT: routes guessed from an earlier residual
+};
+
+struct Allocations {
+    sycl::queue & queue;
+    std::vector<void *> allocs;
+    explicit Allocations(sycl::queue & q) : queue(q) {}
+    ~Allocations() {
+        queue.wait();
+        for (auto p : allocs) sycl::free(p, queue);
+    }
+    template <typename T> T * device(size_t count) {
+        auto p = sycl::malloc_device<T>(count, queue);
+        if (!p) throw std::runtime_error("mistral5: not enough GPU memory");
+        allocs.push_back(p);
+        return p;
+    }
+    // Pinned host memory the GPU reads directly (zero-copy), e.g. the embedding table.
+    template <typename T> T * host(size_t count) {
+        auto p = sycl::malloc_host<T>(count, queue);
+        if (!p) throw std::runtime_error("mistral5: cannot pin host memory");
+        allocs.push_back(p);
+        return p;
+    }
+};
+
+// A fixed-size pinned host array: copies to and from it are asynchronous (to pageable memory they block the host
+// until the queue reaches them).
+template <typename T> struct Pinned {
+    T * p = nullptr;
+    size_t n = 0;
+    void allocate(Allocations & memory, size_t count) {
+        p = memory.host<T>(count);
+        n = count;
+    }
+    T * data() const { return p; }
+    size_t size() const { return n; }
+    T & operator[](size_t i) const { return p[i]; }
+    T * begin() const { return p; }
+    T * end() const { return p + n; }
+};
+
+// Q8_0 blocks (f16 scale, 32 int8) -> Q8_0R planes: the int8 values row after row, then the scales.
+void repack_q8r(sycl::queue & q, const uint8_t * src, uint8_t * values, uint8_t * scales, size_t blocks) {
+    q.parallel_for(sycl::range<1>(blocks), [=](sycl::id<1> id) {
+        const uint8_t * b = src + id[0] * 34;
+        scales[2 * id[0]] = b[0];
+        scales[2 * id[0] + 1] = b[1];
+        for (int j = 0; j < 32; ++j) values[32 * id[0] + j] = b[2 + j];
+    });
+}
+
+// Q8_0 -> IQ4_NL, one 32-value block per work-item (both formats use 32-value blocks). Mirrors llama.cpp's
+// quantize_row_iq4_nl_impl without an importance matrix: weights x^2, 7 scale trials on each side.
+void requantize_q8_iq4nl(sycl::queue & q, const uint8_t * src, uint8_t * dst, size_t blocks) {
+    q.parallel_for(sycl::range<1>(blocks), [=](sycl::id<1> id) {
+        constexpr int8_t values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        const uint8_t * b = src + id[0] * 34;
+        uint8_t * out = dst + id[0] * 18;
+        const float d8 = (float) sycl::bit_cast<sycl::half>((uint16_t) (b[0] | (b[1] << 8)));
+        float x[32], w[32];
+        float amax = 0, max = 0;
+        for (int j = 0; j < 32; ++j) {
+            x[j] = d8 * (int8_t) b[2 + j];
+            w[j] = x[j] * x[j];
+            if (sycl::fabs(x[j]) > amax) { amax = sycl::fabs(x[j]); max = x[j]; }
+        }
+        auto nearest = [&](float v) {
+            int best = 0;
+            float err = sycl::fabs(v - values[0]);
+            for (int k = 1; k < 16; ++k) {
+                const float e = sycl::fabs(v - values[k]);
+                if (e < err) { err = e; best = k; }
+            }
+            return best;
+        };
+        uint8_t L[32];
+        float scale = 0;
+        if (amax > 0) {
+            float best_score = -1;
+            for (int itry = -7; itry <= 7; ++itry) {
+                const float inv = (itry + values[0]) / max;
+                float sumqx = 0, sumq2 = 0;
+                uint8_t trial[32];
+                for (int j = 0; j < 32; ++j) {
+                    trial[j] = (uint8_t) nearest(inv * x[j]);
+                    const float v = values[trial[j]];
+                    sumqx += w[j] * v * x[j];
+                    sumq2 += w[j] * v * v;
+                }
+                if (sumq2 > 0 && sumqx * sumqx > best_score * sumq2) {
+                    best_score = sumqx * sumqx / sumq2;
+                    scale = sumqx / sumq2;
+                    for (int j = 0; j < 32; ++j) L[j] = trial[j];
+                }
+            }
+        }
+        if (scale == 0) for (int j = 0; j < 32; ++j) L[j] = 8;
+        const uint16_t bits = sycl::bit_cast<uint16_t>((sycl::half) scale);
+        out[0] = (uint8_t) bits;
+        out[1] = (uint8_t) (bits >> 8);
+        for (int j = 0; j < 16; ++j) out[2 + j] = (uint8_t) (L[j] | (L[j + 16] << 4));
+    });
+}
+
+// Q8_0 -> IQ4_XS, straight into the IQ4_XSR planes (qwen4's repacked layout: 16 nibble bytes a 32-value block, row
+// after row, then d / scales_h / scales_l[4] per 256-value superblock), one superblock per work-item. Mirrors
+// llama.cpp's quantize_row_iq4_xs_impl without an importance matrix (weights x^2, 7 scale trials on each side).
+void requantize_q8_iq4xsr(sycl::queue & q, const uint8_t * src, uint8_t * nibbles, uint8_t * meta, int rows, int cols) {
+    const int nsb = cols / 256, nb = cols / 32;
+    q.parallel_for(sycl::range<1>((size_t) rows * nsb), [=](sycl::id<1> id) {
+        constexpr int8_t values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        const int r = (int) (id[0] / nsb), sb = (int) (id[0] % nsb);
+        auto nearest = [&](float v) {
+            int best = 0;
+            float err = sycl::fabs(v - values[0]);
+            for (int k = 1; k < 16; ++k) {
+                const float e = sycl::fabs(v - values[k]);
+                if (e < err) { err = e; best = k; }
+            }
+            return best;
+        };
+        auto load = [&](int c, float * x) {
+            const uint8_t * b = src + ((size_t) r * nb + sb * 8 + c) * 34;
+            const float d8 = (float) sycl::bit_cast<sycl::half>((uint16_t) (b[0] | (b[1] << 8)));
+            for (int j = 0; j < 32; ++j) x[j] = d8 * (int8_t) b[2 + j];
+        };
+        float scales[8];
+        float max_scale = 0, amax_scale = 0;
+        for (int c = 0; c < 8; ++c) {
+            float x[32], amax = 0, max = 0;
+            load(c, x);
+            for (int j = 0; j < 32; ++j)
+                if (sycl::fabs(x[j]) > amax) { amax = sycl::fabs(x[j]); max = x[j]; }
+            float scale = 0;
+            if (amax > 0) {
+                float best_score = -1;
+                for (int itry = -7; itry <= 7; ++itry) {
+                    const float inv = (itry + values[0]) / max;
+                    float sumqx = 0, sumq2 = 0;
+                    for (int j = 0; j < 32; ++j) {
+                        const float v = values[nearest(inv * x[j])], w = x[j] * x[j];
+                        sumqx += w * v * x[j];
+                        sumq2 += w * v * v;
+                    }
+                    if (sumq2 > 0 && sumqx * sumqx > best_score * sumq2) {
+                        best_score = sumqx * sumqx / sumq2;
+                        scale = sumqx / sumq2;
+                    }
+                }
+            }
+            scales[c] = scale;
+            if (sycl::fabs(scale) > amax_scale) { amax_scale = sycl::fabs(scale); max_scale = scale; }
+        }
+        const float d = -max_scale / 32, inv_d = d != 0 ? 1.0f / d : 0.0f;
+        uint16_t scales_h = 0;
+        uint8_t scales_l[4] = {0, 0, 0, 0};
+        for (int c = 0; c < 8; ++c) {
+            float x[32];
+            load(c, x);
+            int l = (int) sycl::round(inv_d * scales[c]);
+            l = sycl::max(-32, sycl::min(31, l));
+            const float dl = d * l, idl = dl != 0 ? 1.0f / dl : 0.0f;
+            uint8_t * out = nibbles + ((size_t) r * nb + sb * 8 + c) * 16;
+            for (int j = 0; j < 16; ++j) out[j] = (uint8_t) (nearest(idl * x[j]) | (nearest(idl * x[j + 16]) << 4));
+            l += 32;
+            scales_l[c / 2] |= (uint8_t) ((l & 15) << (4 * (c % 2)));
+            scales_h |= (uint16_t) ((l >> 4) << (2 * c));
+        }
+        uint8_t * mt = meta + ((size_t) r * nsb + sb) * 8;
+        const uint16_t bits = sycl::bit_cast<uint16_t>((sycl::half) d);
+        mt[0] = (uint8_t) bits;
+        mt[1] = (uint8_t) (bits >> 8);
+        mt[2] = (uint8_t) scales_h;
+        mt[3] = (uint8_t) (scales_h >> 8);
+        for (int k = 0; k < 4; ++k) mt[4 + k] = scales_l[k];
+    });
+}
+
+int setting(const char * key, int fallback, int max) {
+    const char * s = getenv(key);
+    if (!s || !*s) return fallback;
+    int result;
+    const auto * end = s + std::strlen(s);
+    auto [p, error] = std::from_chars(s, end, result);
+    if (error != std::errc{} || p != end || result < 0 || result > max)
+        throw std::runtime_error(std::string("mistral5: invalid ") + key);
+    return result;
+}
+
+void open_shards(std::vector<std::unique_ptr<GgufFile>> & files, const std::string & path) {
+    files.push_back(std::make_unique<GgufFile>(path));
+    const auto * count_key = files[0]->find("split.count");
+    const int count = count_key ? (int) count_key->as_int() : 1;
+    if (count == 1) return;
+    if (count <= 1 || count > 99999 || files[0]->get("split.no").as_int() != 0)
+        throw std::runtime_error("mistral5: open the first GGUF shard");
+    char suffix[24];
+    std::snprintf(suffix, sizeof(suffix), "-00001-of-%05d.gguf", count);
+    if (!path.ends_with(suffix)) throw std::runtime_error("mistral5: invalid split GGUF filename");
+    const auto stem = path.substr(0, path.size() - std::strlen(suffix));
+    for (int i = 1; i < count; ++i) {
+        std::snprintf(suffix, sizeof(suffix), "-%05d-of-%05d.gguf", i + 1, count);
+        auto shard = std::make_unique<GgufFile>(stem + suffix);
+        if (shard->get("split.no").as_int() != i || shard->get("split.count").as_int() != count)
+            throw std::runtime_error("mistral5: inconsistent split GGUF metadata");
+        files.push_back(std::move(shard));
+    }
+}
+
+void mul(sycl::queue & q, const Weight & w, const float * x, float * y, int count) {
+    if (w.type == iq4r_type && dense_fused(w.cols, count)) {
+        const DenseSegment seg{w.data, w.aux, w.rows, y};
+        return dense_multi(q, w.type, &seg, 1, w.cols, x, count);
+    }
+    if (w.type == iq4r_type) return iq4r_matvec(q, w.data, w.aux, w.cols, w.rows, x, y, count);
+    if (w.aux) return q8r_matvec(q, w.data, w.aux, w.cols, w.rows, x, y, count);
+    packed_matvec(q, w.type, w.data, w.stride, w.cols, w.rows, x, y, count);
+}
+
+// Matrices over one input: a single launch (one int8 rounding of x) when every one is Q8_0R, else one by one.
+void mul_many(sycl::queue & q, std::initializer_list<std::pair<const Weight *, float *>> list, const float * x, int count) {
+    {
+        const Weight & w0 = *list.begin()->first;
+        bool same = list.size() <= 8 && w0.type == iq4r_type && dense_fused(w0.cols, count);
+        for (const auto & [w, y] : list) same = same && w->aux && w->type == w0.type && w->cols == w0.cols;
+        if (same) {
+            DenseSegment ds[8];
+            int k = 0;
+            for (const auto & [w, y] : list) ds[k++] = {w->data, w->aux, w->rows, y};
+            return dense_multi(q, w0.type, ds, k, w0.cols, x, count);
+        }
+    }
+    Q8RSegment segs[8];
+    int n = 0;
+    bool fused = list.size() <= 8;
+    for (const auto & [w, y] : list) {
+        if (!w->aux || w->type == iq4r_type || w->cols != list.begin()->first->cols) fused = false;
+        if (fused) segs[n++] = {w->data, w->aux, w->rows, y};
+    }
+    if (fused) return q8r_multi(q, segs, n, list.begin()->first->cols, x, count);
+    for (const auto & [w, y] : list) mul(q, *w, x, y, count);
+}
+
+void normalize(sycl::queue & q, const float * x, float * y, const float * w, const float * bias,
+               int width, int count, float epsilon) {
+    q.parallel_for(sycl::nd_range<1>((size_t) count * wg, wg), [=](sycl::nd_item<1> it) {
+        const size_t start = it.get_group(0) * width;
+        const auto group = it.get_group();
+        const int lane = it.get_local_id(0);
+        float mean = 0;
+        if (bias) {
+            for (int i = lane; i < width; i += wg) mean += x[start + i];
+            mean = sycl::reduce_over_group(group, mean, sycl::plus<float>()) / width;
+        }
+        float sum = 0;
+        for (int i = lane; i < width; i += wg) {
+            const float v = x[start + i] - mean;
+            sum += v * v;
+        }
+        const float scale = sycl::rsqrt(sycl::reduce_over_group(group, sum, sycl::plus<float>()) / width + epsilon);
+        for (int i = lane; i < width; i += wg)
+            y[start + i] = (x[start + i] - mean) * scale * (w ? w[i] : 1.0f) + (bias ? bias[i] : 0.0f);
+    });
+}
+
+void add(sycl::queue & q, float * a, const float * b, size_t n) {
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { a[i] += b[i]; });
+}
+
+void relu_square(sycl::queue & q, float * a, size_t n) {
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        const float act = sycl::fmax(0.0f, 16.0f * sycl::tanh(a[i] / 16.0f));
+        a[i] = act * act;
+    });
+}
+
+// MemAvailable from /proc/meminfo (0 if unknown).
+size_t available_memory() {
+    std::ifstream in("/proc/meminfo");
+    std::string key;
+    size_t kib = 0;
+    while (in >> key >> kib) {
+        if (key == "MemAvailable:") return kib * 1024;
+        in.ignore(256, '\n');
+    }
+    return 0;
+}
+
+
+}  // namespace
+
+struct Engine::Impl {
+    sycl::queue & queue;
+    Allocations memory;
+    std::vector<std::unique_ptr<GgufFile>> files, mtp_files, cold_files;
+    ExpertReaders readers{setting("ARCANGEL_MISTRAL5_READERS",
+                                  std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 6), 32),
+                          setting("ARCANGEL_MISTRAL5_GPU_PACK", 1, 1) != 0,
+                          ExpertPolicy{setting("ARCANGEL_MISTRAL5_ZERO_COPY", 0, 1) != 0,
+                                       (unsigned) setting("ARCANGEL_MISTRAL5_ADMIT_HITS", 3, 1 << 20),
+                                       (unsigned) setting("ARCANGEL_MISTRAL5_RELEASE_HITS", 3, 1 << 20),
+                                       setting("ARCANGEL_MISTRAL5_CPU_MXFP4", 1, 1) != 0}};
+    std::vector<Layer> layers;  // Drain the queue before freeing the readers' staging buffer.
+    Weight embedding, output, head_read, head_norm;
+    int context, batch, width, vocab, depth, heads, head_dim, idx_dim, idx_heads, top_k, groups, latent, n_experts, n_used;
+    int position = 0;
+    float eps, idx_eps, expert_scale, decay_min;
+    bool use_mtp = false, logit_bias, normalize_experts;
+    size_t history_len, state_len;
+    float * residual, * x, * y, * routed, * temp, * qkv_q, * qkv_k, * qkv_v, * combined, * alpha, * beta, * gate;
+    float * idx_q, * idx_weight, * idx_scores, * attn_scores, * wide, * output_device;
+    float * route_logits, * latent_in, * latent_out, * expert_up, * expert_down, * route_weights;
+    float * mtp_input = nullptr, * mtp_hidden = nullptr, * next_hidden = nullptr, * draft_hidden = nullptr;
+    int32_t * indices, * expert_inputs, * expert_outputs;
+    const uint8_t ** expert_ptrs = nullptr;  // decode: every routed expert's up, then down matrix (rank order)
+    Pinned<const uint8_t *> host_ptrs;
+    std::vector<ExpertWeights> rank_weights;  // decode: the routed experts' weights in rank order
+    Pinned<int32_t> host_map;
+    int32_t * expert_map = nullptr;            // decode: each grouped slot's rank
+    void run_experts(int m, int ff, int tokens);
+    int8_t * latent_q = nullptr, * hidden_q = nullptr;  // int8 inputs of the DP4A expert kernels
+    float * latent_d = nullptr, * hidden_d = nullptr;
+    int8_t * chunk_q = nullptr, * chunk_hq = nullptr;  // the same for a whole prefill chunk
+    float * chunk_d = nullptr, * chunk_hd = nullptr;
+    bool dp4a_experts = setting("ARCANGEL_MISTRAL5_DP4A_EXPERTS", 1, 1);
+    bool mixed_experts = false;
+    bool batch_experts = setting("ARCANGEL_MISTRAL5_BATCH_EXPERTS", 1, 1);
+    std::vector<float> logits, host_scores;
+    Pinned<float> host_routes, host_weights;
+    std::vector<int32_t> host_indices;
+    Pinned<int32_t> input_rows, output_rows;
+    std::vector<std::vector<uint64_t>> route_counts;
+    std::string profile_output;
+    FILE * routes_log = nullptr;  // ARCANGEL_MISTRAL5_ROUTES: every decode token's experts, a line a MoE layer
+    int trace_tokens = 0;
+    // Dense Q8_0 matrices requantized to IQ4_NL at load (frees ~2.4 GiB of VRAM for experts). The LM head stays
+    // Q8_0 unless ARCANGEL_MISTRAL5_HEAD4=1. Read before any load().
+    // ARCANGEL_MISTRAL5_DENSE4=2: IQ4_XS instead, in the repacked layout with DP4A / XMX kernels (fast).
+    int dense4 = setting("ARCANGEL_MISTRAL5_DENSE4", 2, 2);
+    bool head4 = setting("ARCANGEL_MISTRAL5_HEAD4", 0, 1);
+    size_t dense_saved = 0;
+    // Dense Q8_0 matrices in the Q8_0R layout, multiplied with int8 activations (DP4A).
+    bool q8r = setting("ARCANGEL_MISTRAL5_Q8R", 1, 1);
+    int cpu_tokens = setting("ARCANGEL_MISTRAL5_CPU", 0, 8);
+    // Decode and checks: up to this many of a MoE layer's RAM-resident (missed) experts run on the CPU (int8 AVX2)
+    // while the GPU runs the mixer and the cached ones, instead of crossing PCIe. Needs the early routes.
+    int cpu_experts = setting("ARCANGEL_MISTRAL5_CPU_EXPERTS", 2, 64);
+    std::unique_ptr<CpuExperts> cpu_pool;
+    Pinned<float> cpu_x, cpu_y;
+    float * cpu_out = nullptr;
+    bool protect = setting("ARCANGEL_MISTRAL5_HOT_CACHE", 1, 1);
+    bool report_cache = setting("ARCANGEL_MISTRAL5_STATS", 0, 1);
+    // ARCANGEL_MISTRAL5_PREDICT=1+n: measure how well layer il + n's router, applied to the residual at layer il's
+    // start, predicts its experts (decode only).
+    int predict = setting("ARCANGEL_MISTRAL5_PREDICT", 0, 4);
+    uint64_t predict_hits = 0, predict_total = 0;
+    float * predict_logits = nullptr;
+    void predict_routes(int il);
+    // ARCANGEL_MISTRAL5_PROF=1: wait after each decode phase and print ms per token every 32 decoded tokens
+    // (=2: prefill chunks, every 256 prompt tokens).
+    enum Phase { P_EMBED, P_CONN, P_DELTA, P_ATTN, P_FFN, P_ROUTE, P_EXPERTS, P_COMBINE, P_HEAD, P_COUNT };
+    struct Prof {
+        int on = setting("ARCANGEL_MISTRAL5_PROF", 0, 2);
+        bool active = false;
+        double ms[P_COUNT] = {};
+        int tokens = 0;
+        double get0 = 0, cpu0 = 0, rw0 = 0, sy0 = 0;
+        uint64_t ns0 = 0;
+        std::chrono::steady_clock::time_point last;
+    } prof;
+    void tick(Phase p) {
+        if (!prof.active) return;
+        queue.wait_and_throw();
+        const auto now = std::chrono::steady_clock::now();
+        prof.ms[p] += std::chrono::duration<double, std::milli>(now - prof.last).count();
+        prof.last = now;
+    }
+    ExpertStats stats;
+    // ARCANGEL_MISTRAL5_HOSTPROF=1: per decoded token, wall time vs the host's time blocked on the GPU.
+    struct HostProf {
+        bool on = setting("ARCANGEL_MISTRAL5_HOSTPROF", 0, 1) != 0;
+        double blocked = 0, wall = 0, get0 = 0, route = 0, join = 0, cpu = 0;
+        int tokens = 0;
+    } hprof;
+    template <class F> void blocking(F && f, double * also = nullptr) {
+        if (!hprof.on) return f();
+        const auto t0 = std::chrono::steady_clock::now();
+        f();
+        const double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        hprof.blocked += d;
+        if (also) *also += d;
+    }
+    std::vector<float> host_latent, host_parts;
+
+    bool recording = false;
+    float * saved_hidden = nullptr;
+    void checkpoint(bool save, int prefix = 0);
+
+    struct Snapshot {
+        bool device = false;
+        int pos = 0;
+        std::vector<float> state, hidden;
+    };
+    std::map<int, Snapshot> snapshots;
+    std::optional<Snapshot> check_base;
+    std::vector<int32_t> check_tokens;
+
+    Impl(sycl::queue &, const std::string &, int, int);
+    Weight load(const std::string &, int, int, bool = false, bool = false, bool requant = true);
+    Weight load_host(const std::string &, int, int);
+    ExpertTensor find(const std::string &, bool) const;
+    void read_connection(float *, const Weight &, const Weight &, const float *, int);
+    void write_connection(const Connection &, const float *, int);
+    void embed(int32_t, float *);
+    void delta(Layer &, int);
+    void attention(Layer &, int, int, bool = false);
+    void feed_forward(Layer &, int, size_t);
+    // Decode: a MoE layer's routes depend only on the residual at the layer start, so they are read back before the
+    // mixer runs and the expert uploads (on copy_q) overlap the mixer and the shared expert.
+    bool early_route = setting("ARCANGEL_MISTRAL5_EARLY_ROUTE", 1, 1);
+    std::optional<sycl::queue> copy_q;
+    std::optional<sycl::event> route_event;
+    Pinned<float> host_rank;
+    void route_begin(Layer &, int);
+    // A MoE layer's routing and expert fetches (route_visit), then its expert launches and mixture (finish_experts).
+    // Decode runs route_visit on the routing thread while this thread queues the mixer, so uploads start as soon as
+    // the routes are read back.
+    struct Routed {
+        bool early = false, overlap = false, batched = false, trace = false, cpu = false;
+        int copies = 0;  // routing rows still to copy to the device
+    };
+    Routed route_visit(Layer &, int, size_t);
+    void finish_experts(Layer &, int, const Routed &);
+    struct RouteJob {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::function<Routed()> job;
+        Routed result;
+        std::exception_ptr error;
+        bool active = false, pending = false, done = false, stop = false;
+        std::thread worker;
+        void start(std::function<Routed()> f) {
+            {
+                std::lock_guard lock(mutex);
+                job = std::move(f);
+                pending = true;
+                done = false;
+                active = true;
+            }
+            wake.notify_all();
+        }
+        Routed join() {
+            std::unique_lock lock(mutex);
+            wake.wait(lock, [&] { return done; });
+            active = false;
+            if (error) {
+                auto e = error;
+                error = nullptr;
+                std::rethrow_exception(e);
+            }
+            return result;
+        }
+        void run() {
+            std::unique_lock lock(mutex);
+            for (;;) {
+                wake.wait(lock, [&] { return pending || stop; });
+                if (stop) return;
+                pending = false;
+                auto f = std::move(job);
+                lock.unlock();
+                Routed out;
+                std::exception_ptr err;
+                try {
+                    out = f();
+                } catch (...) {
+                    err = std::current_exception();
+                }
+                lock.lock();
+                result = out;
+                error = err;
+                done = true;
+                wake.notify_all();
+            }
+        }
+        ~RouteJob() {
+            {
+                std::lock_guard lock(mutex);
+                stop = true;
+            }
+            wake.notify_all();
+            if (worker.joinable()) worker.join();
+        }
+    } route_job;
+    bool async_route = setting("ARCANGEL_MISTRAL5_ASYNC_ROUTE", 1, 1);
+    // ARCANGEL_MISTRAL5_TIMELINE=1 (with ARCANGEL_QUEUE_PROFILING=1): per decode token, GPU timestamps of each MoE
+    // layer's route read-back, uploads and expert launches.
+    struct LayerTrace {
+        sycl::event route, ready, done;
+        std::vector<sycl::event> uploads;
+        std::chrono::steady_clock::time_point woke, visit;
+    };
+    bool timeline = setting("ARCANGEL_MISTRAL5_TIMELINE", 0, 1) != 0;
+    std::vector<LayerTrace> traces;
+    double tl[10] = {};
+    int tl_tokens = 0;
+    void report_timeline();
+    void logit(const float *, std::vector<float> &, size_t);
+    // MTP drafts: the greedy token over the first ARCANGEL_MISTRAL5_DRAFT_VOCAB ids (default 65536: ~92% of the
+    // tokens of code and prose; Tekken ids follow merge rank), argmax on the device.
+    int draft_vocab = setting("ARCANGEL_MISTRAL5_DRAFT_VOCAB", 65536, 1 << 20);
+    int32_t * draft_pick = nullptr;
+    int32_t draft_token(const float * hidden);
+    void forward_chunk(const int32_t *, int, int, bool, bool);
+    void load_profile(const std::string &, std::vector<std::vector<uint64_t>> &);
+    void write_profile();
+    Snapshot capture();
+    void apply(const Snapshot &);
+    void invalidate(int);
+    void check_bounds(const int32_t *, int, int) const;
+    void mtp_prepare(const int32_t *, int, int);
+    void mtp_embed(int32_t, const float *);
+};
+
+ExpertTensor Engine::Impl::find(const std::string & name, bool draft) const {
+    const auto & sources = draft && !mtp_files.empty() ? mtp_files : files;
+    for (const auto & f : sources)
+        if (const auto * t = f->tensor(name)) return {f.get(), t};
+    return {};
+}
+
+Weight Engine::Impl::load(const std::string & name, int cols, int rows, bool floats, bool draft, bool requant) {
+    const auto [file, tensor] = find(name, draft);
+    if (!tensor || tensor->ne[0] != cols || tensor->ne[1] != rows || tensor->ne[2] != 1 || tensor->ne[3] != 1)
+        throw std::runtime_error("mistral5: missing or invalid tensor " + name);
+    const auto & t = *tensor;
+    const auto shape = ink::q::shape(t.type);
+    if (!shape.elems) throw std::runtime_error("mistral5: unsupported weight format in " + name);
+    // ARCANGEL_MISTRAL5_DENSE4_KEEP: comma-separated name fragments that stay Q8_0 (e.g. "attn_k,attn_v")
+    const auto keep8 = [&] {
+        // Default: the small matrices that cost the most quality per byte (teacher-forced KL against the Q4: 0.551
+        // all Q8, 0.609 all 4-bit, 0.565 with these at Q8; warm decode 43 / 52.6 / 50.9 tok/s).
+        const char * k = getenv("ARCANGEL_MISTRAL5_DENSE4_KEEP");
+        if (!k) k = "latent,ssm_alpha,ssm_beta,indexer,attn_gate,attn_output";
+        std::string list = k;
+        for (size_t at = 0; at <= list.size();) {
+            const size_t end = std::min(list.find(',', at), list.size());
+            if (end > at && name.find(list.substr(at, end - at)) != std::string::npos) return true;
+            at = end + 1;
+        }
+        return false;
+    };
+    if (dense4 == 2 && requant && !floats && t.type == q::Q8_0 && cols % 256 == 0 && cols <= 16384 && !keep8()) {
+        auto * staged = sycl::malloc_device<uint8_t>(t.n_bytes, queue);
+        if (!staged) throw std::runtime_error("mistral5: not enough GPU memory to requantize " + name);
+        const size_t nib = (size_t) rows * cols / 2, meta = (size_t) rows * (cols / 256) * 8;
+        auto * dest = memory.device<uint8_t>(nib + meta);
+        try {
+            queue.memcpy(staged, t.data, t.n_bytes);
+            requantize_q8_iq4xsr(queue, staged, dest, dest + nib, rows, cols);
+            queue.wait_and_throw();
+        } catch (...) {
+            sycl::free(staged, queue);
+            throw;
+        }
+        sycl::free(staged, queue);
+        file->release(t.data, t.n_bytes);
+        dense_saved += t.n_bytes - (nib + meta);
+        Weight w{dest, iq4r_type, cols, rows, (size_t) cols / 2};
+        w.aux = dest + nib;
+        return w;
+    }
+    if (dense4 == 1 && requant && !floats && t.type == q::Q8_0 && cols % 32 == 0) {
+        // Stage the Q8_0 matrix in a temporary buffer; only the IQ4_NL copy stays resident.
+        auto * staged = sycl::malloc_device<uint8_t>(t.n_bytes, queue);
+        if (!staged) throw std::runtime_error("mistral5: not enough GPU memory to requantize " + name);
+        const size_t blocks = t.n_bytes / 34;
+        auto * dest = memory.device<uint8_t>(blocks * 18);
+        try {
+            queue.memcpy(staged, t.data, t.n_bytes);
+            requantize_q8_iq4nl(queue, staged, dest, blocks);
+            queue.wait_and_throw();
+        } catch (...) {
+            sycl::free(staged, queue);
+            throw;
+        }
+        sycl::free(staged, queue);
+        file->release(t.data, t.n_bytes);
+        dense_saved += t.n_bytes - blocks * 18;
+        return {dest, q::IQ4_NL, cols, rows, (size_t) cols / 32 * 18};
+    }
+    if (q8r && !floats && t.type == q::Q8_0 && name != "token_embd.weight" && cols % 32 == 0 && cols <= 16384) {
+        auto * staged = sycl::malloc_device<uint8_t>(t.n_bytes, queue);
+        if (!staged) throw std::runtime_error("mistral5: not enough GPU memory to repack " + name);
+        const size_t blocks = t.n_bytes / 34;
+        auto * dest = memory.device<uint8_t>(blocks * 34);
+        try {
+            queue.memcpy(staged, t.data, t.n_bytes);
+            repack_q8r(queue, staged, dest, dest + blocks * 32, blocks);
+            queue.wait_and_throw();
+        } catch (...) {
+            sycl::free(staged, queue);
+            throw;
+        }
+        sycl::free(staged, queue);
+        file->release(t.data, t.n_bytes);
+        Weight w{dest, q::Q8_0R, cols, rows, (size_t) cols};
+        w.aux = dest + blocks * 32;
+        return w;
+    }
+    auto * dest = memory.device<uint8_t>(t.n_bytes);
+    queue.memcpy(dest, t.data, t.n_bytes).wait_and_throw();
+    file->release(t.data, t.n_bytes);
+    if (floats && t.type != q::F32) {
+        auto * fp32 = memory.device<float>((size_t) rows * cols);
+        q::dequantize(queue, t.type, dest, fp32, (int64_t) rows * cols).wait_and_throw();
+        return {reinterpret_cast<uint8_t *>(fp32), q::F32, cols, rows, (size_t) cols * sizeof(float)};
+    }
+    return {dest, t.type, cols, rows, (size_t) cols / shape.elems * shape.bytes};
+}
+
+// A table read one row at a time (the embedding): pinned host memory, read by the GPU over PCIe, so it takes no VRAM.
+Weight Engine::Impl::load_host(const std::string & name, int cols, int rows) {
+    const auto [file, tensor] = find(name, false);
+    if (!tensor || tensor->ne[0] != cols || tensor->ne[1] != rows || tensor->ne[2] != 1 || tensor->ne[3] != 1)
+        throw std::runtime_error("mistral5: missing or invalid tensor " + name);
+    const auto & t = *tensor;
+    const auto shape = ink::q::shape(t.type);
+    if (!shape.elems) throw std::runtime_error("mistral5: unsupported weight format in " + name);
+    auto * dest = memory.host<uint8_t>(t.n_bytes);
+    std::memcpy(dest, t.data, t.n_bytes);
+    file->release(t.data, t.n_bytes);
+    return {dest, t.type, cols, rows, (size_t) cols / shape.elems * shape.bytes};
+}
+
+Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int chunk)
+    : queue(q), memory(q), context(n_ctx), batch(chunk > 0 ? std::min(chunk, 1024) : setting("ARCANGEL_MISTRAL5_CHUNK", 512, 1024)) {
+    open_shards(files, model);
+    // Hybrid: the most routed experts (ARCANGEL_MISTRAL5_PROFILE) from this model, the rest from a smaller GGUF.
+    if (const char * cold = getenv("ARCANGEL_MISTRAL5_COLD"); cold && *cold) open_shards(cold_files, cold);
+    const auto & f = *files.front();
+    if (f.get("general.architecture").s != "nemochonk") throw std::runtime_error("mistral5: expected a nemochonk GGUF");
+    const auto get = [&](const char * suffix) -> const GgufValue & { return f.get(std::string("nemochonk.") + suffix); };
+    const auto dim = [&](const char * suffix, int max) {
+        const int64_t n = get(suffix).as_int();
+        if (n <= 0 || n > max) throw std::runtime_error(std::string("mistral5: unsupported ") + suffix);
+        return (int) n;
+    };
+    const auto array = [&](const char * suffix, int size, int max) {
+        const auto & v = get(suffix);
+        if (v.kind != GgufValue::ARRAY || v.arr.size() != (size_t) size)
+            throw std::runtime_error(std::string("mistral5: invalid layer metadata ") + suffix);
+        std::vector<int> result;
+        for (const auto & x : v.arr) {
+            const auto n = x.as_int();
+            if (n < 0 || n > max) throw std::runtime_error(std::string("mistral5: unsupported ") + suffix);
+            result.push_back((int) n);
+        }
+        return result;
+    };
+    width = dim("embedding_length", 4096);
+    const auto * token_weights = f.tensor("token_embd.weight");
+    if (!token_weights || token_weights->ne[1] <= 0 || token_weights->ne[1] > 300000)
+        throw std::runtime_error("mistral5: invalid vocabulary size");
+    vocab = (int) token_weights->ne[1];
+    const int total = dim("block_count", 48);
+    const auto * nextn = f.find("nemochonk.nextn_predict_layers");
+    const int head_layers = nextn ? (int) nextn->as_int() : 0;
+    if (head_layers < 0 || head_layers > 1 || head_layers >= total) throw std::runtime_error("mistral5: invalid MTP count");
+    depth = total - head_layers;
+    if (context <= 0 || context > dim("context_length", 1048576)) throw std::runtime_error("mistral5: unsupported context");
+    if (const char * path = getenv("ARCANGEL_MISTRAL5_MTP"); path && *path) {
+        open_shards(mtp_files, path);
+        if (mtp_files[0]->get("general.architecture").s != "nemochonk" || mtp_files[0]->get("nemochonk.nextn_predict_layers").as_int() != 1)
+            throw std::runtime_error("mistral5: incompatible MTP GGUF");
+        use_mtp = true;
+    } else {
+        use_mtp = head_layers && setting("ARCANGEL_MTP", 0, 1);
+    }
+    heads = dim("attention.head_count", 32);
+    head_dim = dim("attention.key_length", 256);
+    idx_dim = dim("attention.indexer.key_length", 256);
+    idx_heads = dim("attention.indexer.head_count", 8);
+    top_k = dim("attention.indexer.top_k", 4096);
+    groups = dim("ssm.group_count", 32);
+    latent = dim("moe_latent_size", 1024);
+    n_experts = dim("expert_count", 512);
+    n_used = dim("expert_used_count", n_experts);
+    eps = (float) get("attention.layer_norm_rms_epsilon").as_float();
+    idx_eps = (float) get("attention.layer_norm_epsilon").as_float();
+    expert_scale = (float) get("expert_weights_scale").as_float();
+    normalize_experts = get("expert_weights_norm").as_int();
+    logit_bias = get("router_bias_space").s == "logit";
+    const auto * decay_key = f.find("nemochonk.ssm.decay_min");
+    decay_min = decay_key ? (float) decay_key->as_float() : -INFINITY;
+    if (decay_min >= 0) decay_min = -INFINITY;
+    if (get("hyper_connection.count").as_int() != streams || get("ssm.state_size").as_int() != key_width ||
+        get("ssm.inner_size").as_int() != groups * value_width || get("ssm.conv_kernel").as_int() != conv_width ||
+        get("expert_gating_func").as_int() != 2 || get("expert_shared_count").as_int() != 1 ||
+        get("attention.value_length").as_int() != head_dim || n_used > 32 || idx_dim != wg ||
+        (!logit_bias && get("router_bias_space").s != "score"))
+        throw std::runtime_error("mistral5: unsupported Nano architecture parameters");
+    auto kv = array("attention.head_count_kv", total, 1);
+    auto ffn = array("feed_forward_length", total, 16384);
+    auto moe = array("expert_feed_forward_length", total, 8192);
+    if (use_mtp && !head_layers) {
+        // Standalone MTP shards carry a head for the next layer after the trunk.
+        const auto * up = find("blk." + std::to_string(depth) + ".ffn_up_exps.weight", true).tensor;
+        if (!up || up->ne[1] <= 0 || up->ne[1] > 8192) throw std::runtime_error("mistral5: missing standalone MTP expert weights");
+        kv.push_back(1);
+        ffn.push_back(0);
+        moe.push_back((int) up->ne[1]);
+    }
+    layers.resize(depth + use_mtp);
+    embedding = setting("ARCANGEL_MISTRAL5_EMBED_HOST", 1, 1) ? load_host("token_embd.weight", width, vocab)
+                                                              : load("token_embd.weight", width, vocab, false, false, false);
+    output = load("output.weight", width, vocab, false, false, head4);
+    head_read = load("hc_head_read.weight", streams, 1, true);
+    head_norm = load("output_norm.weight", width, 1, true);
+
+    const int key = groups * key_width, val = groups * value_width;
+    const int channels = key + steps * (key + val);
+    history_len = (size_t) channels * (conv_width - 1);
+    state_len = (size_t) groups * key_width * value_width;
+    int expert_layers = 0, max_ff = 1, max_expert_ff = 1;
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        auto & l = layers[il];
+        const bool draft = il == depth;
+        const auto prefix = "blk." + std::to_string(il) + ".";
+        auto w = [&](const char * name, int in, int out = 1, bool floats = false) {
+            return load(prefix + name, in, out, floats, draft);
+        };
+        auto connection = [&](const std::string & stem) -> Connection {
+            return {w((stem + "_read.weight").c_str(), streams, 1, true),
+                    w((stem + "_write.weight").c_str(), streams, 1, true),
+                    w((stem + "_mix.weight").c_str(), streams, streams, true)};
+        };
+        l.recurrent = kv[il] == 0;
+        l.mlp = ffn[il];
+        l.expert_hidden = moe[il];
+        l.attn_norm = w("attn_norm.weight", width, 1, true);
+        if (!draft) l.attn = connection("hc_attn");
+        if (l.recurrent) {
+            l.wq = w("attn_q.weight", width, key);
+            l.wk = w("attn_k.weight", width, key * steps);
+            l.wv = w("attn_v.weight", width, val * steps);
+            l.wo = w("attn_output.weight", val, width);
+            l.gate = w("attn_gate.weight", width, val);
+            l.alpha = w("ssm_alpha.weight", width, groups);
+            l.beta = w("ssm_beta.weight", width, groups * steps);
+            l.decay = w("ssm_a.weight", groups, 1, true);
+            l.dt = w("ssm_dt.bias", groups, 1, true);
+            l.conv = w("ssm_conv1d.weight", conv_width, channels, true);
+            l.state_norm = w("ssm_norm.weight", val, 1, true);
+            l.history = memory.device<float>(history_len);
+            l.state = memory.device<float>(state_len);
+            if (use_mtp) {
+                l.saved_history = memory.device<float>(history_len * fast_check);
+                l.saved_state = memory.device<float>(state_len * fast_check);
+            }
+            queue.memset(l.history, 0, history_len * sizeof(float));
+            queue.memset(l.state, 0, state_len * sizeof(float));
+        } else {
+            l.wq = w("attn_q.weight", width, heads * head_dim);
+            l.wk = w("attn_k.weight", width, head_dim);
+            l.wv = w("attn_v.weight", width, head_dim);
+            l.wo = w("attn_output.weight", heads * head_dim, width);
+            l.idx_q = w("indexer.attn_q_b.weight", width, idx_dim * idx_heads);
+            l.idx_k = w("indexer.attn_k.weight", width, idx_dim);
+            l.idx_q_norm = w("indexer.q_norm.weight", width, 1, true);
+            l.idx_q_bias = w("indexer.q_norm.bias", width, 1, true);
+            l.idx_k_norm = w("indexer.k_norm.weight", idx_dim, 1, true);
+            l.idx_k_bias = w("indexer.k_norm.bias", idx_dim, 1, true);
+            l.idx_proj = w("indexer.proj.weight", width, idx_heads);
+            l.keys = memory.device<sycl::half>((size_t) context * head_dim);
+            l.values = memory.device<sycl::half>((size_t) context * head_dim);
+            l.index_keys = memory.device<sycl::half>((size_t) context * idx_dim);
+        }
+        if (draft) {
+            l.mtp_proj = w("nextn.eh_proj.weight", width * 2, width);
+            l.mtp_enorm = w("nextn.enorm.weight", width, 1, true);
+            l.mtp_hnorm = w("nextn.hnorm.weight", width, 1, true);
+            l.mtp_final = w("nextn.shared_head_norm.weight", width, 1, true);
+        }
+        if (!l.mlp && !l.expert_hidden) continue;
+        if (!draft) l.ffn = connection("hc_ffn");
+        l.ffn_norm = w("ffn_norm.weight", width, 1, true);
+        if (l.expert_hidden) {
+            ++expert_layers;
+            max_expert_ff = std::max(max_expert_ff, l.expert_hidden);
+            if (!draft) l.moe_read = w("hc_moe_read.weight", streams, 1, true);
+            if (find(prefix + "ffn_pre_exp_norm.weight", draft).tensor)
+                l.pre_exp_norm = w("ffn_pre_exp_norm.weight", width, 1, true);
+            l.router = w("ffn_gate_inp.weight", width, n_experts);
+            l.bias = w("exp_probs_b.bias", n_experts, 1, true);
+            l.project_in = w("ffn_latent_down.weight", width, latent);
+            l.project_out = w("ffn_latent_up.weight", latent, width);
+            l.routed_norm = w("ffn_routed_norm.weight", latent, 1, true);
+            l.expert_up = find(prefix + "ffn_up_exps.weight", draft);
+            l.expert_down = find(prefix + "ffn_down_exps.weight", draft);
+            if (!cold_files.empty() && !draft) {
+                for (const auto & f : cold_files) {
+                    if (const auto * t = f->tensor(prefix + "ffn_up_exps.weight")) l.cold_up = {f.get(), t};
+                    if (const auto * t = f->tensor(prefix + "ffn_down_exps.weight")) l.cold_down = {f.get(), t};
+                }
+                for (auto [hot, cold] : {std::pair{l.expert_up, l.cold_up}, std::pair{l.expert_down, l.cold_down}})
+                    if (!hot.tensor || !cold.tensor || cold.tensor->ne[0] != hot.tensor->ne[0] ||
+                        cold.tensor->ne[1] != hot.tensor->ne[1] || cold.tensor->ne[2] != hot.tensor->ne[2] ||
+                        !q::shape(cold.tensor->type).elems)
+                        throw std::runtime_error("mistral5: the cold-expert GGUF does not match " + prefix + "experts");
+            }
+            for (bool is_up : {true, false}) {
+                const auto * t = (is_up ? l.expert_up : l.expert_down).tensor;
+                if (!t || t->ne[0] != (is_up ? latent : l.expert_hidden) ||
+                    t->ne[1] != (is_up ? l.expert_hidden : latent) || t->ne[2] != n_experts || t->ne[3] != 1 ||
+                    (t->type == q::MXFP4 && t->ne[0] % 64))
+                    throw std::runtime_error("mistral5: invalid routed expert tensor in " + prefix);
+            }
+            l.up = w("ffn_up_shexp.weight", width, l.expert_hidden);
+            l.down = w("ffn_down_shexp.weight", l.expert_hidden, width);
+        } else {
+            l.up = w("ffn_up.weight", width, l.mlp);
+            l.down = w("ffn_down.weight", l.mlp, width);
+        }
+        max_ff = std::max(max_ff, l.up.rows);
+    }
+
+    residual = memory.device<float>((size_t) batch * width * streams);
+    x = memory.device<float>((size_t) batch * width);
+    y = memory.device<float>((size_t) batch * width);
+    routed = memory.device<float>((size_t) batch * width);
+    temp = memory.device<float>((size_t) batch * width);
+    qkv_q = memory.device<float>((size_t) batch * std::max(key, heads * head_dim));
+    qkv_k = memory.device<float>((size_t) batch * std::max(key * steps, head_dim));
+    qkv_v = memory.device<float>((size_t) batch * std::max(val * steps, head_dim));
+    combined = memory.device<float>((size_t) batch * channels);
+    alpha = memory.device<float>((size_t) batch * groups);
+    beta = memory.device<float>((size_t) batch * groups * steps);
+    gate = memory.device<float>((size_t) batch * val);
+    idx_q = memory.device<float>((size_t) batch * idx_dim * idx_heads);
+    idx_weight = memory.device<float>((size_t) batch * idx_heads);
+    idx_scores = memory.device<float>(context);
+    attn_scores = memory.device<float>((size_t) heads * std::min(top_k, context));
+    wide = memory.device<float>((size_t) batch * std::max({max_ff, val, heads * head_dim}));
+    output_device = memory.device<float>((size_t) std::min(batch, fast_check) * vocab);
+    draft_pick = memory.host<int32_t>(1);
+    route_logits = memory.device<float>((size_t) batch * n_experts);
+    predict_logits = memory.device<float>((size_t) n_experts);
+    latent_in = memory.device<float>((size_t) batch * latent);
+    latent_out = memory.device<float>((size_t) batch * latent);
+    if (cpu_tokens) cpu_experts = 0;
+    if (cpu_experts) {
+        const size_t rows = (size_t) std::min(batch, fast_check) * latent;
+        cpu_x.allocate(memory, rows);
+        cpu_y.allocate(memory, rows);
+        cpu_out = memory.device<float>(rows);
+        cpu_pool = std::make_unique<CpuExperts>();
+    }
+    expert_up = memory.device<float>((size_t) batch * n_used * max_expert_ff);
+    expert_down = memory.device<float>((size_t) batch * n_used * latent);
+    route_weights = memory.device<float>((size_t) batch * n_used);
+    indices = memory.device<int32_t>(std::min(top_k, context));
+    expert_inputs = memory.device<int32_t>((size_t) batch * n_used);
+    expert_outputs = memory.device<int32_t>((size_t) batch * n_used);
+    expert_ptrs = memory.device<const uint8_t *>((size_t) 2 * fast_check * n_used);
+    host_ptrs.allocate(memory, (size_t) 2 * fast_check * n_used);
+    rank_weights.resize((size_t) fast_check * n_used);
+    host_map.allocate(memory, (size_t) fast_check * n_used);
+    expert_map = memory.device<int32_t>((size_t) fast_check * n_used);
+    latent_q = memory.device<int8_t>(latent);
+    latent_d = memory.device<float>(latent / 32);
+    hidden_q = memory.device<int8_t>((size_t) n_used * max_expert_ff);
+    hidden_d = memory.device<float>((size_t) n_used * max_expert_ff / 32);
+    if (batch > 1) {
+        chunk_q = memory.device<int8_t>((size_t) batch * latent);
+        chunk_d = memory.device<float>((size_t) batch * latent / 32);
+        chunk_hq = memory.device<int8_t>((size_t) batch * n_used * max_expert_ff);
+        chunk_hd = memory.device<float>((size_t) batch * n_used * max_expert_ff / 32);
+    }
+    if (use_mtp) {
+        mtp_input = memory.device<float>((size_t) batch * width * 2);
+        mtp_hidden = memory.device<float>((size_t) batch * width);
+        next_hidden = memory.device<float>(width);
+        saved_hidden = memory.device<float>(width);
+        draft_hidden = memory.device<float>(width);
+        queue.memset(next_hidden, 0, (size_t) width * sizeof(float));
+    }
+    logits.resize(vocab);
+    host_routes.allocate(memory, (size_t) batch * n_experts);
+    host_rank.allocate(memory, (size_t) batch * n_experts);
+    if (cpu_tokens) {
+        host_latent.resize((size_t) batch * latent);
+        host_parts.resize((size_t) batch * n_used * latent);
+    }
+    host_weights.allocate(memory, (size_t) batch * n_used);
+    host_scores.resize(std::max(context, n_experts));
+    host_indices.resize(std::max(context, n_experts));
+    input_rows.allocate(memory, (size_t) batch * n_used);
+    output_rows.allocate(memory, (size_t) batch * n_used);
+
+    if (const char * p = getenv("ARCANGEL_MISTRAL5_TRACE")) profile_output = p;
+    if (const char * p = getenv("ARCANGEL_MISTRAL5_ROUTES"); p && *p) routes_log = std::fopen(p, "a");
+    route_counts.resize(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i)
+        if (layers[i].expert_hidden) route_counts[i].resize(n_experts);
+    auto profile = route_counts;
+    const char * profile_path = getenv("ARCANGEL_MISTRAL5_PROFILE");
+    if (profile_path && *profile_path) load_profile(profile_path, profile);
+    const bool mixed = setting("ARCANGEL_MISTRAL5_MIXED", 0, 1) || !cold_files.empty();
+    mixed_experts = mixed;
+    // Hybrid default: the 51 most routed experts a layer from the larger file (the measured quality / speed point).
+    const int hot_default = !(profile_path && *profile_path) ? 0 : !cold_files.empty() ? std::min(51, n_experts) : n_experts / 5;
+    const int hot = setting("ARCANGEL_MISTRAL5_HOT_EXPERTS", hot_default, n_experts);
+    if (mixed && hot && (!profile_path || !*profile_path))
+        throw std::runtime_error("mistral5: preserving hot expert precision requires ARCANGEL_MISTRAL5_PROFILE");
+    const size_t free = describe(queue.get_device()).free_bytes;
+    const int auto_vram = free > 1024 * mib ? (int) ((free - 1024 * mib) / mib) : 256;
+    const size_t vram = (size_t) setting("ARCANGEL_MISTRAL5_GPU_MB", auto_vram, 131072) * mib;
+    // RAM tier: every expert when it fits, leaving 6 GiB of the memory available now to the rest of the system.
+    size_t all_experts = 0;
+    for (const auto & l : layers)
+        if (l.expert_hidden) {
+            const size_t native = l.expert_up.tensor->n_bytes + l.expert_down.tensor->n_bytes;
+            if (!l.cold_up.tensor) all_experts += native;
+            else all_experts += native / n_experts * hot +
+                                (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / n_experts * (n_experts - hot);
+        }
+    const size_t headroom = 6144 * mib, avail = available_memory();
+    const size_t auto_ram = std::clamp(std::min(all_experts + 64 * mib, avail > headroom ? avail - headroom : 0),
+                                       2048 * mib, std::max(all_experts + 64 * mib, 2048 * mib));
+    const size_t ram = (size_t) setting("ARCANGEL_MISTRAL5_RAM_MB", (int) (auto_ram / mib), 524288) * mib;
+    size_t expert_vram = 0, expert_ram = 0;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        auto & l = layers[i];
+        if (l.expert_hidden) {
+            l.experts = std::make_unique<ExpertCache>(queue, l.expert_up, l.expert_down, vram / expert_layers,
+                                                     ram / expert_layers, profile[i], hot, mixed, l.cold_up, l.cold_down);
+            expert_vram += l.experts->device_bytes();
+            expert_ram += l.experts->host_bytes();
+        }
+    }
+    queue.wait_and_throw();
+    if (early_route && setting("ARCANGEL_MISTRAL5_COPY_QUEUE", 1, 1))
+        copy_q.emplace(queue.get_context(), queue.get_device(),
+                       queue.has_property<sycl::property::queue::enable_profiling>()
+                           ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+                           : sycl::property_list{sycl::property::queue::in_order{}});
+    if (early_route && async_route) route_job.worker = std::thread([this] { route_job.run(); });
+    if (setting("ARCANGEL_MISTRAL5_PRELOAD", 1, 1)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t bytes = 0;
+        for (auto & l : layers)
+            if (l.experts) bytes += l.experts->preload(readers);
+        std::fprintf(stderr, "mistral5: preloaded %zu MiB of experts into RAM in %.1f s\n", bytes / mib,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::fprintf(stderr, "mistral5: %d trunk layers, %zu MiB expert VRAM, %zu MiB pinned expert RAM, MTP %s%s",
+                 depth, expert_vram / mib, expert_ram / mib, use_mtp ? "on" : "off", !cold_files.empty() ? ", cold experts from a second GGUF" : mixed ? ", 2-bit cold experts" : "");
+    if (dense4) std::fprintf(stderr, ", 4-bit dense (-%zu MiB)", dense_saved / mib);
+    if (embedding.data && sycl::get_pointer_type(embedding.data, queue.get_context()) == sycl::usm::alloc::host)
+        std::fprintf(stderr, ", embedding in host memory");
+    std::fprintf(stderr, "\n");
+}
+
+void Engine::Impl::read_connection(float * dst, const Weight & read, const Weight & norm, const float * source, int count) {
+    // The stream mix and its RMS norm in one launch (the same arithmetic as the two kernels, in the same order).
+    const auto * rw = read.floats();
+    const auto * nw = norm.floats();
+    const int n = width;
+    const float epsilon = eps;
+    queue.parallel_for(sycl::nd_range<1>((size_t) count * wg, wg), [=](sycl::nd_item<1> it) {
+        const size_t start = it.get_group(0) * n;
+        const int lane = it.get_local_id(0);
+        float sum = 0;
+        for (int i = lane; i < n; i += wg) {
+            const auto * row = source + (start + i) * streams;
+            const float v = row[0] * rw[0] + row[1] * rw[1] + row[2] * rw[2];
+            dst[start + i] = v;
+            sum += v * v;
+        }
+        const float scale = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>()) / n + epsilon);
+        for (int i = lane; i < n; i += wg) dst[start + i] = dst[start + i] * scale * (nw ? nw[i] : 1.0f);
+    });
+}
+
+void Engine::Impl::write_connection(const Connection & c, const float * update, int count) {
+    const auto * mix = c.mix.floats();
+    const auto * write = c.write.floats();
+    auto * out = residual;
+    queue.parallel_for(sycl::range<1>((size_t) count * width), [=](sycl::id<1> i) {
+        auto * row = out + i[0] * streams;
+        const float a = row[0], b = row[1], c = row[2], u = update[i];
+        for (int j = 0; j < streams; ++j)
+            row[j] = a * mix[3 * j] + b * mix[3 * j + 1] + c * mix[3 * j + 2] + u * write[j];
+    });
+}
+
+void Engine::Impl::embed(int32_t token, float * out) {
+    q::dequantize(queue, embedding.type, embedding.data + (size_t) token * embedding.stride, out, width);
+}
+
+void Engine::Impl::delta(Layer & l, int count) {
+    const int groups_count = groups, key = groups * key_width, val = groups * value_width;
+    const int channels = key + steps * (key + val);
+    mul_many(queue, {{&l.wq, qkv_q}, {&l.wk, qkv_k}, {&l.wv, qkv_v}, {&l.alpha, alpha}, {&l.beta, beta}, {&l.gate, gate}},
+             x, count);
+
+    auto * history = l.history;
+    auto * saved_history = recording ? l.saved_history : nullptr;
+    auto * saved_state = recording ? l.saved_state : nullptr;
+    const size_t h_stride = history_len, s_stride = state_len;
+    auto * mix = combined;
+    const auto * conv = l.conv.floats();
+    const auto * q = qkv_q, * k = qkv_k, * v = qkv_v;
+    queue.parallel_for(sycl::range<1>(channels), [=](sycl::id<1> i) {
+        const int c = (int) i[0];
+        auto * h = history + c * (conv_width - 1);
+        const auto * w = conv + c * conv_width;
+        float a = h[0], b = h[1], d = h[2];
+        for (int t = 0; t < count; ++t) {
+            const float e = c < key ? q[t * key + c] :
+                c < key * (1 + steps) ? k[t * key * steps + c - key] : v[t * val * steps + c - key * (1 + steps)];
+            const float z = a * w[0] + b * w[1] + d * w[2] + e * w[3];
+            mix[t * channels + c] = z / (1.0f + sycl::exp(-z));
+            a = b;
+            b = d;
+            d = e;
+            if (saved_history && t + 1 < count) {
+                auto * dst = saved_history + (t + 1) * h_stride + c * (conv_width - 1);
+                dst[0] = a; dst[1] = b; dst[2] = d;
+            }
+        }
+        h[0] = a; h[1] = b; h[2] = d;
+    });
+
+    queue.parallel_for(sycl::nd_range<1>((size_t) count * key * (steps + 1), key_width), [=](sycl::nd_item<1> it) {
+        const int row = it.get_group(0), t = row / (groups_count * (steps + 1)), h = row % (groups_count * (steps + 1));
+        const size_t off = (size_t) t * channels + h * key_width + it.get_local_id(0);
+        const float z = mix[off];
+        const float sum = sycl::reduce_over_group(it.get_group(), z * z, sycl::plus<float>());
+        mix[off] = z * sycl::rsqrt(sum + 1e-6f);
+    });
+
+    auto * state = l.state;
+    const auto * aa = alpha, * bb = beta, * g = gate, * decay = l.decay.floats(), * dt = l.dt.floats();
+    const float min_decay = decay_min;
+    auto * out = wide;
+    queue.parallel_for(sycl::nd_range<1>((size_t) val * key_width, key_width), [=](sycl::nd_item<1> it) {
+        const int column = it.get_group(0), h = column / value_width, i = it.get_local_id(0);
+        const size_t state_idx = (size_t) column * key_width + i;
+        float s = state[state_idx];
+        const auto group = it.get_group();
+        for (int t = 0; t < count; ++t) {
+            const auto * row = mix + (size_t) t * channels;
+            const float a = aa[t * groups_count + h] + dt[h];
+            const float softplus = sycl::fmax(a, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(a)));
+            s *= sycl::exp(sycl::fmax(min_decay, decay[h] * softplus));
+            for (int st = 0; st < steps; ++st) {
+                const float kv = row[key * (st + 1) + h * key_width + i];
+                const float vv = row[key * (steps + 1) + st * val + column];
+                const float b = bb[(t * steps + st) * groups_count + h];
+                const float sum = sycl::reduce_over_group(group, s * kv, sycl::plus<float>());
+                s += kv * (vv - sum) / (1.0f + sycl::exp(-b));
+            }
+            if (saved_state && t + 1 < count) saved_state[(t + 1) * s_stride + state_idx] = s;
+            const float sum = sycl::reduce_over_group(group, s * row[h * key_width + i], sycl::plus<float>());
+            if (i == 0) {
+                const float z = g[t * val + column];
+                out[t * val + column] = sum * sycl::rsqrt((float) key_width) * z / (1.0f + sycl::exp(-z));
+            }
+        }
+        state[state_idx] = s;
+    });
+
+    const float epsilon = eps;
+    const auto * norm = l.state_norm.floats();
+    queue.parallel_for(sycl::nd_range<1>((size_t) count * val, value_width), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        const float v = out[i];
+        const float sum = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
+        out[i] = v * sycl::rsqrt(sum / value_width + epsilon) * norm[i % val];
+    });
+    mul(queue, l.wo, wide, y, count);
+}
+
+void Engine::Impl::attention(Layer & l, int count, int pos, bool cache_only) {
+    const int d = head_dim, h = heads, id = idx_dim, ih = idx_heads;
+    if (cache_only) mul_many(queue, {{&l.wk, qkv_k}, {&l.wv, qkv_v}, {&l.idx_k, combined}}, x, count);
+    else mul_many(queue, {{&l.wq, qkv_q}, {&l.wk, qkv_k}, {&l.wv, qkv_v}, {&l.idx_k, combined}}, x, count);
+    normalize(queue, combined, combined, l.idx_k_norm.floats(), l.idx_k_bias.floats(), id, count, idx_eps);
+    const auto * k = qkv_k, * v = qkv_v, * ix = combined;
+    auto * keys = l.keys, * values = l.values, * index_keys = l.index_keys;
+    queue.parallel_for(sycl::range<1>((size_t) count * d), [=](sycl::id<1> i) {
+        keys[(size_t) pos * d + i[0]] = (sycl::half) k[i];
+        values[(size_t) pos * d + i[0]] = (sycl::half) v[i];
+    });
+    queue.parallel_for(sycl::range<1>((size_t) count * id), [=](sycl::id<1> i) {
+        index_keys[(size_t) pos * id + i[0]] = (sycl::half) ix[i];
+    });
+    if (cache_only) return;
+
+    if (pos + count > top_k) {
+        normalize(queue, x, temp, l.idx_q_norm.floats(), l.idx_q_bias.floats(), width, count, idx_eps);
+        mul(queue, l.idx_q, temp, idx_q, count);
+        mul(queue, l.idx_proj, x, idx_weight, count);
+    }
+    const auto * query = qkv_q, * iq = idx_q, * iw = idx_weight;
+    auto * sel = indices;
+    auto * iscores = idx_scores;
+    auto * scores = attn_scores;
+    auto * attn = wide;
+    for (int t = 0; t < count; ++t) {
+        const int seen = pos + t + 1;
+        const int span = std::min(seen, top_k);
+        const bool sparse = seen > top_k;
+        if (sparse) {
+            queue.parallel_for(sycl::nd_range<1>((size_t) seen * id, id), [=](sycl::nd_item<1> it) {
+                const int p = it.get_group(0), i = it.get_local_id(0);
+                const float k = (float) index_keys[p * id + i];
+                float s = 0;
+                for (int head = 0; head < ih; ++head) {
+                    const float prod = iq[(t * ih + head) * id + i] * k;
+                    const float dot = sycl::reduce_over_group(it.get_group(), prod, sycl::plus<float>());
+                    s += sycl::fmax(0.0f, dot) * iw[t * ih + head];
+                }
+                if (i == 0) iscores[p] = s;
+            });
+            queue.memcpy(host_scores.data(), iscores, (size_t) seen * sizeof(float)).wait_and_throw();
+            std::iota(host_indices.begin(), host_indices.begin() + seen, 0);
+            std::nth_element(host_indices.begin(), host_indices.begin() + span, host_indices.begin() + seen,
+                             [&](int a, int b) { return host_scores[a] == host_scores[b] ? a < b : host_scores[a] > host_scores[b]; });
+            std::sort(host_indices.begin(), host_indices.begin() + span);
+            queue.memcpy(sel, host_indices.data(), (size_t) span * sizeof(int32_t)).wait_and_throw();
+        }
+        constexpr int subgroup = 16;
+        constexpr int per_group = wg / subgroup;
+        const size_t score_groups = ((size_t) h * span + per_group - 1) / per_group;
+        queue.parallel_for(sycl::nd_range<1>(score_groups * wg, wg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const int pair = it.get_group(0) * per_group + sg.get_group_id()[0];
+            if (pair >= h * span) return;
+            const int head = pair / span, j = pair % span, p = sparse ? sel[j] : j;
+            const auto * q = query + (t * h + head) * d;
+            const auto * k = keys + p * d;
+            float sum = 0;
+            const int lane = sg.get_local_id()[0];
+            for (int i = lane; i < d; i += subgroup) sum += q[i] * (float) k[i];
+            sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+            if (lane == 0) scores[pair] = sum * sycl::rsqrt((float) d);
+        });
+        queue.parallel_for(sycl::nd_range<1>((size_t) h * wg, wg), [=](sycl::nd_item<1> it) {
+            const int head = it.get_group(0), i = it.get_local_id(0);
+            auto * s = scores + head * span;
+            float max_score = -INFINITY;
+            for (int p = i; p < span; p += wg) max_score = sycl::fmax(max_score, s[p]);
+            max_score = sycl::reduce_over_group(it.get_group(), max_score, sycl::maximum<float>());
+            float sum = 0;
+            for (int p = i; p < span; p += wg) {
+                s[p] = sycl::exp(s[p] - max_score);
+                sum += s[p];
+            }
+            sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+            for (int p = i; p < span; p += wg) s[p] /= sum;
+        });
+        queue.parallel_for(sycl::range<1>((size_t) h * d), [=](sycl::id<1> i) {
+            const int head = i[0] / d, col = i[0] % d;
+            float sum = 0;
+            for (int p = 0; p < span; ++p) sum += scores[head * span + p] * (float) values[(sparse ? sel[p] : p) * d + col];
+            attn[(size_t) t * h * d + i[0]] = sum;
+        });
+    }
+    mul(queue, l.wo, wide, y, count);
+}
+
+void Engine::Impl::feed_forward(Layer & l, int count, size_t il) {
+    mul(queue, l.up, x, wide, count);
+    relu_square(queue, wide, (size_t) count * l.up.rows);
+    mul(queue, l.down, wide, y, count);
+    tick(P_FFN);
+    if (!l.experts) return;
+    Routed r;
+    if (route_job.active) {
+        const auto t0 = std::chrono::steady_clock::now();
+        r = route_job.join();
+        if (hprof.on) hprof.join += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    } else r = route_visit(l, count, il);
+    finish_experts(l, count, r);
+}
+
+Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il) {
+
+    const bool early = route_event.has_value();
+    if (!early) route_begin(l, count);
+    const int n = n_experts, used = n_used, m = latent;
+    const bool cpu = count <= cpu_tokens && (int) il < depth;
+    if (cpu) queue.memcpy(host_latent.data(), latent_in, (size_t) count * m * sizeof(float));
+    if (cpu) queue.wait_and_throw();
+    else if (route_job.active) route_event->wait_and_throw();  // on the routing thread
+    else blocking([&] { route_event->wait_and_throw(); }, &hprof.route);
+    const bool trace = timeline && count == 1;
+    if (trace) {
+        traces.emplace_back();
+        traces.back().route = *route_event;
+        traces.back().woke = std::chrono::steady_clock::now();
+        readers.trace_uploads(&traces.back().uploads);
+    }
+    route_event.reset();
+    readers.drained();  // in order: everything that read a host slot (earlier layers' experts) finished
+    std::vector<std::vector<int>> batches(n);
+    for (int t = 0; t < count; ++t) {
+        const float * row = host_rank.data() + t * n;
+        std::iota(host_indices.begin(), host_indices.begin() + n, 0);
+        std::partial_sort(host_indices.begin(), host_indices.begin() + used, host_indices.begin() + n,
+                          [=](int a, int b) { return row[a] == row[b] ? a < b : row[a] > row[b]; });
+        float sum = 0;
+        for (int i = 0; i < used; ++i) {
+            const int e = host_indices[i];
+            batches[e].push_back(t * used + i);
+            route_counts[il][e]++;
+            const float p = host_routes[t * n + e];
+            host_weights[t * used + i] = p;
+            sum += p;
+        }
+        if (t == count - 1) l.last_experts.assign(host_indices.begin(), host_indices.begin() + used);
+        if (predict && count == 1 && !l.predicted.empty()) {
+            for (int i = 0; i < used; ++i)
+                predict_hits += std::count(l.predicted.begin(), l.predicted.end(), host_indices[i]);
+            predict_total += used;
+            l.predicted.clear();
+        }
+        if (routes_log && count == 1) {
+            std::fprintf(routes_log, "%zu", il);
+            for (int i = 0; i < used; ++i) std::fprintf(routes_log, " %d", host_indices[i]);
+            std::fprintf(routes_log, "\n");
+        }
+        const float scale = expert_scale / (normalize_experts ? std::max(sum, 0.00006103515625f) : 1.0f);
+        for (int i = 0; i < used; ++i) host_weights[t * used + i] *= scale;
+    }
+    std::vector<ExpertTask> work;
+    int at = 0;
+    for (int e = 0; e < n; ++e) {
+        if (batches[e].empty()) continue;
+        work.push_back({e, at, (int) batches[e].size()});
+        for (int pos : batches[e]) {
+            input_rows[at] = pos / used;
+            output_rows[at++] = pos;
+        }
+    }
+    // Decode on the routing thread: the main thread queues these copies (in finish_experts) to keep the queue's lock
+    // out of the upload path.
+    const bool deferred = route_job.active;
+    if (!deferred) {
+        queue.memcpy(expert_inputs, input_rows.data(), (size_t) at * sizeof(int32_t));
+        queue.memcpy(expert_outputs, output_rows.data(), (size_t) at * sizeof(int32_t));
+        queue.memcpy(route_weights, host_weights.data(), (size_t) at * sizeof(float));
+    }
+    const int ff = l.expert_hidden;
+    tick(P_ROUTE);
+    // Decode: the routed experts in a few launches (one per projection and format group) instead of three each.
+    // The layer's experts keep their GPU slots until the launches are queued (ExpertCache pins them).
+    // Checks (a few tokens) too, while the layer's GPU slots hold every routed expert at once (the launches follow
+    // the visit).
+    const bool batched = batch_experts && !cpu && count <= std::min(batch, fast_check) &&
+                         (count == 1 ? (int) work.size() == used : (int) work.size() <= l.experts->gpu_slots());
+    const bool chunk_dp4a = dp4a_experts && count > 1 && !cpu && m % 256 == 0 && ff % 256 == 0;
+    if (chunk_dp4a) quantize_blocks(queue, latent_in, count * m, chunk_q, chunk_d, false);
+    const bool overlap = early && copy_q && !cpu;
+    if (overlap) readers.copy_queue(&*copy_q);
+    struct Restore {
+        ExpertReaders & r;
+        ~Restore() { r.copy_queue(nullptr); }
+    } restore{readers};
+    const bool cpu_moe = cpu_pool && early && count <= std::min(batch, fast_check);
+    std::vector<std::pair<size_t, ExpertWeights>> claims;
+    if (cpu_moe) claims.reserve(cpu_experts);
+    l.experts->visit(readers, work, count, protect, cpu ? host_latent.data() : nullptr,
+                     input_rows.data(), output_rows.data(), host_parts.data(), expert_down, stats,
+                     [&](const ExpertTask & task, ExpertWeights w) {
+        if (batched) {
+            for (int j = 0; j < task.count; ++j) rank_weights[output_rows[task.start + j]] = w;
+            return;
+        }
+        const auto up_shape = q::shape(w.up_type), down_shape = q::shape(w.down_type);
+        auto * hidden = expert_up + (size_t) task.start * ff;
+        if (chunk_dp4a && expert_kernel_supported(w.up_type) && expert_kernel_supported(w.down_type)) {
+            const size_t hb = (size_t) task.start * ff;
+            expert_tokens(queue, w.up_type, w.up, (size_t) m / up_shape.elems * up_shape.bytes, m, ff, task.count,
+                          expert_inputs + task.start, nullptr, chunk_q, chunk_d, hidden);
+            quantize_blocks(queue, hidden, task.count * ff, chunk_hq + hb, chunk_hd + hb / 32, true);
+            expert_tokens(queue, w.down_type, w.down, (size_t) ff / down_shape.elems * down_shape.bytes, ff, m, task.count,
+                          nullptr, expert_outputs + task.start, chunk_hq + hb, chunk_hd + hb / 32, expert_down);
+            return;
+        }
+        packed_matvec(queue, w.up_type, w.up, (size_t) m / up_shape.elems * up_shape.bytes, m, ff,
+                      latent_in, hidden, task.count, expert_inputs + task.start);
+        relu_square(queue, hidden, (size_t) task.count * ff);
+        packed_matvec(queue, w.down_type, w.down, (size_t) ff / down_shape.elems * down_shape.bytes, ff, m,
+                      hidden, expert_down, task.count, nullptr, expert_outputs + task.start);
+    }, cpu_moe ? std::min(cpu_experts, (int) work.size() - 1) : 0, cpu_moe ? &claims : nullptr);
+    bool on_cpu = false;
+    if (!claims.empty()) {
+        // The claimed pairs leave the GPU's mixture (weight 0; batched launches run a stand-in expert in their slots)
+        std::vector<CpuExperts::Job> jobs;
+        std::vector<int> ids;
+        std::vector<char> claimed(count * used, 0);
+        for (const auto & [i, w] : claims) {
+            const auto & task = work[i];
+            CpuExperts::Job job{w.up, w.down, task.count, {}, {}, w.up_type, w.down_type};
+            for (int j = 0; j < task.count; ++j) {
+                const int pos = output_rows[task.start + j];
+                job.token[j] = input_rows[task.start + j];
+                job.weight[j] = host_weights[pos];
+                host_weights[pos] = 0.0f;
+                claimed[pos] = 1;
+            }
+            jobs.push_back(job);
+            ids.push_back(task.id);
+        }
+        if (batched) {
+            int stand_in = -1;
+            for (int p = 0; p < count * used && stand_in < 0; ++p) if (!claimed[p]) stand_in = p;
+            if (stand_in < 0) throw std::runtime_error("mistral5: every routed expert went to the CPU in a batched launch");
+            for (int p = 0; p < count * used; ++p) if (claimed[p]) rank_weights[p] = rank_weights[stand_in];
+        }
+        if (!deferred) queue.memcpy(route_weights, host_weights.data(), (size_t) at * sizeof(float));
+        const auto c0 = std::chrono::steady_clock::now();
+        cpu_pool->run(jobs.data(), (int) jobs.size(), count, cpu_x.data(), cpu_y.data(), m, ff);
+        if (hprof.on) hprof.cpu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        l.experts->release_cpu(ids);
+        on_cpu = true;
+    }
+    Routed result{early, overlap, batched, trace, false, deferred ? at : 0};
+    result.cpu = on_cpu;
+    return result;
+}
+
+void Engine::Impl::finish_experts(Layer & l, int count, const Routed & r) {
+    const int used = n_used, m = latent, ff = l.expert_hidden;
+    const bool overlap = r.overlap, batched = r.batched, trace = r.trace;
+    if (r.copies) {
+        queue.memcpy(expert_inputs, input_rows.data(), (size_t) r.copies * sizeof(int32_t));
+        queue.memcpy(expert_outputs, output_rows.data(), (size_t) r.copies * sizeof(int32_t));
+        queue.memcpy(route_weights, host_weights.data(), (size_t) r.copies * sizeof(float));
+    }
+    if (overlap) {
+        auto ready = queue.ext_oneapi_submit_barrier({copy_q->ext_oneapi_submit_barrier()});
+        if (trace) traces.back().ready = ready;
+    }
+    if (trace) {
+        readers.trace_uploads(nullptr);
+        if (!traces.back().uploads.empty()) traces.back().visit = readers.first_upload();
+    }
+    if (batched) run_experts(m, ff, count);
+    if (trace) traces.back().done = queue.ext_oneapi_submit_barrier();
+    tick(P_EXPERTS);
+    auto * sum = latent_out;
+    const auto * parts = expert_down, * mix = route_weights;
+    const float * extra = nullptr;
+    if (r.cpu) {
+        queue.memcpy(cpu_out, cpu_y.data(), (size_t) count * m * sizeof(float));
+        extra = cpu_out;
+    }
+    queue.parallel_for(sycl::range<1>((size_t) count * m), [=](sycl::id<1> i) {
+        const int token = i[0] / m, col = i[0] % m;
+        float value = extra ? extra[i] : 0.0f;
+        for (int e = 0; e < used; ++e) {
+            const float w = mix[token * used + e];
+            if (w != 0.0f) value += parts[(token * used + e) * m + col] * w;
+        }
+        sum[i] = value;
+    });
+    normalize(queue, latent_out, latent_out, l.routed_norm.floats(), nullptr, m, count, eps);
+    mul(queue, l.project_out, latent_out, temp, count);
+    add(queue, y, temp, (size_t) count * width);
+    tick(P_COMBINE);
+}
+
+void Engine::Impl::report_timeline() {
+    // Per token: [0] GPU span of the MoE layers (first route to last expert launch done), [1] sum of upload busy time,
+    // [2] sum over layers of (uploads done - route read), [3] sum of (experts ready - route read),
+    // [4] sum of (experts done - experts ready), [5] sum of gaps between a layer's experts and the next route.
+    auto t = [](const sycl::event & e, bool end) {
+        return (double) (end ? e.get_profiling_info<sycl::info::event_profiling::command_end>()
+                             : e.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-6;
+    };
+    if (traces.empty()) return;
+    tl[0] += t(traces.back().done, true) - t(traces.front().route, true);
+    for (size_t i = 0; i < traces.size(); ++i) {
+        const auto & r = traces[i];
+        const double route = t(r.route, true);
+        double up_end = route, up_start = 1e300;
+        for (const auto & u : r.uploads) {
+            tl[1] += t(u, true) - t(u, false);
+            up_end = std::max(up_end, t(u, true));
+            up_start = std::min(up_start, t(u, false));
+        }
+        if (!r.uploads.empty()) {
+            tl[6] += up_start - route;
+            tl[7] += 1;
+            tl[8] += std::chrono::duration<double, std::milli>(r.visit - r.woke).count();
+        }
+        tl[2] += up_end - route;
+        const double ready = r.ready.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete &&
+                                     copy_q ? t(r.ready, true) : route;
+        tl[3] += ready - route;
+        tl[4] += t(r.done, true) - ready;
+        if (i + 1 < traces.size()) tl[5] += t(traces[i + 1].route, true) - t(r.done, true);
+    }
+    traces.clear();
+    if (++tl_tokens == 32) {
+        std::fprintf(stderr, "mistral5 timeline (ms/token): moe span %.2f | uploads busy %.2f, done after route %.2f | "
+                             "experts ready after route %.2f, experts %.2f | to next route %.2f\n",
+                     tl[0] / 32, tl[1] / 32, tl[2] / 32, tl[3] / 32, tl[4] / 32, tl[5] / 32);
+        std::fprintf(stderr, "mistral5 timeline: %.1f layers a token upload; first upload starts %.3f ms after the route read "
+                             "(host: %.3f ms from waking to issuing it)\n",
+                     tl[7] / 32, tl[7] ? tl[6] / tl[7] : 0.0, tl[7] ? tl[8] / tl[7] : 0.0);
+        std::fill(std::begin(tl), std::end(tl), 0.0);
+        tl_tokens = 0;
+    }
+}
+
+void Engine::Impl::route_begin(Layer & l, int count) {
+    mul(queue, l.router, routed, route_logits, count);
+    // Add selection bias on the GPU, leaving the router logits intact for the mixture weights.
+    const auto * bias = l.bias.floats();
+    auto * raw = route_logits;
+    auto * rank = combined;
+    const int n = n_experts;
+    const bool logits_bias = logit_bias;
+    queue.parallel_for(sycl::range<1>((size_t) count * n), [=](sycl::id<1> i) {
+        const float z = raw[i];
+        const float p = 1.0f / (1.0f + sycl::exp(-z));
+        rank[i] = (logits_bias ? z : p) + bias[i[0] % n];
+        raw[i] = p;
+    });
+    mul(queue, l.project_in, routed, latent_in, count);
+    if (cpu_pool && count <= std::min(batch, fast_check))
+        queue.memcpy(cpu_x.data(), latent_in, (size_t) count * latent * sizeof(float));
+    queue.memcpy(host_routes.data(), raw, (size_t) count * n * sizeof(float));
+    route_event = queue.memcpy(host_rank.data(), rank, (size_t) count * n * sizeof(float));
+}
+
+void Engine::Impl::predict_routes(int il) {
+    const int target = il + predict - 1;
+    if (target >= depth) return;
+    auto & l = layers[target];
+    if (!l.experts) return;
+    read_connection(temp, l.moe_read, l.pre_exp_norm, residual, 1);
+    mul(queue, l.router, temp, predict_logits, 1);
+    std::vector<float> host(n_experts);
+    queue.memcpy(host.data(), predict_logits, (size_t) n_experts * sizeof(float)).wait_and_throw();
+    readers.drained();
+    std::vector<float> bias(n_experts);
+    queue.memcpy(bias.data(), l.bias.floats(), (size_t) n_experts * sizeof(float)).wait_and_throw();
+    std::vector<int> idx(n_experts);
+    std::iota(idx.begin(), idx.end(), 0);
+    for (int e = 0; e < n_experts; ++e) {
+        const float z = host[e];
+        host[e] = (logit_bias ? z : 1.0f / (1.0f + std::exp(-z))) + bias[e];
+    }
+    std::partial_sort(idx.begin(), idx.begin() + n_used, idx.end(), [&](int a, int b) { return host[a] > host[b]; });
+    l.predicted.assign(idx.begin(), idx.begin() + n_used);
+}
+
+void Engine::Impl::run_experts(int m, int ff, int tokens) {
+    // Slot = token * used + rank (the mixture's order); slots of one format group run in one launch.
+    const int used = n_used, slots = tokens * used;
+    const auto rb = [](uint32_t type, int cols) { const auto sh = q::shape(type); return (size_t) cols / sh.elems * sh.bytes; };
+    // Group the slots by (up, down) format: hot and cold experts of a hybrid differ.
+    std::vector<std::pair<uint32_t, uint32_t>> kinds;
+    std::vector<int> starts;
+    int at = 0;
+    bool dp4a = dp4a_experts && m % 32 == 0 && ff % 32 == 0;
+    for (int r = 0; r < slots; ++r) {
+        const std::pair<uint32_t, uint32_t> k{rank_weights[r].up_type, rank_weights[r].down_type};
+        if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) kinds.push_back(k);
+        dp4a = dp4a && expert_kernel_supported(k.first) && expert_kernel_supported(k.second);
+    }
+    for (const auto & k : kinds) {
+        starts.push_back(at);
+        for (int r = 0; r < slots; ++r)
+            if (rank_weights[r].up_type == k.first && rank_weights[r].down_type == k.second) {
+                host_ptrs[at] = rank_weights[r].up;
+                host_ptrs[slots + at] = rank_weights[r].down;
+                host_map[at++] = r;
+            }
+    }
+    starts.push_back(slots);
+    const bool one = kinds.size() == 1;
+    queue.memcpy(expert_ptrs, host_ptrs.data(), (size_t) 2 * slots * sizeof(const uint8_t *));
+    if (!one) queue.memcpy(expert_map, host_map.data(), (size_t) slots * sizeof(int32_t));
+    if (dp4a) {
+        // One token: every slot reads the same input; more: slot s reads token s / used.
+        int8_t * lq = tokens == 1 ? latent_q : chunk_q;
+        float * ld = tokens == 1 ? latent_d : chunk_d;
+        int8_t * hq = tokens == 1 ? hidden_q : chunk_hq;
+        float * hd = tokens == 1 ? hidden_d : chunk_hd;
+        quantize_blocks(queue, latent_in, tokens * m, lq, ld, false);
+        for (size_t g = 0; g < kinds.size(); ++g)
+            expert_matvec(queue, kinds[g].first, expert_ptrs + starts[g], rb(kinds[g].first, m), m, ff,
+                          starts[g + 1] - starts[g], lq, ld, tokens == 1 ? 0 : m / 32, expert_up,
+                          one ? nullptr : expert_map + starts[g], used);
+        quantize_blocks(queue, expert_up, slots * ff, hq, hd, true);
+        for (size_t g = 0; g < kinds.size(); ++g)
+            expert_matvec(queue, kinds[g].second, expert_ptrs + slots + starts[g], rb(kinds[g].second, ff), ff, m,
+                          starts[g + 1] - starts[g], hq, hd, ff / 32, expert_down,
+                          one ? nullptr : expert_map + starts[g]);
+    } else if (one && tokens == 1) {
+        const auto [up_type, down_type] = kinds[0];
+        packed_matvec_slots(queue, up_type, expert_ptrs, rb(up_type, m), m, ff, used, latent_in, 0, expert_up);
+        relu_square(queue, expert_up, (size_t) used * ff);
+        packed_matvec_slots(queue, down_type, expert_ptrs + used, rb(down_type, ff), ff, m, used, expert_up, ff,
+                            expert_down);
+    } else {
+        for (int r = 0; r < slots; ++r) {
+            const auto & w = rank_weights[r];
+            auto * hidden = expert_up + (size_t) r * ff;
+            packed_matvec(queue, w.up_type, w.up, rb(w.up_type, m), m, ff, latent_in + (size_t) (r / used) * m, hidden, 1);
+            relu_square(queue, hidden, ff);
+            packed_matvec(queue, w.down_type, w.down, rb(w.down_type, ff), ff, m, hidden, expert_down + (size_t) r * m, 1);
+        }
+    }
+}
+
+int32_t Engine::Impl::draft_token(const float * hidden) {
+    Weight head = output;
+    // Q8_0R keeps its int8 rows and their scales in two row-major planes, so a row prefix is a valid matrix.
+    const int rows = head.aux ? std::min(vocab, std::max(1, draft_vocab)) : vocab;
+    head.rows = rows;
+    mul(queue, head, hidden, output_device, 1);
+    const auto * v = output_device;
+    auto * pick = draft_pick;
+    constexpr int threads = 1024;
+    queue.parallel_for(sycl::nd_range<1>(threads, threads), [=](sycl::nd_item<1> it) {
+        const int lane = (int) it.get_local_id(0);
+        float best = -INFINITY;
+        int at = 0;
+        for (int i = lane; i < rows; i += threads)
+            if (v[i] > best) best = v[i], at = i;
+        const float top = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
+        const int first = sycl::reduce_over_group(it.get_group(), best == top ? at : INT32_MAX, sycl::minimum<int>());
+        if (lane == 0) *pick = first;
+    });
+    blocking([&] { queue.wait_and_throw(); });
+    return *pick;
+}
+
+void Engine::Impl::logit(const float * input, std::vector<float> & log, size_t offset) {
+    mul(queue, output, input, output_device, 1);
+    blocking([&] { queue.memcpy(log.data() + offset, output_device, (size_t) vocab * sizeof(float)).wait_and_throw(); });
+}
+
+void Engine::Impl::mtp_embed(int32_t token, const float * hidden) {
+    auto & l = layers.back();
+    embed(token, mtp_input);
+    normalize(queue, mtp_input, mtp_input, l.mtp_enorm.floats(), nullptr, width, 1, eps);
+    normalize(queue, hidden, mtp_input + width, l.mtp_hnorm.floats(), nullptr, width, 1, eps);
+}
+
+void Engine::Impl::mtp_prepare(const int32_t * tokens, int count, int pos) {
+    auto & l = layers.back();
+    for (int t = 0; t < count; ++t) {
+        auto * input = mtp_input + (size_t) t * 2 * width;
+        embed(tokens[t], input);
+        normalize(queue, input, input, l.mtp_enorm.floats(), nullptr, width, 1, eps);
+        normalize(queue, t ? mtp_hidden + (size_t) (t - 1) * width : next_hidden, input + width,
+                  l.mtp_hnorm.floats(), nullptr, width, 1, eps);
+    }
+    mul(queue, l.mtp_proj, mtp_input, x, count);
+    normalize(queue, x, x, l.attn_norm.floats(), nullptr, width, count, eps);
+    attention(l, count, pos, true);
+    queue.memcpy(next_hidden, mtp_hidden + (size_t) (count - 1) * width, (size_t) width * sizeof(float));
+}
+
+void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, bool all_logits, bool want_logits) {
+    prof.active = prof.on && (count == 1) == (prof.on == 1);
+    const auto hprof_start = std::chrono::steady_clock::now();
+    if (prof.active) {
+        queue.wait_and_throw();
+        prof.last = std::chrono::steady_clock::now();
+    }
+    for (int t = 0; t < count; ++t) embed(tokens[t], x + (size_t) t * width);
+    auto * res = residual;
+    auto * input = x;
+    queue.parallel_for(sycl::range<1>((size_t) count * width), [=](sycl::id<1> i) {
+        for (int j = 0; j < streams; ++j) res[i[0] * streams + j] = input[i];
+    });
+    for (int il = 0; il < depth; ++il) {
+        auto & l = layers[il];
+        if (count == 1 && il + 1 < depth) {
+            auto & next = layers[il + 1];
+            if (next.experts) next.experts->prefetch(next.last_experts);
+        }
+        tick(il ? P_CONN : P_EMBED);
+        if (predict && count == 1) predict_routes(il);
+        read_connection(x, l.attn.read, l.attn_norm, residual, count);
+        if (l.expert_hidden) read_connection(routed, l.moe_read, l.pre_exp_norm, residual, count);
+        if (early_route && count <= std::min(batch, fast_check) && l.experts && cpu_tokens < 1) {
+            route_begin(l, count);
+            if (async_route && route_job.worker.joinable() && !prof.active)
+                route_job.start([this, &l, il, count] { return route_visit(l, count, (size_t) il); });
+        }
+        tick(P_CONN);
+        if (l.recurrent) delta(l, count);
+        else attention(l, count, pos);
+        tick(l.recurrent ? P_DELTA : P_ATTN);
+        write_connection(l.attn, y, count);
+        if (l.ffn_norm.data) {
+            read_connection(x, l.ffn.read, l.ffn_norm, residual, count);
+            tick(P_CONN);
+            feed_forward(l, count, il);
+            write_connection(l.ffn, y, count);
+        }
+    }
+    tick(P_CONN);
+    if (use_mtp || want_logits) {
+        if (use_mtp || all_logits) {
+            auto * hidden = use_mtp ? mtp_hidden : x;
+            read_connection(hidden, head_read, head_norm, residual, count);
+            if (want_logits && all_logits && count > 1 && count <= std::min(batch, fast_check)) {
+                // A check's rows in one pass over the head (its weights read once).
+                mul(queue, output, hidden, output_device, count);
+                queue.memcpy(logits.data() + (size_t) (pos - position) * vocab, output_device,
+                             (size_t) count * vocab * sizeof(float)).wait_and_throw();
+            } else if (want_logits) {
+                for (int t = all_logits ? 0 : count - 1; t < count; ++t)
+                    logit(hidden + (size_t) t * width, logits, all_logits ? (size_t) (pos + t - position) * vocab : 0);
+            }
+            if (use_mtp) mtp_prepare(tokens, count, pos);
+        } else {
+            read_connection(x, head_read, head_norm, residual + (size_t) (count - 1) * width * streams, 1);
+            logit(x, logits, 0);
+        }
+    }
+    blocking([&] { queue.wait_and_throw(); });
+    if (timeline && count == 1) report_timeline();
+    if (hprof.on && count == 1) {
+        hprof.wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hprof_start).count();
+        if (++hprof.tokens == 32) {
+            const double n = hprof.tokens;
+            std::fprintf(stderr, "mistral5 host (ms/token): wall %.2f blocked %.2f (route waits %.2f) expert get %.2f -> host busy %.2f"
+                                 " | routing-thread joins %.2f, cpu experts %.2f\n",
+                         hprof.wall / n, hprof.blocked / n, hprof.route / n, (stats.get_ms - hprof.get0) / n,
+                         (hprof.wall - hprof.blocked - (stats.get_ms - hprof.get0)) / n, hprof.join / n, hprof.cpu / n);
+            hprof = HostProf{};
+            hprof.get0 = stats.get_ms;
+        }
+    }
+    if (prof.active) {
+        tick(P_HEAD);
+        prof.tokens += count;
+        if (prof.tokens >= (prof.on == 1 ? 32 : 256)) {
+            static const char * names[] = {"embed", "conn", "delta", "attn", "ffn", "route", "experts", "combine", "head"};
+            double total = 0;
+            std::fprintf(stderr, "mistral5 prof (ms/token): [get %.2f (read-wait %.2f sync %.2f x%.1f) cpu-wait %.2f]",
+                         (stats.get_ms - prof.get0) / prof.tokens, (stats.read_wait_ms - prof.rw0) / prof.tokens,
+                         (stats.sync_ms - prof.sy0) / prof.tokens, (double) (stats.syncs - prof.ns0) / prof.tokens,
+                         (stats.cpu_wait_ms - prof.cpu0) / prof.tokens);
+            prof.get0 = stats.get_ms;
+            prof.cpu0 = stats.cpu_wait_ms;
+            prof.rw0 = stats.read_wait_ms;
+            prof.sy0 = stats.sync_ms;
+            prof.ns0 = stats.syncs;
+            for (int i = 0; i < P_COUNT; ++i) {
+                std::fprintf(stderr, " %s %.2f", names[i], prof.ms[i] / prof.tokens);
+                total += prof.ms[i];
+                prof.ms[i] = 0;
+            }
+            std::fprintf(stderr, " | total %.2f\n", total / prof.tokens);
+            prof.tokens = 0;
+        }
+    }
+    if (predict && want_logits && predict_total)
+        std::fprintf(stderr, "mistral5: predicted routes %.1f%% (%llu of %llu)\n", 100.0 * predict_hits / predict_total,
+                     (unsigned long long) predict_hits, (unsigned long long) predict_total);
+    if (report_cache && want_logits)
+        std::fprintf(stderr, "mistral5: expert visits gpu=%llu ram=%llu ssd=%llu cpu=%llu zero-copy=%llu admitted=%llu demoted=%llu\n",
+                     (unsigned long long) stats.gpu_hits, (unsigned long long) stats.host_hits,
+                     (unsigned long long) stats.reads, (unsigned long long) stats.cpu,
+                     (unsigned long long) stats.zero_copy, (unsigned long long) stats.admitted,
+                     (unsigned long long) stats.demoted);
+    if (!profile_output.empty()) {
+        trace_tokens += count;
+        if (trace_tokens >= 32 || want_logits) {
+            write_profile();
+            trace_tokens = 0;
+        }
+    }
+}
+
+void Engine::Impl::load_profile(const std::string & path, std::vector<std::vector<uint64_t>> & profile) {
+    std::ifstream in(path);
+    std::string magic;
+    int layer_count = 0, experts = 0;
+    in >> magic >> layer_count >> experts;
+    // A trunk-only trace is also valid for an MTP run.
+    if (magic != "nemochonk-routing-v1" || layer_count < depth || layer_count > depth + 1 || experts != n_experts)
+        throw std::runtime_error("mistral5: incompatible expert profile " + path);
+    for (int il = 0; il < layer_count; ++il) {
+        const bool has_experts = il >= depth || layers[il].expert_hidden;
+        if (!has_experts) continue;
+        for (int e = 0; e < n_experts; ++e) {
+            uint64_t c;
+            if (!(in >> c)) throw std::runtime_error("mistral5: truncated expert profile " + path);
+            if (il < (int) profile.size()) profile[il][e] = c;
+        }
+    }
+}
+
+void Engine::Impl::write_profile() {
+    // Readers see a complete trace even when a new request is updating it.
+    const std::string tmp = profile_output + ".new";
+    std::ofstream out(tmp, std::ios::trunc);
+    out << "nemochonk-routing-v1 " << layers.size() << ' ' << n_experts << '\n';
+    for (const auto & row : route_counts) {
+        if (row.empty()) continue;
+        for (auto hits : row) out << hits << ' ';
+        out << '\n';
+    }
+    out.close();
+    if (!out) throw std::runtime_error("mistral5: cannot write routing profile " + profile_output);
+    std::filesystem::rename(tmp, profile_output);
+}
+
+// Slot zero holds the pre-check state. Delta writes intermediate prefixes while
+// computing the check. KV entries beyond the committed position are overwritten.
+void Engine::Impl::checkpoint(bool save, int prefix) {
+    auto copy = [&](float * live, float * saved, size_t n) {
+        if (save) queue.memcpy(saved, live, n * sizeof(float));
+        else queue.memcpy(live, saved, n * sizeof(float));
+    };
+    for (auto & l : layers) {
+        if (!l.recurrent) continue;
+        copy(l.history, l.saved_history + prefix * history_len, history_len);
+        copy(l.state, l.saved_state + prefix * state_len, state_len);
+    }
+    copy(next_hidden, prefix ? mtp_hidden + (size_t) (prefix - 1) * width : saved_hidden, width);
+    if (!save) queue.wait_and_throw();
+}
+
+Engine::Impl::Snapshot Engine::Impl::capture() {
+    Snapshot snap;
+    snap.pos = position;
+    if (position == 0) return snap;
+    const size_t recurrent = std::count_if(layers.begin(), layers.end(), [](const auto & l) { return l.recurrent; });
+    snap.state.resize(recurrent * (history_len + state_len));
+    size_t at = 0;
+    for (const auto & l : layers) {
+        if (!l.recurrent) continue;
+        queue.memcpy(snap.state.data() + at, l.history, history_len * sizeof(float));
+        queue.memcpy(snap.state.data() + at + history_len, l.state, state_len * sizeof(float));
+        at += history_len + state_len;
+    }
+    if (use_mtp) {
+        snap.hidden.resize(width);
+        queue.memcpy(snap.hidden.data(), next_hidden, (size_t) width * sizeof(float));
+    }
+    queue.wait_and_throw();
+    return snap;
+}
+
+void Engine::Impl::apply(const Snapshot & snap) {
+    size_t at = 0;
+    for (const auto & l : layers) {
+        if (!l.recurrent) continue;
+        if (snap.pos) {
+            queue.memcpy(l.history, snap.state.data() + at, history_len * sizeof(float));
+            queue.memcpy(l.state, snap.state.data() + at + history_len, state_len * sizeof(float));
+        } else {
+            queue.memset(l.history, 0, history_len * sizeof(float));
+            queue.memset(l.state, 0, state_len * sizeof(float));
+        }
+        at += history_len + state_len;
+    }
+    if (use_mtp) {
+        if (snap.pos) queue.memcpy(next_hidden, snap.hidden.data(), (size_t) width * sizeof(float));
+        else queue.memset(next_hidden, 0, (size_t) width * sizeof(float));
+    }
+    queue.wait_and_throw();
+    position = snap.pos;
+}
+
+void Engine::Impl::invalidate(int pos) {
+    std::erase_if(snapshots, [pos](const auto & entry) { return entry.second.pos > pos; });
+}
+
+void Engine::Impl::check_bounds(const int32_t * tokens, int count, int pos) const {
+    if (!tokens || count <= 0 || pos != position || pos < 0 || count > context - pos)
+        throw std::runtime_error("mistral5: invalid token range or position");
+    for (int i = 0; i < count; ++i)
+        if (tokens[i] < 0 || tokens[i] >= vocab) throw std::runtime_error("mistral5: invalid token ID");
+}
+
+Engine::Engine(sycl::queue & queue, const std::string & model, int context, int chunk)
+    : impl_(std::make_unique<Impl>(queue, model, context, chunk)) {}
+Engine::~Engine() = default;
+
+int Engine::vocab() const { return impl_->vocab; }
+int Engine::chunk() const { return impl_->batch; }
+bool Engine::has_mtp() const { return impl_->use_mtp; }
+
+const std::vector<float> & Engine::forward(const int32_t * tokens, int count, int pos, bool all_logits) {
+    auto & e = *impl_;
+    if (e.check_base.has_value()) throw std::runtime_error("mistral5: commit the pending check first");
+    e.check_bounds(tokens, count, pos);
+    e.invalidate(pos);
+    e.logits.resize((size_t) (all_logits ? count : 1) * e.vocab);
+    try {
+        for (int i = 0; i < count; i += e.batch) {
+            const int n = std::min(e.batch, count - i);
+            e.forward_chunk(tokens + i, n, pos + i, all_logits, all_logits || i + n == count);
+        }
+    } catch (...) {
+        e.position = -1;  // a named snapshot can still recover the sequence
+        throw;
+    }
+    e.position = pos + count;
+    return e.logits;
+}
+
+const std::vector<float> & Engine::verify(const int32_t * tokens, int count, int pos) {
+    auto & e = *impl_;
+    if (e.check_base || count > 8) throw std::runtime_error("mistral5: invalid speculative check");
+    e.check_bounds(tokens, count, pos);
+    std::vector<int32_t> proposed(tokens, tokens + count);
+    Impl::Snapshot base;
+    if (e.use_mtp && count <= fast_check && count <= e.batch) {
+        base.device = true;
+        base.pos = pos;
+        e.checkpoint(true);
+        e.recording = true;
+    } else {
+        base = e.capture();
+    }
+    try {
+        forward(tokens, count, pos, true);
+    } catch (...) {
+        e.recording = false;
+        if (base.device) {
+            e.checkpoint(false);
+            e.position = pos;
+        } else e.apply(base);
+        throw;
+    }
+    e.recording = false;
+    e.check_base.emplace(std::move(base));
+    e.check_tokens = std::move(proposed);
+    return e.logits;
+}
+
+void Engine::commit(int keep) {
+    auto & e = *impl_;
+    if (!e.check_base || keep < 0 || (size_t) keep > e.check_tokens.size())
+        throw std::runtime_error("mistral5: invalid commit length");
+    if (e.check_base->device && (size_t) keep != e.check_tokens.size()) {
+        e.checkpoint(false, keep);
+        e.position = e.check_base->pos + keep;
+    } else if ((size_t) keep != e.check_tokens.size()) {
+        e.apply(*e.check_base);
+        try {
+            for (int i = 0; i < keep; i += e.batch)
+                e.forward_chunk(e.check_tokens.data() + i, std::min(e.batch, keep - i), e.position + i, false, false);
+        } catch (...) {
+            e.apply(*e.check_base);
+            throw;
+        }
+        e.position += keep;
+    }
+    e.check_base.reset();
+    e.check_tokens.clear();
+}
+
+std::vector<int32_t> Engine::draft(int32_t token, int pos, int count) {
+    auto & e = *impl_;
+    if (!e.use_mtp || e.check_base.has_value()) throw std::runtime_error("mistral5: MTP is unavailable");
+    e.check_bounds(&token, 1, pos);
+    e.invalidate(pos);
+    std::vector<int32_t> result;
+    auto & l = e.layers.back();
+    const auto * hidden = e.next_hidden;
+    for (int t = 0; t < count && pos + t < e.context; ++t) {
+        e.mtp_embed(token, hidden);
+        mul(e.queue, l.mtp_proj, e.mtp_input, e.draft_hidden, 1);
+        normalize(e.queue, e.draft_hidden, e.x, l.attn_norm.floats(), nullptr, e.width, 1, e.eps);
+        // The MoE input is the block input's norm: route it before the attention so its uploads overlap that.
+        const bool early = l.pre_exp_norm.data && e.early_route && e.cpu_tokens < 1;
+        if (early) {
+            normalize(e.queue, e.draft_hidden, e.routed, l.pre_exp_norm.floats(), nullptr, e.width, 1, e.eps);
+            e.route_begin(l, 1);
+            if (e.async_route && e.route_job.worker.joinable() && !e.prof.active)
+                e.route_job.start([&e, &l] { return e.route_visit(l, 1, (size_t) e.depth); });
+        }
+        e.attention(l, 1, pos + t);
+        if (l.pre_exp_norm.data && !early)
+            normalize(e.queue, e.draft_hidden, e.routed, l.pre_exp_norm.floats(), nullptr, e.width, 1, e.eps);
+        add(e.queue, e.draft_hidden, e.y, e.width);
+        normalize(e.queue, e.draft_hidden, e.x, l.ffn_norm.floats(), nullptr, e.width, 1, e.eps);
+        if (!l.pre_exp_norm.data) e.queue.memcpy(e.routed, e.x, (size_t) e.width * sizeof(float));
+        e.feed_forward(l, 1, e.depth);
+        add(e.queue, e.draft_hidden, e.y, e.width);
+        normalize(e.queue, e.draft_hidden, e.draft_hidden, l.mtp_final.floats(), nullptr, e.width, 1, e.eps);
+        token = e.draft_token(e.draft_hidden);
+        result.push_back(token);
+        hidden = e.draft_hidden;
+    }
+    return result;
+}
+
+void Engine::save(int id, int pos) {
+    auto & e = *impl_;
+    if (pos < 0 || pos != e.position || e.check_base.has_value()) throw std::runtime_error("mistral5: cannot save this position");
+    e.snapshots.insert_or_assign(id, e.capture());
+}
+
+int Engine::restore(int id) {
+    auto & e = *impl_;
+    const auto it = e.snapshots.find(id);
+    if (it == e.snapshots.end()) return -1;
+    e.apply(it->second);
+    e.check_base.reset();
+    e.check_tokens.clear();
+    return e.position;
+}
+
+void Engine::drop(int id) { impl_->snapshots.erase(id); }
+
+}  // namespace ink::mistral5

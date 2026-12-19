@@ -1,0 +1,100 @@
+#pragma once
+
+#include "gguf_file.h"
+
+#include <sycl/sycl.hpp>
+
+#include <chrono>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <functional>
+#include <span>
+#include <vector>
+
+namespace ink::mistral5 {
+
+struct ExpertTensor {
+    const GgufFile * file = nullptr;
+    const GgufTensor * tensor = nullptr;
+};
+
+// Device pointers (an expert on the GPU) or pinned host pointers (read by the GPU over PCIe, zero-copy).
+struct ExpertWeights {
+    const uint8_t * up;
+    const uint8_t * down;
+    uint32_t up_type;
+    uint32_t down_type;
+};
+
+struct ExpertTask {
+    int id, start, count;
+};
+
+struct ExpertStats {
+    uint64_t gpu_hits = 0, host_hits = 0, reads = 0, cpu = 0, zero_copy = 0, admitted = 0;
+    double get_ms = 0, cpu_wait_ms = 0, read_wait_ms = 0, sync_ms = 0;
+    uint64_t syncs = 0, demoted = 0;  // host time fetching weights (SSD waits, copies, uploads) and waiting for CPU experts
+};
+
+struct ExpertPolicy {
+    bool zero_copy = false;  // run experts that are not hot from pinned RAM instead of uploading them (measured slower)
+    unsigned admit_hits = 3;
+    unsigned release_hits = 0;  // > 0: a GPU expert this hot frees its RAM slot (copied back if evicted)  // decayed routing count above which an expert is uploaded to the GPU cache
+    bool cpu_mxfp4 = true;  // hybrid only
+};
+
+// Shared by all layers of one engine. Only the inference thread touches cache ownership.
+class ExpertReaders {
+public:
+    ExpertReaders(int threads, bool gpu_pack, ExpertPolicy policy = {});
+    ~ExpertReaders();
+    // The caller waited for the whole queue: every host slot the GPU read so far may be reused.
+    void drained();
+    // Uploads on a second queue (nullptr: the cache's queue). The caller orders the kernels that read them after it.
+    void copy_queue(sycl::queue * queue);
+    // Diagnostics: collect the upload events (nullptr: off).
+    void trace_uploads(std::vector<sycl::event> * events);
+    std::chrono::steady_clock::time_point first_upload() const;
+private:
+    friend class ExpertCache;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Each layer owns a fixed share of the GPU and host budgets. Expert precision is selected at load time; moving a
+// weight between tiers leaves its precision unchanged. The host tier is pinned and inclusive: an expert read from
+// the SSD lands in RAM first, so dropping it from the GPU needs no copy back.
+class ExpertCache {
+public:
+    ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
+                std::span<const uint64_t> profile, int hot_count, bool mixed, ExpertTensor cold_up = {},
+                ExpertTensor cold_down = {});
+    ~ExpertCache();
+
+    // IDs are distinct and delivered in input order, even if reads complete out of order.
+    void visit(ExpertReaders & readers, std::span<const ExpertTask> tasks, int tokens, bool protect,
+               const float * host_input, const int32_t * input_rows, const int32_t * output_rows,
+               float * host_output, float * device_output, ExpertStats & stats,
+               const std::function<void(const ExpertTask &, ExpertWeights)> & run,
+               int cpu_max = 0, std::vector<std::pair<size_t, ExpertWeights>> * cpu_claims = nullptr);
+    // With cpu_max > 0, visit hands up to cpu_max RAM-resident (not GPU) tasks to the caller instead of running them:
+    // (task index, pinned host weights), the coldest first. They stay pinned in RAM until release_cpu.
+    void release_cpu(std::span<const int> experts);
+    void prefetch(std::span<const int32_t> experts);
+    // GPU slots of the smallest pool: a visit with at most this many experts keeps them all resident until it returns.
+    int gpu_slots() const;
+    // Fill the free RAM slots from the SSD (most routed experts first); returns the bytes read.
+    size_t preload(ExpertReaders & readers);
+    size_t device_bytes() const;
+    size_t host_bytes() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+void quantize_mxfp4_q2(const uint8_t * source, uint8_t * target, size_t elements);
+
+}
