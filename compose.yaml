@@ -6,6 +6,7 @@ services:
       context: .
       args:
         INK_AOT_TARGETS: '${INK_AOT_TARGETS:-bmg_g21}'
+        INK_LINK_JOBS: '${INK_LINK_JOBS:-}'
 
     develop:
       watch:
