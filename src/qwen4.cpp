@@ -1,3 +1,4 @@
+#include "weight_ops.h"
 // Qwen4-35B-A3B: model loading and a straightforward engine (correctness first). docs/qwen4.md.
 #include "qwen4.h"
 #include "qwen4_cpu.h"
@@ -127,18 +128,22 @@ size_t row_bytes_of(uint32_t type, int64_t ne0) {
 
 // y[r] = alpha * w_r . x for r < rows (w rows of `cols` values in format T); with eid, rows of expert eid[r / rows_e]
 // (row r % rows_e) and x of that slot (x + slot * xs)
-template <uint32_t T>
+template <uint32_t T, bool Batch = false>
 void k_mv(sycl::queue & q, const uint8_t * w, size_t rb, int cols, int rows, const float * x, float * y, float alpha,
-          const int32_t * eid = nullptr, int rows_e = 0, size_t xs = 0, size_t estride = 0, const uint8_t * const * ebase = nullptr) {
+          const int32_t * eid = nullptr, int rows_e = 0, size_t xs = 0, size_t estride = 0, const uint8_t * const * ebase = nullptr,
+          int batch = 1, const int32_t * input_rows = nullptr, const int32_t * output_rows = nullptr) {
     constexpr q::BlockShape bs = q::shape(T);
-    const size_t groups = ((size_t) rows + WG / SG - 1) / (WG / SG);
+    const size_t groups = ((size_t) rows * (Batch ? batch : 1) + WG / SG - 1) / (WG / SG);
     q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
-        const int r = (int) (it.get_group(0) * (WG / SG) + sg.get_group_id()[0]);
-        if (r >= rows) return;
+        const int i = (int) (it.get_group(0) * (WG / SG) + sg.get_group_id()[0]);
+        if (i >= rows * (Batch ? batch : 1)) return;
+        const int n = Batch ? i / rows : 0;
+        const int r = Batch ? i % rows : i;
         const int lane = (int) sg.get_local_id()[0];
         const uint8_t * row;
         const float * xr = x;
+        if constexpr (Batch) xr += (size_t) (input_rows ? input_rows[n] : n) * cols;
         if (ebase) {
             const int slot = r / rows_e;
             row = ebase[slot] + (size_t) (r % rows_e) * rb;
@@ -194,7 +199,10 @@ void k_mv(sycl::queue & q, const uint8_t * w, size_t rb, int cols, int rows, con
             }
         }
         acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-        if (lane == 0) y[r] = alpha * acc;
+        if (lane == 0) {
+            if constexpr (Batch) y[(size_t) (output_rows ? output_rows[n] : n) * rows + r] = alpha * acc;
+            else y[r] = alpha * acc;
+        }
     });
 }
 
@@ -345,6 +353,11 @@ void quant_x(sycl::queue & q, const float * x, int n, const Q8 & o) {
             xs[b] = sum;
         }
     });
+}
+
+// element i of the PLE conv kernel (F32, F16 or BF16: some community GGUFs keep it in BF16)
+inline float ple_conv_w(const uint8_t * p, uint32_t type, size_t i) {
+    return type == q::F16 ? q::f16(p + 2 * i) : type == q::BF16 ? q::bf16(p + 2 * i) : ((const float *) p)[i];
 }
 
 // codebooks in local memory
@@ -1466,6 +1479,332 @@ struct StepTimer {
     }
 };
 }  // namespace
+
+}  // namespace ink::qwen4
+
+void ink::packed_matvec(sycl::queue & q, uint32_t type, const uint8_t * w, size_t stride, int cols, int rows,
+                        const float * x, float * y, int count, const int32_t * input_rows, const int32_t * output_rows) {
+    auto launch = [&](auto tag) {
+        qwen4::k_mv<decltype(tag)::value, true>(q, w, stride, cols, rows, x, y, 1.0f, nullptr, 0, 0, 0, nullptr,
+                                        count, input_rows, output_rows);
+    };
+    switch (type) {
+        case q::MXFP4: launch(std::integral_constant<uint32_t, q::MXFP4>{}); break;
+        case q::IQ2_S: launch(std::integral_constant<uint32_t, q::IQ2_S>{}); break;
+        case q::IQ2_XS: launch(std::integral_constant<uint32_t, q::IQ2_XS>{}); break;
+        case q::IQ2_XXS: launch(std::integral_constant<uint32_t, q::IQ2_XXS>{}); break;
+        case q::Q2_0: launch(std::integral_constant<uint32_t, q::Q2_0>{}); break;
+        case q::Q2_K: launch(std::integral_constant<uint32_t, q::Q2_K>{}); break;
+        default: qwen4::dispatch(type, launch); break;
+    }
+}
+
+void ink::packed_matvec_slots(sycl::queue & q, uint32_t type, const uint8_t * const * bases, size_t stride, int cols,
+                              int rows_e, int slots, const float * x, size_t x_stride, float * y) {
+    auto launch = [&](auto tag) {
+        qwen4::k_mv<decltype(tag)::value, false>(q, nullptr, stride, cols, rows_e * slots, x, y, 1.0f, nullptr, rows_e,
+                                                 x_stride, 0, bases);
+    };
+    switch (type) {
+        case q::MXFP4: launch(std::integral_constant<uint32_t, q::MXFP4>{}); break;
+        case q::IQ2_S: launch(std::integral_constant<uint32_t, q::IQ2_S>{}); break;
+        case q::IQ2_XS: launch(std::integral_constant<uint32_t, q::IQ2_XS>{}); break;
+        case q::IQ2_XXS: launch(std::integral_constant<uint32_t, q::IQ2_XXS>{}); break;
+        case q::Q2_0: launch(std::integral_constant<uint32_t, q::Q2_0>{}); break;
+        case q::Q2_K: launch(std::integral_constant<uint32_t, q::Q2_K>{}); break;
+        default: qwen4::dispatch(type, launch); break;
+    }
+}
+
+namespace ink {
+namespace {
+// int8 activations of a whole chunk for the XMX path (grows; one engine queue a process)
+struct ChunkQ8 {
+    qwen4::Q8 q8{};
+    size_t cap = 0;
+} g_chunk_q8;
+std::mutex g_chunk_mu;
+const qwen4::Q8 & chunk_q8(sycl::queue & q, size_t n) {
+    std::lock_guard<std::mutex> lk(g_chunk_mu);
+    auto & c = g_chunk_q8;
+    if (n > c.cap) {
+        q.wait_and_throw();
+        for (void * p : {(void *) c.q8.q, (void *) c.q8.d, (void *) c.q8.s})
+            if (p) sycl::free(p, q);
+        c.cap = std::max(n, (size_t) 1 << 20);
+        c.q8.q = sycl::malloc_device<int8_t>(c.cap, q);
+        c.q8.d = sycl::malloc_device<float>(c.cap / 32, q);
+        c.q8.s = sycl::malloc_device<float>(c.cap / 32, q);
+        if (!c.q8.q || !c.q8.d || !c.q8.s) throw std::runtime_error("q8r: chunk scratch allocation failed");
+    }
+    return c.q8;
+}
+int xmm_min() {
+    static const int v = getenv("ARCANGEL_Q8R_XMM_MIN") ? atoi(getenv("ARCANGEL_Q8R_XMM_MIN")) : 8;
+    return v;
+}
+// Y[t] = W . X[t] for count tokens through int8 XMX; X already quantized
+void q8r_xmm(sycl::queue & q, const uint8_t * w, const uint8_t * scales, int cols, int rows, const qwen4::Q8 & x8, float * y,
+             int count) {
+    qwen4::XArgs a;
+    a.w = w;
+    a.wa = scales;
+    a.rb = (size_t) cols;
+    a.arb = (size_t) cols / 32 * 2;
+    a.cols = cols;
+    a.rows = rows;
+    a.ntok = count;
+    a.y = y;
+    a.ldy = (size_t) rows;
+    qwen4::k_xmm8<q::Q8_0R>(q, a, (count + qwen4::XT - 1) / qwen4::XT, x8);
+}
+}  // namespace
+}  // namespace ink
+
+void ink::q8r_multi(sycl::queue & q, const Q8RSegment * segments, int n, int cols, const float * x, int count) {
+    if (cols > 16384 || cols % 32 || n < 1 || n > 8) throw std::runtime_error("q8r_multi: unsupported shape");
+    struct Segs {
+        Q8RSegment s[8];
+        int start[9];
+    } g{};
+    int total = 0;
+    for (int i = 0; i < n; ++i) {
+        g.s[i] = segments[i];
+        g.start[i] = total;
+        total += segments[i].rows;
+    }
+    for (int i = n; i <= 8; ++i) g.start[i] = total;
+    if (count >= xmm_min() && cols % qwen4::XK == 0) {
+        const qwen4::Q8 & big = chunk_q8(q, (size_t) count * cols);
+        qwen4::quant_x(q, x, count * cols, big);
+        for (int i = 0; i < n; ++i) q8r_xmm(q, segments[i].w, segments[i].scales, cols, segments[i].rows, big, segments[i].y, count);
+        return;
+    }
+    // Small batches (MTP checks): each weight block read once for up to 8 tokens; per token the decode arithmetic.
+    const qwen4::Q8 & xq8 = count == 1 ? qwen4::qscratch(q).q8 : chunk_q8(q, (size_t) count * cols);
+    qwen4::quant_x(q, x, count * cols, xq8);
+    const int8_t * xq = xq8.q;
+    const float * xd = xq8.d;
+    const size_t groups = ((size_t) total + WG / SG - 1) / (WG / SG);
+    const size_t arb = (size_t) cols / 32 * 2;
+    const int nb = cols / 32;
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        constexpr int NT = 8;
+        const auto sg = it.get_sub_group();
+        const int r = (int) (it.get_group(0) * (WG / SG) + sg.get_group_id()[0]);
+        if (r >= total) return;
+        int k = 0;
+        while (r >= g.start[k + 1]) ++k;
+        const Q8RSegment & seg = g.s[k];
+        const int row = r - g.start[k];
+        const int lane = (int) sg.get_local_id()[0];
+        const uint8_t * wp = seg.w + (size_t) row * cols;
+        const uint8_t * sp = seg.scales + (size_t) row * arb;
+        for (int t0 = 0; t0 < count; t0 += NT) {
+            const int nt = sycl::min(NT, count - t0);
+            float acc[NT];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) acc[j] = 0.0f;
+            for (int ib = lane; ib < nb; ib += SG) {
+                const sycl::int4 * wv = (const sycl::int4 *) (wp + 32 * (size_t) ib);
+                const sycl::int4 w0 = wv[0], w1 = wv[1];
+                const float ws = h2f_bits(*(const uint16_t *) (sp + 2 * ib));
+#pragma unroll
+                for (int j = 0; j < NT; ++j)
+                    if (j < nt) {
+                        const size_t xb = (size_t) (t0 + j) * nb + ib;
+                        const sycl::int4 * xv = (const sycl::int4 *) (xq + 32 * xb);
+                        const sycl::int4 x0 = xv[0], x1 = xv[1];
+                        int32_t is = 0;
+                        for (int i = 0; i < 4; ++i) is = dp4a(w0[i], x0[i], is);
+                        for (int i = 0; i < 4; ++i) is = dp4a(w1[i], x1[i], is);
+                        acc[j] += ws * xd[xb] * (float) is;
+                    }
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+                if (j < nt) {
+                    const float a = sycl::reduce_over_group(sg, acc[j], sycl::plus<float>());
+                    if (lane == 0) seg.y[(size_t) (t0 + j) * seg.rows + row] = a;
+                }
+        }
+    });
+}
+
+void ink::q8r_matvec(sycl::queue & q, const uint8_t * w, const uint8_t * scales, int cols, int rows, const float * x,
+                     float * y, int count) {
+    if (cols > 16384 || cols % 32) throw std::runtime_error("q8r_matvec: unsupported width");
+    if (count >= xmm_min() && cols % qwen4::XK == 0) {
+        const qwen4::Q8 & big = chunk_q8(q, (size_t) count * cols);
+        qwen4::quant_x(q, x, count * cols, big);
+        q8r_xmm(q, w, scales, cols, rows, big, y, count);
+        return;
+    }
+    if (count > 1) {
+        const Q8RSegment seg{w, scales, rows, y};
+        q8r_multi(q, &seg, 1, cols, x, count);
+        return;
+    }
+    const qwen4::Q8 & xq = qwen4::qscratch(q).q8;
+    qwen4::Wt wt;
+    wt.type = q::Q8_0;
+    wt.ktype = q::Q8_0R;
+    wt.p = w;
+    wt.row_bytes = (size_t) cols;
+    wt.aux = scales;
+    wt.arb = (size_t) cols / 32 * 2;
+    for (int t = 0; t < count; ++t) {
+        qwen4::quant_x(q, x + (size_t) t * cols, cols, xq);
+        qwen4::k_mvq<q::Q8_0R>(q, wt, cols, rows, xq, y + (size_t) t * rows, 1.0f);
+    }
+}
+
+namespace ink {
+namespace {
+// Matrices of one repacked format (Q8_0R or IQ4_XSR) over the same count (<= 8) input rows in one launch, the
+// activation rounding (quant_x's, int8 per 32) done by every work-group into local memory: no separate quantize
+// kernel. Work-groups loop over rows, so a big matrix requantizes x a bounded number of times.
+template <uint32_t T>
+void seg_fused(sycl::queue & q, const DenseSegment * segments, int n, int cols, const float * x, int count) {
+    struct Segs {
+        DenseSegment s[8];
+        int start[9];
+    } g{};
+    int total = 0;
+    for (int i = 0; i < n; ++i) {
+        g.s[i] = segments[i];
+        g.start[i] = total;
+        total += segments[i].rows;
+    }
+    for (int i = n; i <= 8; ++i) g.start[i] = total;
+    constexpr int WG = qwen4::WG, SG = qwen4::SG, RPG = WG / SG;
+    static const size_t cap = getenv("ARCANGEL_DENSE_GROUPS") ? atoi(getenv("ARCANGEL_DENSE_GROUPS")) : 64;
+    const size_t groups = std::min<size_t>(((size_t) total + RPG - 1) / RPG, cap);
+    const int nb = cols / 32;
+    const size_t rb = T == q::Q8_0R ? (size_t) cols : (size_t) cols / 2;
+    const size_t arb = T == q::Q8_0R ? (size_t) nb * 2 : (size_t) cols / 256 * 8;
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<sycl::int4, 1> sq((size_t) count * cols / 16, cgh);
+        sycl::local_accessor<float, 1> sd((size_t) count * nb, cgh);
+        sycl::local_accessor<uint16_t, 1> tab(256, cgh);  // IQ4_XSR: a byte's two nibbles -> their two int8 values
+        cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto sg = it.get_sub_group();
+            const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+            int8_t * xq = (int8_t *) &sq[0];
+            if constexpr (T == qwen4::IQ4_XSR) {
+                for (int i = (int) it.get_local_id(0); i < 256; i += WG)
+                    tab[i] = (uint16_t) ((uint8_t) tables::kvalues_iq4nl[i & 15] | ((uint16_t) (uint8_t) tables::kvalues_iq4nl[i >> 4] << 8));
+            }
+            for (int bt = sgid; bt < count * nb; bt += RPG) {
+                const float v0 = x[32 * (size_t) bt + 2 * lane], v1 = x[32 * (size_t) bt + 2 * lane + 1];
+                const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+                const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+                xq[32 * bt + 2 * lane] = (int8_t) sycl::round(v0 * id);
+                xq[32 * bt + 2 * lane + 1] = (int8_t) sycl::round(v1 * id);
+                if (lane == 0) sd[bt] = d;
+            }
+            sycl::group_barrier(it.get_group());
+            const qwen4::Cb cb{nullptr, nullptr};
+            for (int r = (int) it.get_group(0) * RPG + sgid; r < total; r += (int) groups * RPG) {
+                int k = 0;
+                while (r >= g.start[k + 1]) ++k;
+                const DenseSegment & seg = g.s[k];
+                const int row = r - g.start[k];
+                const RowRef rr{seg.w + (size_t) row * rb, seg.a + (size_t) row * arb, nullptr};
+                float acc[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+                for (int ib = lane; ib < nb; ib += SG) {
+                    qwen4::BlkW b;
+                    if constexpr (T == qwen4::IQ4_XSR) {
+                        const sycl::uint4 qw = *(const sycl::uint4 *) (rr.p + 16 * ib);
+                        const uint8_t * mt = rr.a + 8 * (ib / 8);
+                        const int c = ib % 8;
+                        const uint32_t sh = *(const uint16_t *) (mt + 2);
+                        const int ls = ((mt[4 + c / 2] >> (4 * (c % 2))) & 0xF) | (((sh >> (2 * c)) & 3) << 4);
+                        for (int m = 0; m < 4; ++m) {
+                            const uint32_t w = qw[m];
+                            const uint32_t t0 = tab[w & 0xFF], t1 = tab[(w >> 8) & 0xFF], t2 = tab[(w >> 16) & 0xFF], t3 = tab[w >> 24];
+                            b.w[m] = (int32_t) ((t0 & 0xFF) | ((t1 & 0xFF) << 8) | ((t2 & 0xFF) << 16) | ((t3 & 0xFF) << 24));
+                            b.w[4 + m] = (int32_t) ((t0 >> 8) | (t1 & 0xFF00) | ((t2 & 0xFF00) << 8) | ((t3 & 0xFF00) << 16));
+                        }
+                        b.s0 = b.s1 = h2f_bits(*(const uint16_t *) mt) * (float) (ls - 32);
+                    } else {
+                        b = qwen4::load_blk<T>(rr, ib, cb);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        if (j < count) {
+                            const int xb = j * nb + ib;
+                            const sycl::int4 x0 = sq[2 * xb], x1 = sq[2 * xb + 1];
+                            int32_t i0 = 0, i1 = 0;
+                            for (int m = 0; m < 4; ++m) i0 = dp4a(b.w[m], x0[m], i0);
+                            for (int m = 0; m < 4; ++m) i1 = dp4a(b.w[4 + m], x1[m], i1);
+                            acc[j] += sd[xb] * (b.s0 * (float) i0 + b.s1 * (float) i1);
+                        }
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (j < count) {
+                        const float a = sycl::reduce_over_group(sg, acc[j], sycl::plus<float>());
+                        if (lane == 0) seg.y[(size_t) j * seg.rows + row] = a;
+                    }
+            }
+        });
+    });
+}
+}  // namespace
+}  // namespace ink
+
+bool ink::dense_fused(int cols, int count) {
+    static const bool off = getenv("ARCANGEL_DENSE_FUSED") && atoi(getenv("ARCANGEL_DENSE_FUSED")) == 0;
+    return !off && count >= 1 && count <= 8 && count < xmm_min() && cols % 32 == 0 &&
+           (size_t) count * cols <= 32768;
+}
+
+void ink::dense_multi(sycl::queue & q, uint32_t type, const DenseSegment * segments, int n, int cols, const float * x,
+                      int count) {
+    if (n < 1 || n > 8 || !dense_fused(cols, count)) throw std::runtime_error("dense_multi: unsupported shape");
+    if (type == q::Q8_0R) seg_fused<q::Q8_0R>(q, segments, n, cols, x, count);
+    else if (type == qwen4::IQ4_XSR) seg_fused<qwen4::IQ4_XSR>(q, segments, n, cols, x, count);
+    else throw std::runtime_error("dense_multi: unsupported format");
+}
+
+void ink::iq4r_matvec(sycl::queue & q, const uint8_t * nibbles, const uint8_t * meta, int cols, int rows, const float * x,
+                      float * y, int count) {
+    static_assert(ink::iq4r_type == qwen4::IQ4_XSR);
+    if (cols > 16384 || cols % 256) throw std::runtime_error("iq4r_matvec: unsupported width");
+    if (count >= xmm_min() && cols % qwen4::XK == 0) {
+        const qwen4::Q8 & big = chunk_q8(q, (size_t) count * cols);
+        qwen4::quant_x(q, x, count * cols, big);
+        qwen4::XArgs a;
+        a.w = nibbles;
+        a.wa = meta;
+        a.rb = (size_t) cols / 2;
+        a.arb = (size_t) cols / 256 * 8;
+        a.cols = cols;
+        a.rows = rows;
+        a.ntok = count;
+        a.y = y;
+        a.ldy = (size_t) rows;
+        qwen4::k_xmm8<qwen4::IQ4_XSR>(q, a, (count + qwen4::XT - 1) / qwen4::XT, big);
+        return;
+    }
+    const qwen4::Q8 & xq = qwen4::qscratch(q).q8;
+    qwen4::Wt wt;
+    wt.type = q::IQ4_XS;
+    wt.ktype = qwen4::IQ4_XSR;
+    wt.p = nibbles;
+    wt.row_bytes = (size_t) cols / 2;
+    wt.aux = meta;
+    wt.arb = (size_t) cols / 256 * 8;
+    for (int t = 0; t < count; ++t) {
+        qwen4::quant_x(q, x + (size_t) t * cols, cols, xq);
+        qwen4::k_mvq<qwen4::IQ4_XSR>(q, wt, cols, rows, xq, y + (size_t) t * rows, 1.0f);
+    }
+}
+
+namespace ink::qwen4 {
 
 // ---------------------------------------------------------------------------------------------------------------
 // model
@@ -2648,7 +2987,7 @@ void Engine::ple(const float * res_in, float * res, int pos) {
         const int c = (int) i[0];
         float s = 0.0f;
         for (int k = 0; k < K; ++k) {
-            const float w = wt == q::F16 ? q::f16(wp + 2 * (k + K * c)) : ((const float *) wp)[k + K * c];
+            const float w = ple_conv_w(wp, wt, k + K * c);
             const int back = (K - 1 - k) * dil;  // tokens back
             const float x = back == 0 ? nrm[c] : hs[(size_t) (hist - back) * HD + c];
             s += w * x;
@@ -3635,6 +3974,19 @@ void Engine::save(int id) {
     }
     q_.memcpy(sn.ple.data(), ple_hist_, np * sizeof(float));
     if (pending_h_) q_.memcpy(sn.pending.data(), pending_h_, HD * sizeof(float));
+    // the incomplete block's raw indexer keys, from the ring (restore() puts them back: a block completed after a
+    // restore pools the right keys even when the ring has moved on since)
+    const int P = h.idx_pool, ID = h.idx_dim, p = (int) toks_.size();
+    int na = 0;
+    for (float * kr : kraw_) na += kr != nullptr;
+    sn.ktail.resize((size_t) na * P * ID);
+    int a = 0;
+    for (float * kr : kraw_) {
+        if (!kr) continue;
+        for (int t = p - p % P; t < p; ++t)
+            q_.memcpy(sn.ktail.data() + ((size_t) a * P + (t % P)) * ID, kr + (size_t) (t % kring_) * ID, ID * sizeof(float));
+        ++a;
+    }
     q_.wait();
     sn.toks = toks_;
 }
@@ -3655,6 +4007,16 @@ int Engine::restore(int id) {
     }
     q_.memcpy(ple_hist_, sn.ple.data(), np * sizeof(float));
     if (pending_h_) q_.memcpy(pending_h_, sn.pending.data(), HD * sizeof(float));
+    // the incomplete block's raw indexer keys back into the ring (save() kept them)
+    const int P = h.idx_pool, ID = h.idx_dim, p = (int) sn.toks.size();
+    size_t a = 0;
+    for (size_t il = 0; il < kraw_.size(); ++il) {
+        if (!kraw_[il]) continue;
+        if (!sn.ktail.empty())
+            for (int t = p - p % P; t < p; ++t)
+                q_.memcpy(kraw_[il] + (size_t) (t % kring_) * ID, sn.ktail.data() + (a * P + (t % P)) * ID, ID * sizeof(float));
+        ++a;
+    }
     q_.wait();
     toks_ = sn.toks;
     catch_n_ = 0;
@@ -3827,7 +4189,7 @@ void Engine::ple_b(int T, int pos0, float * res) {
     q_.parallel_for(sycl::range<1>(HD), [=](sycl::id<1> i) {
         const int c = (int) i[0];
         float w[8];
-        for (int k = 0; k < K; ++k) w[k] = wt == q::F16 ? q::f16(wp + 2 * (k + K * c)) : ((const float *) wp)[k + K * c];
+        for (int k = 0; k < K; ++k) w[k] = ple_conv_w(wp, wt, k + K * c);
         for (int t = 0; t < T; ++t) {
             float s = 0.0f;
             for (int k = 0; k < K; ++k) {
@@ -7685,8 +8047,7 @@ void k_fple(sycl::queue & q, int T, const float * key, const float * val, float 
             for (int k = 0; k < 8; ++k)
                 for (int j = 0; j < K; ++j) {
                     const int c = e0 + k;
-                    w[k][j] = cwt == q::F16 ? (float) sycl::bit_cast<sycl::half>(*(const uint16_t *) (cw + 2 * (j + K * c)))
-                                            : ((const float *) cw)[j + K * c];
+                    w[k][j] = ple_conv_w(cw, cwt, j + K * c);
                 }
             for (int t = 0; t < T; ++t) {
                 float kv[8], qv[8], g[8];
@@ -7831,6 +8192,14 @@ void Engine::fused_alloc() {
         for (int il = 0; il < nld_ && cpu_ok; ++il)
             cpu_ok = m_.layers[il].gate_exps.ktype == m_.layers[il].up_exps.ktype &&
                      CpuMoe::supports(m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype);
+        // the IQ formats (UD-Q2_K_XL, UD-Q3_K_XL) only with Q4_CPU_IQ=1: on a B580 + 6-core Ryzen 5 5600X (Q2, 96k, ~115
+        // slots) the CPU path decoded 2-7% slower without drafting (new code 82 vs 85 tok/s, short answer 71 vs 78) and
+        // about even with copy + MTP drafting; a CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k: +4%)
+        bool iq = false;
+        for (int il = 0; il < nld_; ++il)
+            for (uint32_t t : {m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype}) iq |= t == IQ3_XXSR || t == IQ3_SR || t == IQ4_XSR;
+        const bool iq_off = cpu_ok && iq && !getenv("Q4_CPU_IQ");
+        if (iq_off) cpu_ok = false;
         if (cpu_ok) {
             cpu_ = std::make_shared<CpuMoe>(tp_.cpu_threads);
             cpuj_host_ = sycl::malloc_host<int32_t>(CPUJ_INTS + 16, q_);
@@ -7854,6 +8223,8 @@ void Engine::fused_alloc() {
             std::string why;
             if (getenv("Q4_NO_CPU")) {
                 why = "Q4_NO_CPU is set";
+            } else if (iq_off) {
+                why = "IQ expert formats, off by default (Q4_CPU_IQ=1 computes them on the CPU, which may help with many cores)";
             } else if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
                 why = "this CPU lacks AVX2 / FMA / F16C";
             } else {

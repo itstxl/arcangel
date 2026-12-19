@@ -100,6 +100,7 @@ COPY <<EOF /etc/ld.so.conf.d/onemkl.conf
 EOF
 COPY --link --from=build /assets/tokenizer.json /assets/chat_template.jinja /assets/chat_template.sha256 server/
 COPY server/inkling_server.py server/
+COPY profiles/nano-q4.routes profiles/
 
 RUN echo /opt/arcangel/lib > /etc/ld.so.conf.d/oneapi.conf && ldconfig
 ENV PYTHONDONTWRITEBYTECODE=1

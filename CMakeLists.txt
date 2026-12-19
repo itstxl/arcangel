@@ -141,6 +141,17 @@ if(INK_LLAMA_TESTS)
   set_target_properties(gguf-retype PROPERTIES BUILD_RPATH ${INK_LLAMA_LIBDIR})
 endif()
 
+target_sources(inkcore PRIVATE src/mistral5.cpp src/mistral5_experts.cpp src/mistral5_cpu.cpp src/mistral5_kernels.cpp)
+# io_uring queues the two matrices of a cold expert together when the kernel permits it.
+# A direct pread path is also available, including in containers that block io_uring.
+find_path(INK_URING_INCLUDE liburing.h)
+find_library(INK_URING_LIBRARY uring)
+if(INK_URING_INCLUDE AND INK_URING_LIBRARY)
+  set_property(SOURCE src/gguf_file.cpp APPEND PROPERTY COMPILE_DEFINITIONS INK_IO_URING)
+  set_property(SOURCE src/gguf_file.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${INK_URING_INCLUDE})
+  target_link_libraries(inkcore PRIVATE ${INK_URING_LIBRARY})
+endif()
+
 add_executable(bench-qwen4 tools/bench_qwen4.cpp)
 target_link_libraries(bench-qwen4 PRIVATE inkcore)
 
@@ -174,6 +185,12 @@ target_link_libraries(bench-spec PRIVATE inkcore)
 
 add_executable(bench-cpu-experts tests/bench_cpu_experts.cpp)
 target_link_libraries(bench-cpu-experts PRIVATE inkcore)
+add_executable(test-mistral5-cpu tests/test_mistral5_cpu.cpp)
+target_link_libraries(test-mistral5-cpu PRIVATE inkcore)
+add_executable(bench-dense tests/bench_dense.cpp)
+target_link_libraries(bench-dense PRIVATE inkcore)
+add_executable(bench-mistral5-cpu tests/bench_mistral5_cpu.cpp)
+target_link_libraries(bench-mistral5-cpu PRIVATE inkcore)
 add_executable(test-cpu-experts tests/test_cpu_experts.cpp)
 target_link_libraries(test-cpu-experts PRIVATE inkcore)
 

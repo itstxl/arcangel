@@ -86,6 +86,13 @@ The device-managed cache works from 16 slots (misses beyond the free slots read 
 UD-Q4_K_XL formats: experts Q4_K / Q5_K (gate, up), Q5_K / Q6_K (down), read raw from pinned memory; dense Q8_0
 (Q8_0R), shared expert Q8_0, MTP block Q5_K, head Q6_K (Q6_KP).
 
+Cache misses on the CPU: with K-quant experts (UD-Q4_K_XL) the CPU computes the experts a token misses in the card's
+cache (`Q4_NO_CPU=1` turns it off). With IQ experts (UD-Q2_K_XL's IQ3_XXS / IQ4_XS, UD-Q3_K_XL's IQ3_S / IQ4_XS) the
+GPU reads them from system RAM over PCIe unless `Q4_CPU_IQ=1`. On a B580 with a 6-core Ryzen 5 5600X (Q2 at 96k,
+~115 of 256 experts cached) the CPU path was 2-7% slower without drafting (new code 82 vs 85 tok/s, short answer 71
+vs 78) and about even with copy + MTP drafting. A CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k:
++4%). The start-up log (at the first request) says which path a model takes.
+
 ## Status (2026-12-05, overnight work)
 
 Engine (`src/qwen4.{h,cpp}`, separate from the Inkling engines; Inkling unchanged: test-forward MATCH, 84.5 tok/s):
