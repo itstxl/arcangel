@@ -152,22 +152,44 @@ each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt re
 </details>
 
 
-### Mistral 5 Nano
+### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="" width="24" height="24"> Mistral 5 Nano
 
 **by Mistral AI** · `./install.sh --model mistral5` · API model `mistral-5-nano`
 
-The 95B-parameter text preview activates about 7B parameters per token. ArcAngel caches experts in GPU and system memory and reads the rest from SSD. B570 and B580 offer IQ2_XXS for speed or Hybrid 179 for quality. Hybrid 179 keeps the 179 most frequently routed experts per layer at Q4 precision, uses IQ2_XXS for the rest and enables CPU offload by default.
+A 95B-parameter mixture of experts (512 experts, 10 per token, ~7B active) with hybrid attention (Gated DeltaProduct
++ sparse attention); text preview. ArcAngel caches experts on the card and in system RAM and reads the rest from SSD,
+with the CPU computing some of the misses; ~50 tok/s decoding and ~210 tok/s prompt reading on a B580 (IQ2_XXS).
 
-**Arc B580 (12 GB) with 31 GiB of system RAM** · Measured in tokens per second.
+<details>
+<summary><b>Performance and recipes</b></summary>
 
-| Recipe | Model files | Prefill (1,024 tokens) | Fresh decode | Warm decode |
-| --- | ---: | ---: | ---: | ---: |
-| IQ2_XXS (`--setup nano-xxs`) | 27.0 GiB | 211 | 44.9 | 50.3 |
-| Hybrid 179 (`--setup nano-hybrid`) | 76.7 GiB | 120.7 | 16.8 | — |
+Arc B580 (12 GB), 31 GiB of system RAM. IQ2_XXS for speed; Hybrid 179 for quality: the 179 most-routed experts per
+layer at Q4 and IQ2_XXS for the rest, with CPU offload on by default.
 
-Fresh decode used a new short prompt and 256 generated tokens. The hybrid row used 8K context capacity and automatic cache sizing. In a separate short-prompt test at the B580 default **96K capacity**, with a fixed 16 GiB expert RAM cache, MXFP4 CPU offload raised hybrid decode from 12.9 to 14.0 tok/s. Full-length 96K prompts remain untested.
+| | IQ2_XXS (`--setup nano-xxs`) | Hybrid 179 (`--setup nano-hybrid`) |
+|---|---|---|
+| Model files | 27.0 GiB | 76.7 GiB |
+| Prompt reading (1,024 tokens) | **211 tok/s** | 121 tok/s |
+| Decoding, fresh prompt (256 tokens) | **45 tok/s** | 16.8 tok/s |
+| Decoding, warm cache | **50 tok/s** | |
 
-The Pro cards offer full Q4 alongside IQ2_XXS. B60 and B70 default to Q4. Only the B580 has been benchmarked. Run `./install.sh --model mistral5 --list-cards` for card defaults, or see the [setup guide](docs/mistral5.md) and [benchmark notes](PERF.md).
+The hybrid row used 8K context capacity and automatic cache sizing. In a separate short-prompt test at the B580
+default 96K capacity, with a fixed 16 GiB expert RAM cache, MXFP4 CPU offload raised hybrid decoding from 12.9 to
+14.0 tok/s. Full-length 96K prompts are untested. Quality checks and profiles: [PERF.md](PERF.md).
+
+| GPU | Memory | Default | Quality | Context | Tested |
+|---|---|---|---|---|---|
+| Arc B570 | 10 GB | IQ2_XXS | Hybrid 179 | 8k | not yet |
+| **Arc B580** | 12 GB | IQ2_XXS | Hybrid 179 | 96k | both |
+| Arc Pro B50 | 16 GB | IQ2_XXS | Q4 (`--setup nano-q4`) | 96k | not yet |
+| Arc Pro B60 | 24 GB | Q4 | Q4 | 96k | not yet |
+| Arc Pro B70 | 32 GB | Q4 | Q4 | 96k | not yet |
+
+Every recipe uses a 16-bit K/V cache; context is capacity, not a tested prompt length. `--setup nano-xxs` is the
+speed option on every card. The installer downloads the model files a recipe needs. Recipes:
+[cards-mistral5.tsv](cards-mistral5.tsv); details: [docs/mistral5.md](docs/mistral5.md).
+
+</details>
 
 ## Usage
 
