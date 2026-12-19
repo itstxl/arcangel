@@ -1,5 +1,37 @@
 # Performance notes
 
+## Mistral 5 Nano hybrid with 179 Q4 experts (2026-12-18, B580)
+
+With a fixed 16 GiB RAM cache, a 44-token prompt and 96 greedy steps, extending CPU offload to
+MXFP4 improved fresh decode at 8,192 context from 13.97 / 13.99 / 13.81 to 15.34 / 14.97 / 15.12 tok/s
+in three paired runs. At 98,304 capacity one pair rose from 12.94 to 14.02 tok/s on the same short prompt.
+The final 8k pair took 1.75 and 1.76 seconds for prefill. Cache sizes differ from the automatic run below.
+On a fixed 64-token continuation, CPU offload agreed on 63 top choices with mean KL 0.00049 against the
+prior hybrid. Different rounding can change greedy text.
+
+In the last two profiled fresh windows uploads occupied 19–21 ms/token at 8k and 23 ms at 98k.
+Expert computation occupied about 14 ms. Profiling adds overhead. Staging up to two RAM experts per
+layer from previous-token choices gave 13.66 versus 13.97 tok/s. Using the next router on the current
+residual predicted 73.7% of selections but gave 12.73 versus 13.99 tok/s, or 13.50 versus 14.97 with
+MXFP4 CPU offload. These implementations waited for speculative copies before the next layer.
+Both staging experiments were removed.
+
+Retested the Q4 / IQ2_XXS hybrid on the later build with 4-bit dense weights and two CPU experts per layer.
+At 8,192 context and 16-bit KV, a new 44-token coding prompt followed by 256 greedy steps decoded at
+16.76 tok/s. A 1,024-token prompt processed at 120.7 tok/s with a 512-token chunk. The expert caches were
+about 5.7 GiB in VRAM and 17–18 GiB in pinned RAM. These are single runs.
+
+On the same four teacher-forced coding prompts used in the earlier comparison, mean KL against the saved
+Q4 reference was 0.117 and top-1 agreement 87.3%. With Q8 dense weights and CPU experts disabled, they
+were 0.106 and 87.7%. The current Q4 path with Q8 dense weights also differed from the saved reference
+(mean KL 0.0081 and 96.7% top-1). The earlier hybrid result was 0.055 KL and 90.4% top-1. The reason for
+the change has not been isolated, so comparisons across builds need caution.
+
+A temporary server at 98,304 context successfully returned a requested `read` tool call. Its 81-token
+prompt and 31-token response ran at 3.21 tok/s on that first request. The server used about 4.5 GiB expert
+VRAM and 17.9 GiB pinned expert RAM. Long-context prefill, sustained generation and a complete OpenCode
+session have not been tested for this configuration.
+
 Measured on the Arc B580 (20 Xe2 cores, 128 KB shared local memory per core, SIMD16 sub-groups, ~456 GB/s),
 oneAPI 2026.0, Unsloth UD-Q2_K_XL. Run-to-run noise is about ±10% on short runs: use >= 32 decode tokens or
 >= 2k prompt tokens and repeat before trusting a difference. Correctness gate for every change:
@@ -17,6 +49,178 @@ cmake -S . -B build-dev -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER
 ninja -C build-dev -j4 bench-decode test-forward test-verify
 export SYCL_CACHE_PERSISTENT=1 SYCL_CACHE_DIR=$HOME/.cache/arcangel-dev-jit
 ```
+
+## Mistral 5 Nano: prefill 35 -> 210 tok/s, decode 39 -> 45 fresh / 50 warm (2026-12-18 late, B580)
+
+IQ2_XXS, `iqbench/bench.py` (fresh = a new prompt, 256 tokens) and `prefill.py` (1024 tokens), engine defaults.
+The GPU is shared with the desktop: single runs swing ~±5%.
+
+| Step (cumulative) | Prefill 1024 (tok/s) | Warm / fresh decode (tok/s) |
+| --- | ---: | ---: |
+| Start (chunk 16, per-token experts in prefill) | 35 | 35.7 / 32.6 |
+| Int8 XMX dense GEMM for chunks (`k_xmm8<Q8_0R>`, from 8 tokens: `ARCANGEL_Q8R_XMM_MIN`) | 44 | |
+| Prompt chunks of 512 (`ARCANGEL_MISTRAL5_CHUNK`, max 1024) | 75 | |
+| Prefill experts: multi-token DP4A per expert (`expert_tokens`), no RAM release while reading a prompt | 203 | |
+| Pinned routing buffers (the route read-back no longer blocks the host) | | 36.5 / 33.9 |
+| Routing thread: routes read back at layer start, uploads on a copy queue overlap the mixer | | 43.2 / 39.0 |
+| Dense Q8_0 -> IQ4_XS at load except latent / gate / alpha / beta / indexer / output projections (`ARCANGEL_MISTRAL5_DENSE4`) | 211 | ~50 / ~41 |
+| Fused 4-bit matvec: activation rounding inside the kernel, nibble-pair table in local memory, segments | | ~52 / ~42 |
+| CPU computes up to 2 RAM-resident missed experts a layer (`ARCANGEL_MISTRAL5_CPU_EXPERTS`) | | 50.3 / 44.9 |
+
+Quality (teacher-forced KL against UD-Q4_K_XL, `quality/quality.py`, 4 prompts x 128 tokens):
+
+| Dense weights | Mean KL | Median-of-medians | Top-1 |
+| --- | ---: | ---: | ---: |
+| Q8_0 (`ARCANGEL_MISTRAL5_DENSE4=0`) | 0.551 | 0.116 | 73.2% |
+| All 4-bit (`ARCANGEL_MISTRAL5_DENSE4_KEEP=`) | 0.609 | 0.132 | 71.7% |
+| 4-bit, q / k / v kept Q8 | 0.611 | 0.149 | 71.9% |
+| 4-bit, the small matrices kept Q8 (default) | 0.565 | 0.136 | 74.2% |
+
+CPU experts change no quality (0.608 against 0.609 all 4-bit). `tests.test_mistral5` against llama.cpp's IQ2_XXS
+dumps (per-step KL < 0.03) passes with the defaults.
+
+Findings:
+- **Decode is bound by dense bytes, then by small kernels.** Running one op twice (same output) measured the
+  DeltaProduct q / k / v / gate projections at ~4.3 ms of a 23 ms token (~370 GB/s), the hyper-connection reads at
+  ~1 ms, router and latent projection at ~0 (hidden). After 4-bit dense a warm token reads ~3 GB (~7.5 ms) but takes
+  ~19-20 ms: ~1,400 kernel launches and ~240 copies a token (counted with `SYCL_UR_TRACE=2`), and the per-layer host
+  round trip for routing.
+- **IQ4_XSR decode is ALU-bound.** qwen4's per-byte global table lookups gave ~300 GB/s against 383 for Q8_0R; a
+  256-entry table of nibble pairs in local memory and 64 persistent work-groups (`ARCANGEL_DENSE_GROUPS`) bring the
+  fused kernel to ~320 GB/s at 1 token and ~2x the separate kernels at 2-4 tokens (checks). For Q8_0R the separate
+  quantize + matvec stays faster at 1 token, so only 4-bit matrices use the fused kernel (`ARCANGEL_DENSE_FUSED=0`).
+- **CPU experts** (`CpuExperts`, AVX2, int8 activations per 32 as the GPU's): ~100 us an expert on 6 threads, ALU-bound
+  (the CPU runs in the power-saver profile; SMT threads do not help). The routing thread claims the coldest
+  RAM-resident misses of a layer (weight 0 in the GPU's mixture; the result is added in the combine kernel).
+  1 / 2 / 4 a layer: 2 is best; 4 puts the CPU on the critical path. The old float path (`ARCANGEL_MISTRAL5_CPU`)
+  took ~2 ms an expert.
+- **Drafting after these changes** (`spec.py`, copy + MTP head from the IQ2_M file): copy drafting reaches ~68 tok/s
+  on a code edit (all 8 drafted tokens accepted), ~50 on new code. MTP still does not pay: a 2-token check costs
+  ~32-38 ms against ~22 for a plain step (1.5x; qwen4 is at 1.34x), with 61-66% acceptance. 8-token checks cost
+  ~80-100 ms (~4x a step): expert misses grow with the tokens.
+- Host diagnostics: `ARCANGEL_MISTRAL5_HOSTPROF=1` (wall, blocked, routing-thread joins, CPU expert time a token),
+  `ARCANGEL_MISTRAL5_TIMELINE=1` with `ARCANGEL_QUEUE_PROFILING=1` (per-layer GPU timestamps; profiling makes decode
+  ~2x slower, so only relative numbers mean anything), `ARCANGEL_MISTRAL5_PROF=2` (prefill phases),
+  `ARCANGEL_MISTRAL5_PREDICT=1+n` (how well layer il's residual predicts layer il + n's experts: exact for n = 0,
+  74% for 1, 66% for 2). Switches: `ARCANGEL_MISTRAL5_EARLY_ROUTE`, `ARCANGEL_MISTRAL5_COPY_QUEUE`,
+  `ARCANGEL_MISTRAL5_ASYNC_ROUTE` (all default 1), `ARCANGEL_MISTRAL5_DRAFT_VOCAB` (MTP head rows, default 65,536:
+  Tekken ids follow merge rank, the first 65,536 cover ~92% of tokens).
+
+Rejected / not yet: SMT threads for the CPU experts; more than 2 CPU experts a layer; the fused kernel for Q8_0R;
+keeping q / k / v at Q8 (no quality gained). Next: fewer launches a layer (combine + norm + project_out + add, the
+hyper-connection reads and writes), checks that scale (the CPU path for 2-8 token checks, cheaper uploads).
+
+## Mistral 5 Nano: larger quants on 12 GB + 31 GB (2026-12-18 night, B580)
+
+Same bench and quality harness as below (fresh = a new prompt decoded for 256 tokens; KL teacher-forced against
+UD-Q4_K_XL on 4 coding prompts x 128 tokens). The MXFP4 experts now run on a DP4A kernel (per-byte nibble pair from
+a local-memory table; llama.cpp KL <= 0.0007). Batched decode launches one group per (up, down) format, so hot and
+cold experts of a layer write one rank-ordered output through a slot map.
+
+| Weights | Mean KL | Median-of-medians | Top-1 | Fresh / warm / cold (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_XXS | 0.55 | 0.12 | 73% | 31.1 / 34.6 / 27 |
+| Hybrid, 51 hot experts a layer | 0.22 | 0.029 | 83% | 17.6 / 17.9 / 11.0 |
+| Hybrid, 102 hot | 0.13 | 0.016 | 86% | 16.4 / 14.8 / 13.8 |
+| Hybrid, 179 hot | 0.055 | 0.005 | 90% | 14.2 / 12.6 / 11.7 |
+| UD-Q4_K_XL | 0 | 0 | 100% | 12.3 / 12.5 / 10.2 (6.5 before the MXFP4 kernel) |
+
+Hybrid = `ARCANGEL_MISTRAL5_COLD=<IQ2_XXS.gguf>` with the Q4 as the model and a routing profile
+(`ARCANGEL_MISTRAL5_PROFILE`, traced on the Q4 over 8 prompts unrelated to the quality prompts): the most routed
+experts of each layer come from the Q4 (MXFP4, 3.4 MB), the rest from IQ2_XXS (1.6 MB); VRAM and RAM split by
+footprint. In-sample, 51 / 102 / 179 hot experts covered 49 / 68 / 85% of selections.
+
+Why it tops out near 17: about a third of visits are RAM -> GPU uploads, now of 3.4 MB MXFP4 experts (~14 GB/s),
+and with ~19 GB of pinned RAM 1-5% still come from the SSD. Quality per byte is the hybrid's strength (51 hot
+experts take 60% of IQ2_XXS's KL gap away for ~3 GB more weights), speed is not.
+
+One GPU job timeout (engine reset, a prefill hung in the routing read-back) happened in the first 102-hot quality
+run, with the system at ~200 MB free and swapping. Two reruns of the same case and every other run were clean;
+the cause is not known.
+
+## Mistral 5 Nano decode: 9.6 -> 31-33 tok/s (2026-12-18 evening, B580)
+
+31 GiB DDR4, Ryzen 5 5600X, Gen4 NVMe; 8,192 context, 16-bit K/V, MTP off. `iqbench/bench.py`: a 55-token
+prompt decoded 64 greedy tokens, decoded again after a restore ("warm"), then a different 44-token prompt decoded
+for 256 tokens ("fresh"; the honest number). The 30 tok/s goal is measured on fresh.
+
+| Step (cumulative) | Weights | Fresh / warm decode (tok/s) |
+| --- | --- | ---: |
+| Start: CPU=4, hot cache, 12 GiB RAM | IQ2_M | ~9 / 9.6 |
+| Dense Q8_0 -> Q8_0R planes, DP4A with int8 activations | IQ2_M | ~13 / 14.3 |
+| CPU experts off; GPU hits run first; no queue drain on host-slot reuse | IQ2_M | 16.8 / 17.5 |
+| Fused q/k/v/gate/alpha/beta and connection + norm | IQ2_M | (+1 ms) |
+| Q2_K decoder; switch to AtomicChat IQ2_XXS | IQ2_XXS | 19.1 / 22.3 |
+| Batched expert launches (3 a layer instead of 30) | IQ2_XXS | no change (bit-identical) |
+| Startup RAM preload + 20 GiB RAM | IQ2_XXS | 25.0 / 26.9 |
+| DP4A expert kernel (IQ2_XXS / Q2_K, int8 activations, fused activation) | IQ2_XXS | **33.0 / 35.8** |
+| Defaults: auto RAM (16-17 GiB here), release hot GPU experts' RAM slots | IQ2_XXS | **31.1-31.7 / 34.6** |
+
+Server (`iqbench/api2.sh`, defaults, 256-token answers): 33.1 tok/s first request, 33.5 on a different prompt,
+36.6 on an exact repeat.
+
+**Quality.** Teacher-forced against UD-Q4_K_XL on 4 coding prompts x 128 tokens (`quality/quality.py`):
+IQ2_XXS mean KL 0.55, median-of-medians 0.12, top-1 73%. IQ2_M scores 1.17, 0.37 and 64%. All three files match
+llama.cpp's CPU logits in ArcAngel (4 greedy steps, KL <= 0.0006; IQ2_M improved from 0.0014 once the dense
+activations were rounded the way llama.cpp's q8_0 dot product rounds them).
+
+What each finding was:
+- **Dense matrices ran at ~100 GB/s.** The 34-byte Q8_0 blocks went through the generic float decoder. Repacked into
+  aligned int8 rows + f16 scale planes on load, they run on qwen4's DP4A kernel: delta 24.3 -> 7.4 ms a token,
+  dense FFN 12.3 -> 3.6, head 8.5 -> 2.2.
+- **The CPU expert path stopped paying off** once the GPU got faster. Waiting for 2-bit codebook experts on 6 Zen 3
+  cores took ~20 ms a token (ALU-bound: ~50 experts x 6.3M weights).
+- **A queue drain hid in host-slot reuse.** Every SSD miss reused an LRU RAM slot whose last-use mark was never seen
+  as drained, so it waited for the whole GPU queue. The per-layer routing sync now marks the slots drained.
+- **Experts were ordered by id.** One SSD miss stalled the GPU hits queued behind it. Now GPU-resident experts run
+  first, then RAM uploads, then SSD reads, which start at the beginning of the layer.
+- **Most of the remaining expert time was SSD read waits** (35 a token, ~11%, 20-40 ms). Compulsory misses on a new
+  prompt dominate, so the RAM cache is filled at startup.
+- **The generic IQ2_XXS kernel ran at ~37 GB/s.** Measured by skipping the uploads (timing only): 12.3 ms of compute
+  for ~450 MB a token. The DP4A kernel keeps the codebook in local memory, uses signed-byte DP4A with 8 lanes a row
+  on the 768-wide up matrices, quantizes the down input once per expert with the activation fused, and handles the
+  Q2_K downs.
+- **An inclusive RAM cache wastes the GPU's share.** A fully exclusive one dropped evicted GPU experts back to the
+  SSD (12 tok/s). Releasing only hot GPU experts (decayed count >= 3), with copy-back on eviction, cut SSD reads by
+  31% at 16 GiB: 29.9 -> 31.1 tok/s fresh. Thresholds 1 / 2 / 4 / 8 gave 28.1 / 30.2 / 30.8 / 30.1.
+
+Measured and rejected: zero-copy reads of rarely routed experts (28.7 vs 29.6 at 16 GiB), MTP (40% acceptance
+earlier: slower), 4-bit dense (±3% before these changes; llama.cpp KL up to 0.029).
+
+Simulating the logged routes (`ARCANGEL_MISTRAL5_ROUTES`, 384 tokens) gives per-layer GPU hit rates for
+LRU / decayed-LFU / optimal of 71 / 75 / 84% at 90 slots and 83 / 86 / 90% at 160. Capacity mattered more than
+policy, which favoured the smaller IQ2_XXS experts (1.6 vs 2.1 MB).
+
+Where a fresh token goes now (profiled, IQ2_XXS, 20 GiB): experts ~12 ms (uploads ~8 of it, SSD ~2.5),
+DeltaProduct 6.5, dense FFN / shared expert 3.7, connections 2.5, routing sync 2.2, head 2.1, attention 1.3. Next
+candidates: overlapping uploads with the previous layer (needs a routing predictor; qwen4 measured 61% recall),
+more VRAM for experts, and fewer host syncs.
+
+## Mistral 5 Nano on a B580 (2026-12-18)
+
+Unsloth UD-Q4_K_XL, 8,192 context, 16-bit KV, 16-token chunks, MTP off, 8 GiB host expert cache,
+about 4.2 GiB expert VRAM. The first shard was on NVMe and the smaller 3.6 GiB shard on tmpfs.
+The native calibration request used 91 code-review prompt tokens and 8 generated tokens. Mixed mode
+kept the 102 most selected experts per routed layer in MXFP4 and packed the remaining 410 into Q2_0
+on demand. They accounted for 57% of the mixed run's routed selections, including the repeat.
+
+| Six readers, greedy API | First prompt (38 tokens) | First decode | Exact repeat decode |
+| --- | ---: | ---: | ---: |
+| Native MXFP4 | 9.76 s | 4.62 tok/s | 5.64 tok/s |
+| Mixed, CPU packing | 46.04 s | 0.56 tok/s | 8.20 tok/s |
+| Mixed, GPU packing | 8.90 s | 5.09 tok/s | 8.12 tok/s |
+
+The test asked for the output of `print(sum(i*i for i in range(5)))`. All returned 30. Native generated
+39 tokens and mixed generated 47 including reasoning. Each first request used a fresh engine. The repeat
+reused its prompt and cached experts. This short smoke test does not establish general quality or sustained
+throughput. Native finished the first request in 18.21 s and GPU-packed mixed in 18.13 s.
+
+With the expert VRAM budget fixed at 3,072 MiB, six readers reduced prefill from 14.04 s to 8.97 and
+9.01 s across two runs. All three GPU-packed runs had identical logits hashes over 32 greedy steps.
+CPU and GPU packing chose the same 32 tokens but differed numerically (mean KL 0.00036, peak 0.00252,
+CPU as reference). The in-order GPU queue reuses one staging buffer. On the CPU, workers read distinct
+experts ahead while the inference thread retains exclusive ownership of cache eviction and GPU submission.
+See [Nano setup](docs/mistral5.md) for the runtime switches.
 
 ## Where things stand (2026-12-01, Arc B580)
 

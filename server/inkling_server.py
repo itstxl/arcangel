@@ -35,7 +35,7 @@ from tokenizers import Tokenizer
 HERE = Path(__file__).resolve().parent
 
 # The release: stable releases are tagged vX.Y.Z on main; the nightly branch carries the next version with "-dev".
-__version__ = "1.3.0-dev"
+__version__ = "1.3.0-rc.1"
 
 
 def version_string():
@@ -109,7 +109,7 @@ class Engine:
             raise RuntimeError("engine: " + L.ink_error().decode())
         self.n_ctx = n_ctx
         self.n_vocab = L.ink_n_vocab(self.h)
-        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling, no conversation stashes)
+        # 0: Inkling 2 Mini, 1: Qwen4, 2: Mistral 5 Nano
         self.arch = 0
         if hasattr(L, "ink_arch"):
             L.ink_arch.argtypes = [ctypes.c_void_p]
@@ -121,11 +121,17 @@ class Engine:
             L.ink_alive.restype = ctypes.c_int
             L.ink_alive.argtypes = [ctypes.c_void_p]
         self.has_mtp = False
-        if self.arch == 1:
-            L.ink_mtp_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
-            self.has_mtp = True
+        if self.arch in (1, 2):
             self.STASH_MIN = 1 << 30
-            self._mtp_out = (ctypes.c_int32 * 16)()
+            self.has_mtp = self.arch == 1
+            if hasattr(L, "ink_has_mtp"):
+                L.ink_has_mtp.argtypes = [ctypes.c_void_p]
+                self.has_mtp = bool(L.ink_has_mtp(self.h))
+            if self.has_mtp:
+                L.ink_mtp_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
+                self._mtp_out = (ctypes.c_int32 * 16)()
+        if self.arch == 2:
+            self.gpu_sample = False
         L.ink_chunk.argtypes = [ctypes.c_void_p]
         self.chunk = L.ink_chunk(self.h)
         self.max_check = 8  # tokens a check runs on the fast path (older libraries: 8)
@@ -234,7 +240,7 @@ class Engine:
         return [int(self._d2tok[i]) for i in range(n)]
 
     def mtp_draft(self, last_tok, pos, k):
-        """Qwen4: k greedy draft tokens from the MTP block after last_tok (the next check's first token) at pos."""
+        """Return k greedy MTP draft tokens after last_tok, the next check's first token."""
         n = self.check(self.lib.ink_mtp_draft(self.h, last_tok, pos, k, self._mtp_out))
         return [int(self._mtp_out[i]) for i in range(n)]
 
@@ -412,12 +418,76 @@ def gguf_arch(path):
     return ""
 
 
-def load_template_qwen4(path):
-    """The Qwen4 template as the GGUF carries it (qwen4_assets); rendered in the same sandbox."""
+class NanoTextTemplate:
+    """The AtomicChat text-only template omits tool schemas, calls and results."""
+
+    @staticmethod
+    def render(*, messages, tools, reasoning_effort, bos_token, eos_token, **kwargs):
+        from itertools import groupby
+
+        out = [bos_token]
+        effort = reasoning_effort if reasoning_effort in ("low", "high", "max") else "low"
+        settings = _tojson({"reasoning_effort": effort})
+        call_order = {}
+
+        def text(message):
+            value = message.get("content") or ""
+            if isinstance(value, str):
+                return value
+            if any(part.get("type") != "text" for part in value):
+                raise ValueError("Mistral 5 Nano accepts text input")
+            return "".join(part["text"] for part in value)
+
+        for role, group in groupby(messages, key=lambda m: m["role"]):
+            turns = list(group)
+            if role == "system":
+                out.extend("[SYSTEM_PROMPT]" + text(m) + "[/SYSTEM_PROMPT]" for m in turns)
+            elif role == "user":
+                if settings:
+                    if tools:
+                        specs = []
+                        for tool in tools:
+                            fn = tool["function"]
+                            specs.append({"type": "function", "function": {
+                                "name": fn["name"], "description": fn.get("description") or "",
+                                "parameters": fn.get("parameters") or {}}})
+                        out.extend(("[AVAILABLE_TOOLS]", _tojson(specs), "[/AVAILABLE_TOOLS]"))
+                    out.extend(("[MODEL_SETTINGS]", settings, "[/MODEL_SETTINGS]"))
+                    settings = None
+                out.extend(("[INST]", "\n\n".join(map(text, turns)), "[/INST]"))
+            elif role == "assistant":
+                calls = []
+                for m in turns:
+                    if m.get("reasoning_content"):
+                        out.extend(("[THINK]", m["reasoning_content"], "[/THINK]"))
+                    out.append(text(m))
+                    calls.extend(m.get("tool_calls") or [])
+                call_order = {c["id"]: i for i, c in enumerate(calls) if c.get("id")}
+                for call in calls:
+                    fn = call["function"]
+                    args = fn.get("arguments") or {}
+                    out.extend(("[TOOL_CALLS]", fn["name"], "[ARGS]", args if isinstance(args, str) else _tojson(args)))
+                out.append(eos_token)
+            elif role == "tool":
+                turns.sort(key=lambda m: call_order.get(m.get("tool_call_id"), float("inf")))
+                out.extend("[TOOL_RESULTS]" + text(m) + "[/TOOL_RESULTS]" for m in turns)
+                call_order.clear()
+            else:
+                raise ValueError(f"Unsupported role: {role}")
+        return "".join(out)
+
+
+def load_gguf_template(path, mistral5=False):
+    """Render a chat template supplied by the GGUF in a sandbox."""
     src = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", Path(path).read_text(encoding="utf-8"))
+    if mistral5 and "[AVAILABLE_TOOLS]" not in src:
+        return NanoTextTemplate()
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
     env.globals = {"namespace": env.globals["namespace"], "raise_exception": _raise}
-    env.filters = {name: env.filters[name] for name in ("default", "trim", "items", "sort", "string", "dictsort")}
+    filters = ("default", "trim", "items", "sort", "string", "dictsort")
+    if mistral5:
+        filters += ("map", "list", "length", "join", "first", "last", "replace")
+    env.filters = {name: env.filters[name] for name in filters}
     env.filters["tojson"] = _tojson
     return env.from_string(src)
 
@@ -426,6 +496,10 @@ def load_template_qwen4(path):
 # hits before merges) and chat_template.jinja come from the model's own GGUF metadata
 QWEN4_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+"
                r"|\s+(?!\S)|\s+")
+TEKKEN_SPLIT = (r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+"
+                r"|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*"
+                r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+                r"|\s*[\r\n]+|\s+(?!\S)|\s+")
 _GGUF_T = {0: ('B', 1), 1: ('b', 1), 2: ('H', 2), 3: ('h', 2), 4: ('I', 4), 5: ('i', 4), 6: ('f', 4), 7: ('?', 1),
            10: ('Q', 8), 11: ('q', 8), 12: ('d', 8)}
 
@@ -462,18 +536,20 @@ def gguf_meta(path, want):
     return out
 
 
-def build_qwen4_assets(gguf, out):
+def build_gguf_assets(gguf, out, family="qwen4"):
     meta = gguf_meta(gguf, {"tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens", "tokenizer.ggml.token_type",
                             "tokenizer.ggml.merges", "tokenizer.chat_template"})
-    if meta.get("tokenizer.ggml.model") != "gpt2" or meta.get("tokenizer.ggml.pre") != "qwen4":
-        raise ValueError("expected a gpt2 / qwen4 tokenizer in the GGUF")
+    tekken = family == "mistral5"
+    pre = "tekken-num3" if tekken else "qwen4"
+    if meta.get("tokenizer.ggml.model") != "gpt2" or meta.get("tokenizer.ggml.pre") != pre:
+        raise ValueError(f"expected a gpt2 / {pre} tokenizer in the GGUF")
     toks, types, merges = meta["tokenizer.ggml.tokens"], meta["tokenizer.ggml.token_type"], meta["tokenizer.ggml.merges"]
     added = [{"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False,
               "special": True} for i, (t, ty) in enumerate(zip(toks, types)) if ty in (3, 4)]
     tj = {
-        "version": "1.0", "truncation": None, "padding": None, "added_tokens": added, "normalizer": {"type": "NFC"},
+        "version": "1.0", "truncation": None, "padding": None, "added_tokens": added, "normalizer": None if tekken else {"type": "NFC"},
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": QWEN4_SPLIT}, "behavior": "Isolated", "invert": False},
+            {"type": "Split", "pattern": {"Regex": TEKKEN_SPLIT if tekken else QWEN4_SPLIT}, "behavior": "Isolated", "invert": False},
             {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]},
         "post_processor": None,
         "decoder": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
@@ -486,25 +562,23 @@ def build_qwen4_assets(gguf, out):
     (out / "chat_template.jinja").write_text(meta["tokenizer.chat_template"], encoding="utf-8")
 
 
-def qwen4_assets(model):
-    """tokenizer.json and chat_template.jinja for a Qwen4 GGUF, built from its metadata once (cached by file) in
-    $XDG_CACHE_HOME/arcangel (else ~/.cache/arcangel; the temporary directory when neither is writable, e.g. in a
-    container)."""
+def gguf_assets(model, family="qwen4"):
+    """Build tokenizer and chat-template files once per GGUF, using the writable cache directory."""
     st = os.stat(model)
     key = hashlib.sha256(f"{Path(model).resolve()}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:16]
     bases = [Path(os.environ["XDG_CACHE_HOME"])] if os.environ.get("XDG_CACHE_HOME") else []
     bases += [Path.home() / ".cache", Path(tempfile.gettempdir())]
     err = None
     for base in bases:
-        out = base / "arcangel" / f"qwen4-{key}"
+        out = base / "arcangel" / f"{family}-{key}"
         if (out / "tokenizer.json").exists() and (out / "chat_template.jinja").exists():
             return out
         try:
-            build_qwen4_assets(model, out)
+            build_gguf_assets(model, out, family)
             return out
         except OSError as e:  # not writable: the next place
             err = e
-    raise RuntimeError(f"could not write the Qwen4 tokenizer and chat template: {err}")
+    raise RuntimeError(f"could not write the {family} tokenizer and chat template: {err}")
 
 
 def normalise_messages(messages):
@@ -536,7 +610,7 @@ def normalise_messages(messages):
 # --------------------------------------------------------------------------------------------------
 # sampling and output parsing
 
-def filtered_probs(logits, temperature, top_p, top_k):
+def filtered_probs(logits, temperature, top_p, top_k, min_p=0.0):
     k = top_k if top_k and top_k > 0 else 4096
     k = min(k, logits.size)
     idx = np.argpartition(logits, -k)[-k:]
@@ -544,6 +618,9 @@ def filtered_probs(logits, temperature, top_p, top_k):
     order = np.argsort(-vals)
     idx, vals = idx[order], vals[order]
     p = np.exp(vals - vals[0])
+    if min_p > 0:
+        keep = max(1, int(np.count_nonzero(p >= min_p)))
+        idx, p = idx[:keep], p[:keep]
     p /= p.sum()
     if 0 < top_p < 1:
         keep = int(np.searchsorted(np.cumsum(p), top_p) + 1)
@@ -551,10 +628,10 @@ def filtered_probs(logits, temperature, top_p, top_k):
     return idx, p
 
 
-def sample(logits, temperature, top_p, top_k, rng):
+def sample(logits, temperature, top_p, top_k, rng, min_p=0.0):
     if temperature <= 0:
         return int(np.argmax(logits))
-    idx, p = filtered_probs(logits, temperature, top_p, top_k)
+    idx, p = filtered_probs(logits, temperature, top_p, top_k, min_p)
     return int(rng.choice(idx, p=p))
 
 
@@ -565,9 +642,9 @@ def verify_accept_greedy(draft, pred):
     return len(draft), int(pred[len(draft)])
 
 
-def verify_accept_probabilistic(draft, vlogits, temperature, top_p, top_k, rng):
+def verify_accept_probabilistic(draft, vlogits, temperature, top_p, top_k, rng, min_p=0.0):
     for a, d in enumerate(draft):
-        idx, p = filtered_probs(vlogits[a], temperature, top_p, top_k)
+        idx, p = filtered_probs(vlogits[a], temperature, top_p, top_k, min_p)
         matches = np.nonzero(idx == d)[0]
         pd = float(p[matches[0]]) if matches.size else 0.0
         if pd >= 1.0 or (pd > 0.0 and rng.random() < pd):
@@ -578,13 +655,13 @@ def verify_accept_probabilistic(draft, vlogits, temperature, top_p, top_k, rng):
             s = float(p.sum())
             p = p / s if s > 0.0 else np.ones_like(p) / p.size
         return a, int(rng.choice(idx, p=p))
-    return len(draft), sample(vlogits[len(draft)], temperature, top_p, top_k, rng)
+    return len(draft), sample(vlogits[len(draft)], temperature, top_p, top_k, rng, min_p)
 
 
-def verify_accept_spec_probabilistic(draft, draft_q, vlogits, temperature, top_p, top_k, rng):
+def verify_accept_spec_probabilistic(draft, draft_q, vlogits, temperature, top_p, top_k, rng, min_p=0.0):
     """Lossless speculative rejection sampling given draft distribution q per slot (idx, probs)."""
     for a, d in enumerate(draft):
-        idx_p, p = filtered_probs(vlogits[a], temperature, top_p, top_k)
+        idx_p, p = filtered_probs(vlogits[a], temperature, top_p, top_k, min_p)
         idx_q, q = draft_q[a]
         mp = np.nonzero(idx_p == d)[0]
         p_d = float(p[mp[0]]) if mp.size else 0.0
@@ -599,7 +676,7 @@ def verify_accept_spec_probabilistic(draft, draft_q, vlogits, temperature, top_p
         if s > 0.0:
             return a, int(rng.choice(idx_p, p=res / s))
         return a, int(rng.choice(idx_p, p=p))
-    return len(draft), sample(vlogits[len(draft)], temperature, top_p, top_k, rng)
+    return len(draft), sample(vlogits[len(draft)], temperature, top_p, top_k, rng, min_p)
 
 
 class PromptLookupDrafter:
@@ -821,6 +898,52 @@ class Qwen4Parser:
         return ev
 
 
+class Mistral5Parser(Qwen4Parser):
+    """Tekken output with explicit reasoning and one [TOOL_CALLS]name[ARGS]JSON block per call."""
+
+    def __init__(self, tok):
+        super().__init__(tok, False)
+        self.think_start = tok.token_to_id("[THINK]")
+        self.think_end = tok.token_to_id("[/THINK]")
+        self.tool_start = tok.token_to_id("[TOOL_CALLS]")
+        self.args_token = tok.token_to_id("[ARGS]")
+
+    def feed(self, t):
+        if t == self.tool_start:
+            if self.mode == "tool":
+                self._close_tool()
+            self._switch("tool")
+        elif t in (self.think_start, self.think_end):
+            self._switch("think" if t == self.think_start else "text")
+        elif self.mode == "tool":
+            self.block.append(t)
+        else:
+            self.pending.append(t)
+            self._flush()
+
+    def _close_tool(self):
+        if self.args_token not in self.block:
+            return
+        i = self.block.index(self.args_token)
+        name = self.tok.decode(self.block[:i], skip_special_tokens=False).strip()
+        args = self.tok.decode(self.block[i + 1:], skip_special_tokens=False).strip()
+        try:
+            parsed = json.loads(args)
+        except json.JSONDecodeError:
+            return
+        if not name or not isinstance(parsed, dict):
+            return
+        call = {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                "function": {"name": name, "arguments": args}}
+        self.tool_calls.append(call)
+        self.events.append(("tool", call))
+
+    def finish(self):
+        if self.mode == "tool":
+            self._close_tool()
+            self._switch("text")
+
+
 # --------------------------------------------------------------------------------------------------
 # metrics
 
@@ -965,15 +1088,28 @@ class Metrics:
 # HTTP
 
 class Server:
-    qwen4 = False  # set by __init__ for a Qwen4 GGUF (tests build a Server without it)
+    qwen4 = False  # tests also construct a Server without __init__
+    mistral5 = False
     metrics = None  # set by __init__ (tests build a Server without it)
 
     def __init__(self, args):
         self.args = args
-        self.qwen4 = gguf_arch(args.model) == "qwen4exp"
-        if self.qwen4:
-            assets = Path(args.assets) if args.assets else qwen4_assets(args.model)
-            self.tmpl = load_template_qwen4(assets / "chat_template.jinja")
+        arch = gguf_arch(args.model)
+        self.qwen4 = arch == "qwen4exp"
+        self.mistral5 = arch == "nemochonk"
+        if args.kv_bits == 16 and not self.mistral5:
+            raise ValueError("use --kv-bits 4 or 8 for Inkling or Qwen4")
+        if self.mistral5:
+            args.kv_bits = 16
+            assets = Path(args.assets) if args.assets else gguf_assets(args.model, "mistral5")
+            self.tmpl = load_gguf_template(assets / "chat_template.jinja", mistral5=True)
+            self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
+            self.ids = {T_STOP: self.tok.token_to_id("</s>")}
+            if args.name == "inkling-2-mini":
+                args.name = "mistral-5-nano"
+        elif self.qwen4:
+            assets = Path(args.assets) if args.assets else gguf_assets(args.model)
+            self.tmpl = load_gguf_template(assets / "chat_template.jinja")
             self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
             self.ids = {T_STOP: self.tok.token_to_id("<|im_end|>")}
             if args.name == "inkling-2-mini":
@@ -983,7 +1119,7 @@ class Server:
             self.tmpl = load_template(assets / "chat_template.jinja")
             self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
             self.ids = {s: self.tok.token_to_id(s) for s in (T_MODEL, T_THINK, T_TEXT, T_TOOL, T_END, T_STOP)}
-        self.eos_id = self.tok.token_to_id("<|endoftext|>")
+        self.eos_id = self.tok.token_to_id("</s>" if self.mistral5 else "<|endoftext|>")
         lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
         dspark_path = getattr(args, "spec_dspark", None)
         dflash2_dir = None if getattr(args, "no_spec_dflash2", False) else getattr(args, "spec_dflash2", None)
@@ -1046,6 +1182,15 @@ class Server:
         tools = body.get("tools") or None
         if body.get("tool_choice") == "none":
             tools = None
+        if self.mistral5:
+            messages = normalise_messages(body.get("messages", []))
+            for message in messages:
+                content = message["content"]
+                if isinstance(content, list) and any(part.get("type") in ("image", "image_url") for part in content):
+                    raise ValueError("Mistral 5 Nano accepts text input")
+            effort = {"none": "low", "minimal": "low", "off": "low", "medium": "high", "xhigh": "max"}.get(effort, effort)
+            return self.tmpl.render(messages=messages, tools=tools, reasoning_effort=effort,
+                                    add_generation_prompt=True, bos_token="<s>", eos_token="</s>")
         if self.qwen4:
             if effort not in ("xhigh", "high", "low", "off"):
                 effort = {"none": "off", "minimal": "off", "medium": "high"}.get(effort, "low")
@@ -1070,8 +1215,16 @@ class Server:
         temp = float(body.get("temperature", self.args.temperature))
         top_p = float(body.get("top_p", 1.0))
         top_k = int(body.get("top_k", 0) or 0)
+        min_p = float(body.get("min_p", 0.005 if self.mistral5 else 0.0))
+        if not 0 <= min_p <= 1:
+            raise ValueError("min_p must be between 0 and 1")
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else self.rng
-        parser = Qwen4Parser(self.tok, getattr(self, "_q4_thinking", True)) if self.qwen4 else OutputParser(self.tok, self.ids)
+        if self.mistral5:
+            parser = Mistral5Parser(self.tok)
+        elif self.qwen4:
+            parser = Qwen4Parser(self.tok, getattr(self, "_q4_thinking", True))
+        else:
+            parser = OutputParser(self.tok, self.ids)
         t0 = time.time()
         processed = self.eng.load_prompt(toks)
         t1 = time.time()
@@ -1083,7 +1236,7 @@ class Server:
         spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
-        mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "1"))
+        mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "3" if self.mistral5 else "1"))
         copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
         # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
         # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)
@@ -1096,10 +1249,10 @@ class Server:
         last_gone_check = 0
         n_gen, finish = 0, "length"
         gen = []
-        next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
+        next_tok = sample(self.eng.logits, temp, top_p, top_k, rng, min_p)
         t_first = time.time()
         # sampling on the GPU (temperature only): only token ids cross to the host
-        gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
+        gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and min_p == 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "commit": 0.0}
         while n_gen < max_new:
             t = next_tok
@@ -1149,7 +1302,7 @@ class Server:
                         prev = t
                         for s_i in range(max_draft):
                             dlogits = self.eng.dspark_markov_step(s_i, prev)
-                            idx_q, q_p = filtered_probs(dlogits, temp, top_p, top_k)
+                            idx_q, q_p = filtered_probs(dlogits, temp, top_p, top_k, min_p)
                             prev = int(rng.choice(idx_q, p=q_p))
                             draft.append(prev)
                             draft_q.append((idx_q, q_p))
@@ -1160,7 +1313,7 @@ class Server:
                     next_tok = self.eng.step_sample(t, pos, temp, int(rng.integers(1 << 63)))
                 else:
                     self.eng.step(t, pos)
-                    next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
+                    next_tok = sample(self.eng.logits, temp, top_p, top_k, rng, min_p)
                 self.eng.drafter_inject(1, pos)
                 self.eng.tokens.append(t)
                 pos += 1
@@ -1178,9 +1331,9 @@ class Server:
                 else:
                     vlogits = self.eng.verify(batch, pos)
                     if spec_dspark:
-                        a, next_tok = verify_accept_spec_probabilistic(draft, draft_q, vlogits, temp, top_p, top_k, rng)
+                        a, next_tok = verify_accept_spec_probabilistic(draft, draft_q, vlogits, temp, top_p, top_k, rng, min_p)
                     else:
-                        a, next_tok = verify_accept_probabilistic(draft, vlogits, temp, top_p, top_k, rng)
+                        a, next_tok = verify_accept_probabilistic(draft, vlogits, temp, top_p, top_k, rng, min_p)
                 spec_steps += 1
                 spec_drafted += len(draft)
                 spec_accepted += a
@@ -1224,10 +1377,12 @@ class Server:
         if os.environ.get("ARCANGEL_TRACE"):  # developer aid: the token ids of every request, one JSON line each
             with open(os.environ["ARCANGEL_TRACE"], "a") as f:
                 f.write(json.dumps({"prompt": toks, "gen": gen, "temp": temp}) + "\n")
+        if self.mistral5 and finish == "stop":
+            parser.finish()
         if parser.mode in ("think", "text"):
             parser._flush(final=True)
-            for kind, val in parser.take():
-                emit(kind, val)
+        for kind, val in parser.take():
+            emit(kind, val)
         if parser.tool_calls and finish == "stop":
             finish = "tool_calls"
         timing = {"prompt_tokens": len(toks), "prompt_processed": processed, "prompt_s": round(t1 - t0, 3),
@@ -1454,7 +1609,7 @@ def main():
     ap.add_argument("--assets", default=None, help="directory with tokenizer.json and chat_template.jinja (default: next to this file)")
     ap.add_argument("--n-ctx", type=int, default=32768)
     ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: the largest of 1024/512/256/128 that fits the free VRAM)")
-    ap.add_argument("--kv-bits", type=int, default=8, choices=(8, 4), help="K/V cache precision")
+    ap.add_argument("--kv-bits", type=int, default=8, choices=(16, 8, 4), help="K/V cache precision (Mistral 5 Nano uses 16-bit)")
     ap.add_argument("--stash-ram-gb", type=float, default=None,
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
     ap.add_argument("--host", default="127.0.0.1")

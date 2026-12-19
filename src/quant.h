@@ -13,7 +13,7 @@
 namespace ink::q {
 
 enum Type : uint32_t {
-    F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17,
+    F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q2_K = 10, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17,
     IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39, NVFP4 = 40,
     Q2_0 = 42,
     // repacked layouts (kernel formats, never in a file): values in one aligned plane, scales in another
@@ -79,6 +79,7 @@ constexpr BlockShape shape(uint32_t t) {
         case BF16: return {1, 2};
         case Q5_0: return {32, 22};
         case Q8_0: return {32, 34};
+        case Q2_K: return {256, 84};
         case Q4_K: return {256, 144};
         case Q5_K: return {256, 176};
         case Q6_K: return {256, 210};
@@ -144,6 +145,16 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
         case Q8_0: {
             const float d = f16(b);
             for (int j = 0; j < 32; ++j) out(j, (float) (int8_t) b[2 + j] * d);
+            break;
+        }
+        case Q2_K: {  // scales[16] (4-bit scale, 4-bit min), qs[64], d, dmin
+            const float d = f16(b + 80), dmin = f16(b + 82);
+            const int half = chunk / 4, j = chunk % 4, shift = 2 * j;
+            const uint8_t * q = b + 16 + 32 * half;
+            const uint8_t s0 = b[8 * half + 2 * j], s1 = b[8 * half + 2 * j + 1];
+            const float d0 = d * (s0 & 0xF), m0 = dmin * (s0 >> 4), d1 = d * (s1 & 0xF), m1 = dmin * (s1 >> 4);
+            for (int l = 0; l < 16; ++l) out(l, d0 * (float) ((q[l] >> shift) & 3) - m0);
+            for (int l = 0; l < 16; ++l) out(l + 16, d1 * (float) ((q[l + 16] >> shift) & 3) - m1);
             break;
         }
         case Q4_K: {  // d, dmin, scales[12], qs[128]

@@ -16,20 +16,22 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
-- **CPU experts (Qwen4 and Inkling): AVX-VNNI, AVX-VNNI-INT8 and AVX-512 VNNI kernels (experimental, not yet run
-  on those CPUs).** The CPU expert kernels used AVX2's two-step int8 dot product (maddubs + madd, and a sign trick
+- **CPU experts (Qwen4 and Inkling): AVX-VNNI, AVX-VNNI-INT8 and AVX-512 VNNI kernels
+  (experimental).** The CPU expert kernels used AVX2's two-step int8 dot product (maddubs + madd, and a sign trick
   for signed weights) on every CPU, Inkling's even on AVX-512 ones. Both engines now build their 256-bit kernels once
   per instruction set and use the best the CPU has: AVX-512 VNNI (Qwen4: its 512-bit kernels; Inkling: the 256-bit
   ones with the EVEX `vpdpbusd`, which Zen 4 has without AVX-VNNI), AVX-VNNI-INT8 (`vpdpbssd`, signed x signed: no
   sign trick, the signs applied to the weights once instead of to each token's activations), AVX-VNNI (`vpdpbusd`),
-  AVX2. Qwen4: IQ3_XXS / IQ3_S / IQ4_XS change (the K-quants' scaled dots stay maddubs + madd, nothing to gain);
+  AVX2. Qwen4: IQ3_XXS / IQ3_S / IQ4_XS change (with `Q4_CPU_IQ=1`, which these formats need for the CPU path;
+  the K-quants' scaled dots stay maddubs + madd, nothing to gain);
   Inkling: all formats (Q2_0, IQ2_S / XXS / XS, IQ1_S, NVFP4, Q8_0, the K-quants, Q5_0). The integer sums are the
   AVX2 ones in every set. The start-up log names the ISA (`offload: ... on the CPU (12 threads, AVX-VNNI)`,
   `qwen4: cache misses computed on the CPU (12 threads, AVX-VNNI)`); `INK_CPU_ISA` / `Q4_CPU_ISA` =
   `avx2|avxvnni|avxvnniint8|avx512` force one (one the CPU lacks: the best below it, with a log line).
   `test-cpu-experts` and `test-qwen4-cpu` check every ISA the CPU has. Checked under Intel SDE (emulated Alder Lake,
-  Arrow Lake, Sapphire Rapids): every layer of Inkling's and Qwen4's Q2 and Q4 files matches the AVX2 results. Speed
-  on real hardware is unmeasured (the development machine is Zen 2): reports welcome, see
+  Arrow Lake, Sapphire Rapids): every layer of Inkling's and Qwen4's Q2 and Q4 files matches the AVX2 results, and
+  testers' Intel CPUs (AVX-VNNI, Arrow Lake's AVX-VNNI-INT8) pass every layer too. Their decode was about 1-1.5% faster
+  on 6-core parts; AVX-512 speed is unmeasured: reports welcome, see
   [docs/usage.md](docs/usage.md#cpu-experts-offloading).
 - **Qwen4 CPU experts: AVX-512 VNNI kernels (experimental).** The CPU computes the
   hot-expert cache's misses with AVX2 kernels only, which on AVX-512 CPUs leaves their VNNI dot products (unsigned x
@@ -39,6 +41,31 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   (`(12 threads, AVX-512 VNNI)`), `Q4_CPU_ISA=avx2|avx512` overrides it, and other CPUs run the AVX2 kernels as
   before. `test-qwen4-cpu` checks every ISA the CPU has. Checked under Intel SDE (emulated Sapphire Rapids); speed on
   real AVX-512 hardware is unmeasured: reports welcome, see [docs/qwen4.md](docs/qwen4.md#cpu-experts-the-hot-expert-caches-misses).
+
+## v1.3.0
+
+Release candidate on nightly.
+
+- **Mistral 5 Nano text preview.** Run `./install.sh --model mistral5` on a discrete Arc B570, B580,
+  Pro B50, B60 or B70. The installer downloads missing weights and configures the OpenAI-compatible
+  model `mistral-5-nano`. Experts are cached in VRAM and system RAM, with SSD reads for cache misses.
+- **Two Nano recipes on the B580.** IQ2_XXS (`nano-xxs`, 27 GiB) reached 211 tok/s on a 1,024-token
+  prompt and 44.9 tok/s generating from a fresh short prompt, or 50.3 tok/s warm. Hybrid 179
+  (`nano-hybrid`, 76.7 GiB) uses Q4 for the 179 most frequently routed experts per layer and IQ2_XXS
+  for the rest. CPU offload is enabled by default. With 96K context capacity and a 16 GiB expert RAM
+  cache it raised short-prompt decode from 12.9 to 14.0 tok/s. Full-length 96K prompts remain untested.
+  The Pro recipes offer full Q4. Only the B580 has been benchmarked for Nano.
+  See the [Nano guide](https://github.com/itstxl/arcangel/blob/nightly/docs/mistral5.md).
+
+- **Qwen4: a restored snapshot keeps the indexer's keys of the unfinished block.** The indexer pools each 4-token
+  block's raw keys when the block completes, from a ring that holds about one prompt chunk. A snapshot taken mid-block
+  (the prompt snapshot, at the prompt's end) did not keep them: after a reply longer than the ring, restoring the
+  snapshot and continuing pooled that block from other tokens' keys, a slightly wrong key in the indexer's selection
+  past 2k tokens. Snapshots now keep those up to 3 rows per attention layer.
+- **Qwen4: GGUFs with a BF16 PLE conv kernel load correctly** (#41). `ple_conv1d.weight` was read as F16 or F32
+  only: a BF16 copy (some community quants, e.g. VAL-APEX) was read as F32, garbage weights read past the tensor.
+- **Builds ~6x faster:** the GPU code is compiled per kernel by up to 8 `ocloc` processes at once (`INK_DEVICE_SPLIT`,
+  `INK_LINK_JOBS`): the engine's compile step 1,680 -> 258 s on 24 threads, same load time and speed.
 - **Docker / installer: `tokenizers` pinned below 1.0.** tokenizers 1.0 dropped `Tokenizer.token_to_id`, which the
   server uses (Qwen4's stop token, the tool-call parser), so a freshly built image or install crashed at start-up
   (`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'token_to_id'`).
@@ -68,21 +95,25 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   never answer. Which runs fall into it is decided by near ties (top-two gaps under 0.1 logits) and small run-to-run
   differences; it is the model's behaviour, not a wrong result (replaying a failing run's tokens through plain
   decoding differs only at near ties, and a B50 without offload recites the same way once on that path).
-- **Qwen4 UD-Q3_K_XL: the CPU computes the hot-expert cache's misses (#18).** AVX2 kernels for its IQ3_S and IQ4_XS
-  experts (mean KL against llama.cpp 0.0077, GPU-only 0.0071). On a B580 with 32 GB single-channel DDR5 (Core Ultra 5
+- **Qwen4 UD-Q3_K_XL: the CPU can compute the hot-expert cache's misses (#18, with `Q4_CPU_IQ=1`).** AVX2 kernels
+  for its IQ3_S and IQ4_XS experts (mean KL against llama.cpp 0.0077, GPU-only 0.0071). On a B580 with 32 GB single-channel DDR5 (Core Ultra 5
   250K Plus, 96k context, 8-bit K/V): 65 tok/s short answer, 73 new code, 81 file rewrite. UD-Q3_K_XL is not an
   installer recipe yet. Also: a CPU gate / up format other than Q4_K / Q5_K takes the per-row kernel.
-- **Qwen4 UD-Q2_K_XL: the CPU computes the hot-expert cache's misses.** Its gate and up experts are IQ3_XXS, which
-  the CPU kernels did not read, so every expert missing from the VRAM cache was read by the GPU over PCIe. The CPU
-  now reads IQ3_XXS too (IQ3_S and IQ4_XS down were added in #18). When the CPU still does not compute the misses
-  (other formats, `Q4_NO_CPU`, a CPU without AVX2 / FMA / F16C) the start-up log says why. `test-qwen4-cpu` checks
-  the CPU kernels against the file's weights. Arc Pro B50, 256k context, 8-bit K/V (165 of 256 experts cached): 500
-  tokens after an 80k-90k prompt at 67-71 tok/s, against 65-70 with the misses read over PCIe.
+- **Qwen4 UD-Q2_K_XL: the CPU can compute the hot-expert cache's misses, with `Q4_CPU_IQ=1`.** Its gate and up
+  experts are IQ3_XXS, which the CPU kernels did not read; they now do (IQ3_S and IQ4_XS down were added in #18). It is
+  off by default: on a B580 with a 6-core Ryzen 5 5600X (96k context, 8-bit K/V, ~115 of 256 experts cached) it was
+  2-7% slower than the GPU reading the misses over PCIe without drafting (new code 82 vs 85 tok/s, short answer 71 vs
+  78) and about even with copy + MTP drafting; on an Arc Pro B50 with a 12-core Ryzen 9 3900X (256k, 165 cached) it
+  was ~4% faster after an 80k-90k prompt. The
+  start-up log (at the first request) now says why the CPU does not compute the misses (`Q4_NO_CPU`, IQ formats
+  without `Q4_CPU_IQ=1`, a CPU without AVX2 / FMA / F16C, or a layer with formats it cannot read).
+  `test-qwen4-cpu` checks the CPU kernels against the file's weights. The K-quant files (UD-Q4_K_XL) still compute
+  their misses on the CPU by default, as since v1.2.1.
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500
   ("qwen4 engine: verify batch larger than spec_max()"). It is now capped the same way.
-- **A long prompt is served from the cache again after its own follow-up (#24, #14):** in `bench/sbench.py`'s
+- **Inkling: a long prompt is served from the cache again after its own follow-up (#14):** in `bench/sbench.py`'s
   `long` / `follow` pair, `long` was read in full on every pass (74k-87k tokens, 76-92 s) though the follow-up was
   cached: `long` is a strict prefix of the follow-up the engine held, and a snapshot cannot be rewound, so only a
   request at least one token past a snapshot could use it (its first token needs logits, which snapshots do not
@@ -90,7 +121,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   is exactly a snapshotted prompt (a retried request, or `long` from its stash) reads nothing, and a stashed prompt
   that matches the request exactly wins over the longer live conversation. Up to 3 conversations are stashed (was
   2; the host RAM budget, `--stash-ram-gb`, still applies), so `long`, its follow-up and an edited file all stay
-  cached between short requests.
+  cached between short requests. Qwen4 has no conversation stashes yet, so there only an exact repeat of the last
+  prompt reads nothing; `long` after its follow-up is still read in full (#24).
 - **Inkling engine: prompt scratch buffers freed once on close:** buffers the prompt path grows after start-up (dequant
   scratch, bias table, attention K/V packing, expert scratch and offsets) were allocated outside the engine's list of
   allocations: a grown buffer leaked on `ink_close`, and the planned one it replaced was freed a second time. One

@@ -17,6 +17,8 @@ on:
     tags: ['v*']  # path filters do not apply to tags
     paths:
       - Dockerfile
+      - .dockerignore
+      - profiles/**
       - CMakeLists.txt
       - src/**
       - server/**

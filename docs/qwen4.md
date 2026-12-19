@@ -88,13 +88,20 @@ UD-Q4_K_XL formats: experts Q4_K / Q5_K (gate, up), Q5_K / Q6_K (down), read raw
 
 ## CPU experts (the hot-expert cache's misses)
 
-The experts a pass misses in the VRAM cache are computed by the CPU from the pinned host copies
-(`src/qwen4_cpu.cpp`), int8 activations as the GPU's. The start-up log says so, with the thread count and the
-instruction set: `qwen4: cache misses computed on the CPU (12 threads, AVX2)`; when the CPU does not compute them
-(`Q4_NO_CPU`, a CPU without AVX2 / FMA / F16C, other expert formats) it says why, and the GPU reads them over PCIe.
+The experts a pass misses in the VRAM cache can be computed by the CPU from the pinned host copies
+(`src/qwen4_cpu.cpp`), int8 activations as the GPU's. With K-quant experts (UD-Q4_K_XL) it does so by default. With
+IQ experts (UD-Q2_K_XL's IQ3_XXS / IQ4_XS, UD-Q3_K_XL's IQ3_S / IQ4_XS) the GPU reads them from system RAM over PCIe
+unless `Q4_CPU_IQ=1`. On a B580 with a 6-core Ryzen 5 5600X (Q2 at 96k, ~115 of 256 experts cached) the CPU path was
+2-7% slower without drafting (new code 82 vs 85 tok/s, short answer 71 vs 78) and about even with copy + MTP
+drafting. A CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k: +4%).
+
+The start-up log (at the first request) says which path a model takes, with the thread count and the instruction set:
+`qwen4: cache misses computed on the CPU (12 threads, AVX2)`; when the CPU does not compute them (`Q4_NO_CPU`, IQ
+experts without `Q4_CPU_IQ=1`, a CPU without AVX2 / FMA / F16C, other expert formats) it says why.
 
 - `Q4_CPU_THREADS=N`: threads (default: the physical cores, hardware threads / 2).
 - `Q4_NO_CPU=1`: the misses read by the GPU over PCIe instead.
+- `Q4_CPU_IQ=1`: the CPU computes the IQ formats' misses too (UD-Q2_K_XL, UD-Q3_K_XL).
 - `Q4_CPU_ISA=avx2|avxvnni|avxvnniint8|avx512` (experimental): the kernels' instruction set. By default the best the
   CPU has, in this order:
   - `avx512`, AVX-512 VNNI: two 32-value blocks a 512-bit vector, `vpdpbusd` dot products; CPUs with AVX-512 F, BW,
@@ -110,15 +117,17 @@ instruction set: `qwen4: cache misses computed on the CPU (12 threads, AVX2)`; w
   that one, with a log line. The integer sums are the AVX2 ones in every set, so the outputs differ only in float
   summation order.
 
-**AVX-VNNI, AVX-VNNI-INT8 and AVX-512 need testers.** These kernels are experimental. They were checked under Intel
-SDE (emulated Alder Lake, Arrow Lake and Sapphire Rapids), where every layer matches the AVX2 results, but their speed
-has not been measured on real hardware: the machine they were written on (Zen 2) has none of these instruction sets.
-If your CPU has one, please open an issue with:
+**AVX-512 needs testers.** These kernels are experimental. They were checked under Intel SDE (emulated Alder Lake,
+Arrow Lake and Sapphire Rapids), where every layer matches the AVX2 results. On testers' Intel CPUs (AVX-VNNI, and
+Arrow Lake's AVX-VNNI-INT8) every layer matched too, and decode was about 1-1.5% faster on 6-core parts. AVX-512 speed,
+and the gain with more cores or more offloading, have not been measured. If your CPU has one of these sets, please
+open an issue with:
 
 1. the start-up log line (`qwen4: cache misses computed on the CPU (... AVX-VNNI)`, or `AVX-VNNI-INT8`, `AVX-512 VNNI`);
 2. the output of `build/test-qwen4-cpu MODEL-00001-of-00002.gguf` (it checks every layer with each ISA the CPU has:
    `[AVX2]`, `[AVX-VNNI]`, ... lines);
 3. decode tok/s with `Q4_CPU_ISA=avx2` against the default, same prompt and settings (and your CPU, card, quant).
+   With UD-Q2_K_XL or UD-Q3_K_XL, set `Q4_CPU_IQ=1`: without it these models do not use the CPU kernels.
 
 ## Status (2026-12-05, overnight work)
 

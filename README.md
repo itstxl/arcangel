@@ -25,7 +25,7 @@
 **Free, open source, and fully local.** ArcAngel runs
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), strong coding models, on Intel Xe2 GPUs: the Arc B570 and
-B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an OpenAI-compatible
+B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. Discrete Battlemage cards also support the [Mistral 5 Nano](#mistral-5-nano) text preview. ArcAngel serves an OpenAI-compatible
 API that [opencode](https://opencode.ai) and other coding agents use directly.
 
 - **Fast.** Kernels tuned to each model. On an Arc B580: ~135 tok/s writing new code with Inkling 2 Mini, ~118 with
@@ -43,17 +43,15 @@ git clone https://github.com/itstxl/arcangel && cd arcangel
 ./install.sh
 ```
 
-It detects your card, asks which model (Inkling 2 Mini or Qwen4-35B-A3B) and which setup you want, shows a plan, and
-after one confirmation installs the GPU runtime if needed, downloads the right model, builds the engine for your card
-and starts the `arcangel` service. Then pick the model in opencode (**Inkling 2 Mini (ArcAngel)** or
-**Qwen4-35B-A3B (ArcAngel)**).
+It detects your card and asks which model and setup you want. After confirmation it installs the GPU runtime if needed,
+downloads the model, builds the engine for your card and starts the `arcangel` service. Then select the model in opencode.
 
 Options, Omarchy bar widget and requirements: [docs/install.md](docs/install.md). Containers:
 [docs/docker.md](docs/docker.md) (`ghcr.io/itstxl/arcangel`).
 
 ## Models
 
-One install per model: `./install.sh` asks which (`--model inkling` / `--model qwen4` choose directly). Each card
+One install per model: `./install.sh` asks which (`--model inkling`, `--model qwen4`, or `--model mistral5` choose directly). Each card
 has its own recipes (quantization, context, K/V cache); the installer picks them for the detected card. Numbers below:
 Arc B580 (12 GB), the default recipe, through the server, measured 2026-12-04 (v1.2). Short answer, new code and
 file rewrite: [bench/requests](bench/requests) at temperature 0; new code after source files as context: 500 tokens
@@ -134,7 +132,7 @@ and 2); the Q2 column 2026-12-05 with the earlier depth script.
 
 llama.cpp: Vulkan, the same quant, context and 8-bit K/V cache, the experts of 16 layers in system RAM (the least
 that loads; it slows down sharply past ~14k tokens there), no drafting (its server does not use Qwen4's MTP block).
-UD-Q3_K_XL is not an installer recipe yet, but the CPU computes its misses too (`IQ3_S` / `IQ4_XS` kernels): on one
+UD-Q3_K_XL is not an installer recipe yet; with `Q4_CPU_IQ=1` the CPU computes its misses too (`IQ3_S` / `IQ4_XS`): on one
 B580 with 32 GB single-channel DDR5 (Core Ultra 5 250K Plus, 96k context, 8-bit K/V, 104 of 256 experts cached, ~20 GB
 RAM used) 65 tok/s short answer, 73 new code, 81 file rewrite, against 57 / 63 for Q4 on the same machine.
 
@@ -153,6 +151,46 @@ each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt re
 
 </details>
 
+
+### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" alt="" width="24" height="24"> Mistral 5 Nano
+
+**by Mistral AI** · `./install.sh --model mistral5` · API model `mistral-5-nano`
+
+A 95B-parameter mixture of experts (512 experts, 10 per token, ~7B active) with hybrid attention (Gated DeltaProduct
++ sparse attention); text preview. ArcAngel caches experts on the card and in system RAM and reads the rest from SSD,
+with the CPU computing some of the misses; ~50 tok/s decoding and ~210 tok/s prompt reading on a B580 (IQ2_XXS).
+
+<details>
+<summary><b>Performance and recipes</b></summary>
+
+Arc B580 (12 GB), 31 GiB of system RAM. IQ2_XXS for speed; Hybrid 179 for quality: the 179 most-routed experts per
+layer at Q4 and IQ2_XXS for the rest, with CPU offload on by default.
+
+| | IQ2_XXS (`--setup nano-xxs`) | Hybrid 179 (`--setup nano-hybrid`) |
+|---|---|---|
+| Model files | 27.0 GiB | 76.7 GiB |
+| Prompt reading (1,024 tokens) | **211 tok/s** | 121 tok/s |
+| Decoding, fresh prompt (256 tokens) | **45 tok/s** | 16.8 tok/s |
+| Decoding, warm cache | **50 tok/s** | |
+
+The hybrid row used 8K context capacity and automatic cache sizing. In a separate short-prompt test at the B580
+default 96K capacity, with a fixed 16 GiB expert RAM cache, MXFP4 CPU offload raised hybrid decoding from 12.9 to
+14.0 tok/s. Full-length 96K prompts are untested. Quality checks and profiles: [PERF.md](PERF.md).
+
+| GPU | Memory | Default | Quality | Context | Tested |
+|---|---|---|---|---|---|
+| Arc B570 | 10 GB | IQ2_XXS | Hybrid 179 | 8k | not yet |
+| **Arc B580** | 12 GB | IQ2_XXS | Hybrid 179 | 96k | both |
+| Arc Pro B50 | 16 GB | IQ2_XXS | Q4 (`--setup nano-q4`) | 96k | not yet |
+| Arc Pro B60 | 24 GB | Q4 | Q4 | 96k | not yet |
+| Arc Pro B70 | 32 GB | Q4 | Q4 | 96k | not yet |
+
+Every recipe uses a 16-bit K/V cache; context is capacity, not a tested prompt length. `--setup nano-xxs` is the
+speed option on every card. The installer downloads the model files a recipe needs. Recipes:
+[cards-mistral5.tsv](cards-mistral5.tsv); details: [docs/mistral5.md](docs/mistral5.md).
+
+</details>
+
 ## Usage
 
 ```sh
@@ -160,7 +198,7 @@ systemctl --user start arcangel     # or in the foreground: server/run.sh
 journalctl --user -u arcangel -f    # logs
 ```
 
-The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, or `qwen4-35b-a3b`; localhost only). Settings, conversation
+The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, `qwen4-35b-a3b`, or `mistral-5-nano`; localhost only). Settings, conversation
 caching and two cards: [docs/usage.md](docs/usage.md).
 
 ## How it works
