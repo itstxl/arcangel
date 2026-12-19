@@ -44,6 +44,12 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - **Mistral 5 Nano: conversation stashes** too (10 KB a token). Its experts are pinned in most of the RAM, so the default
   budget is at most half of what is left once it has loaded.
 - **A prompt that fails to read no longer breaks the requests after it:** the server goes back to an empty conversation.
+- **Qwen4 UD-Q2_K_XL / UD-Q3_K_XL: the cache misses take the faster path on each machine.** Whether the CPU computes
+  the hot-expert cache's misses or the GPU reads them over PCIe was a fixed choice (PCIe, measured on a 6-core CPU).
+  On a B580 in a PCIe x4 slot with a 12-core Ryzen 9 3900X the CPU decodes 47% faster (Q2 at 80k: 66 -> 97 tok/s); on
+  an Arc Pro B50 with the same CPU the two are about even. The engine now sets up both and times decode passes in
+  each, keeping the faster, and checks again every 8,192 passes. The log names the choice, and `/metrics` has
+  `arcangel_cache_miss_path`. `Q4_CPU_IQ=1` / `Q4_CPU_IQ=0` force the CPU / PCIe.
 
 ## v1.3.0
 

@@ -143,6 +143,9 @@ public:
     // False once the engine is permanently broken and every later call throws (nothing a retry heals): a
     // single engine is always alive; TpPair turns false when one of its shards dies (src/qwen4_tp.h).
     virtual bool alive() const { return true; }
+    // The path the hot-expert cache's misses take: 1 computed on the CPU, 0 read by the GPU over PCIe, -1 no
+    // device-managed cache (or not known, tensor parallel); 2 while auto mode is still timing the two
+    virtual int miss_path() const { return -1; }
 };
 
 // Tensor parallel options of one shard's engine
@@ -430,6 +433,22 @@ private:
     void cpu_host(int il, int T, int seq, const sycl::event * rev, int sig = -1);
     void fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK);
     void drain_fills();  // every pending fill done (before the host reads or changes the cache)
+    // Which path the misses take. cpu_ (and the buffers above) exist when the CPU path can be used; cpu_on_ says
+    // whether it is. Auto mode (IQ experts without Q4_CPU_IQ): both paths set up, the decode passes timed in each,
+    // the faster kept (src/qwen4.cpp, miss_trial)
+    bool cpu_on_ = false;
+    bool miss_auto_ = false;
+    struct MissTrial {
+        int pass = 0;                 // decode passes since the trial (re)started
+        int until = 0;                // the pass at which the next trial starts (auto mode, after a decision)
+        bool done = false;            // a decision is in force
+        double t[2][5] = {};          // [cpu?][T] seconds of the timed passes
+        int n[2][5] = {};             // [cpu?][T] passes timed
+    } mt_;
+    int mt_logged_ = -1;              // the path the log last named
+    void set_cpu_on(bool on);         // switch the miss path between passes
+    void miss_trial(int T, double secs);  // auto mode: account one decode pass, switch or decide
+    int miss_path() const override { return !dcache_ ? -1 : miss_auto_ && !mt_.done ? 2 : cpu_on_ ? 1 : 0; }
     std::vector<float> logits_host_;
 };
 

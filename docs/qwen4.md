@@ -87,11 +87,23 @@ UD-Q4_K_XL formats: experts Q4_K / Q5_K (gate, up), Q5_K / Q6_K (down), read raw
 (Q8_0R), shared expert Q8_0, MTP block Q5_K, head Q6_K (Q6_KP).
 
 Cache misses on the CPU: with K-quant experts (UD-Q4_K_XL) the CPU computes the experts a token misses in the card's
-cache (`Q4_NO_CPU=1` turns it off). With IQ experts (UD-Q2_K_XL's IQ3_XXS / IQ4_XS, UD-Q3_K_XL's IQ3_S / IQ4_XS) the
-GPU reads them from system RAM over PCIe unless `Q4_CPU_IQ=1`. On a B580 with a 6-core Ryzen 5 5600X (Q2 at 96k,
-~115 of 256 experts cached) the CPU path was 2-7% slower without drafting (new code 82 vs 85 tok/s, short answer 71
-vs 78) and about even with copy + MTP drafting. A CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k:
-+4%). The start-up log (at the first request) says which path a model takes.
+cache (`Q4_NO_CPU=1` turns it off). With IQ experts (UD-Q2_K_XL's IQ3_XXS / IQ4_XS, UD-Q3_K_XL's IQ3_S / IQ4_XS)
+which path is faster depends on the machine:
+
+| Card, CPU (Q2) | Experts cached | PCIe | CPU |
+|---|---|---|---|
+| B580, 6-core Ryzen 5 5600X, 96k | ~115 of 256 | 85 tok/s | 82 (about even with drafting) |
+| B580 in a PCIe x4 slot, 12-core Ryzen 9 3900X, 80k | 93 of 256 | 66 tok/s | **97 (+47%)** |
+| Arc Pro B50, Ryzen 9 3900X, 150k | 192 of 256 | 65 tok/s | 67 (about even) |
+
+So by default the engine sets up both and times them while decoding: after 32 decode passes it alternates the two
+in blocks of 16 passes (4 blocks each, the first 4 passes of a block not timed), compares passes of the same size,
+and keeps the CPU when it is 3% or more faster. It repeats this every 8,192 passes, since the answer moves with the
+cache's coverage (context length, slots lent to long prompts) and the CPU's load. The log names the choice
+(`qwen4: cache misses: CPU 9.81 ms a pass vs PCIe 14.62 ms (...): computing them on the CPU`), and `/metrics` has
+`arcangel_cache_miss_path` (1 CPU, 0 PCIe, 2 still timing). `Q4_CPU_IQ=1` always computes them on the CPU,
+`Q4_CPU_IQ=0` always reads them over PCIe; with `Q4_GRAPH` (recorded graphs) the path is not timed: PCIe unless
+`Q4_CPU_IQ=1`. Tensor parallel keeps PCIe.
 
 ## Status (2026-12-05, overnight work)
 

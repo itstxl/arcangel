@@ -648,6 +648,34 @@ def test_metrics_gauges_one_series_a_card():
     assert m['arcangel_kv_cache_bits{device="0"}'] == 4
     assert m["arcangel_requests_waiting"] == 0
 
+
+def test_metrics_cache_miss_path_gauge():
+    """Qwen4 engines report where the cache misses go; engines without a path (-1) or without the method show none."""
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    def scrape(eng):
+        s = make_server(eng, StubTokenizer({}, make_specials()))
+        s.args.name, s.args.kv_bits = "test-model", 8
+        s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            return parse_metrics(urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/metrics").read().decode())
+        finally:
+            httpd.shutdown()
+
+    for path in (0, 1, 2):
+        eng = MockEngine(400, 512, lambda seq: 6)
+        eng.miss_path = lambda p=path: p
+        assert scrape(eng)["arcangel_cache_miss_path"] == path
+    eng = MockEngine(400, 512, lambda seq: 6)
+    eng.miss_path = lambda: -1
+    assert "arcangel_cache_miss_path" not in scrape(eng)
+    assert "arcangel_cache_miss_path" not in scrape(MockEngine(400, 512, lambda seq: 6))
+
+
 def test_metrics_only_listener_serves_no_api():
     import threading
     import urllib.error

@@ -227,6 +227,18 @@ class Engine:
         except Exception:
             return False
 
+    def miss_path(self):
+        """Qwen4: the path the hot-expert cache's misses take: 1 computed on the CPU, 0 read over PCIe, 2 still
+        timing the two (auto mode); -1 none or unknown (other models, older libraries)."""
+        L = self.lib
+        if not self.h or not hasattr(L, "ink_miss_path"):
+            return -1
+        L.ink_miss_path.argtypes = [ctypes.c_void_p]
+        try:
+            return int(L.ink_miss_path(self.h))
+        except Exception:
+            return -1
+
     def prefill(self, toks, pos0):
         arr = (ctypes.c_int32 * len(toks))(*toks)
         self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
@@ -1699,6 +1711,11 @@ def make_handler(server, metrics_only=False):
                  len(getattr(e, "stash", None) or []), lb) for lb, e, _, _ in cards]
         out += [(g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
                 ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {})]
+        for lb, e, _, _ in cards:
+            mp = e.miss_path() if hasattr(e, "miss_path") else -1
+            if mp >= 0:
+                out.append((g + "cache_miss_path", "Qwen4: where the hot-expert cache's misses go: 1 computed on the CPU, "
+                            "0 read over PCIe, 2 still timing both.", mp, lb))
         return out
 
     class Handler(BaseHTTPRequestHandler):

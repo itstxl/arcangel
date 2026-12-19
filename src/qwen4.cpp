@@ -8344,14 +8344,20 @@ void Engine::fused_alloc() {
         for (int il = 0; il < nld_ && cpu_ok; ++il)
             cpu_ok = m_.layers[il].gate_exps.ktype == m_.layers[il].up_exps.ktype &&
                      CpuMoe::supports(m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype);
-        // the IQ formats (UD-Q2_K_XL, UD-Q3_K_XL) only with Q4_CPU_IQ=1: on a B580 + 6-core Ryzen 5 5600X (Q2, 96k, ~115
-        // slots) the CPU path decoded 2-7% slower without drafting (new code 82 vs 85 tok/s, short answer 71 vs 78) and
-        // about even with copy + MTP drafting; a CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k: +4%)
+        // The IQ formats (UD-Q2_K_XL, UD-Q3_K_XL): which path is faster depends on the machine. On a B580 + 6-core Ryzen 5
+        // 5600X (Q2, 96k, ~115 slots) the CPU path decoded 2-7% slower without drafting and about even with drafting; on
+        // a B580 in a PCIe x4 slot + 12-core Ryzen 9 3900X (Q2, 80k, 93 slots) 47% faster (70 -> 103 tok/s), on an Arc
+        // Pro B50 with the same CPU (150k, 192 slots) about even. So by default both paths are set up and the decode
+        // passes timed in each (miss_trial); Q4_CPU_IQ=1 computes the misses on the CPU, Q4_CPU_IQ=0 reads them over PCIe.
         bool iq = false;
         for (int il = 0; il < nld_; ++il)
             for (uint32_t t : {m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype}) iq |= t == IQ3_XXSR || t == IQ3_SR || t == IQ4_XSR;
-        const bool iq_off = cpu_ok && iq && !getenv("Q4_CPU_IQ");
+        const char * ciq = getenv("Q4_CPU_IQ");
+        const bool iq_off = cpu_ok && iq && ciq && std::string(ciq) == "0";
         if (iq_off) cpu_ok = false;
+        miss_auto_ = cpu_ok && iq && !ciq && !getenv("Q4_GRAPH");  // recorded graphs: a fixed path (the one forced, else PCIe)
+        const bool cpu_ok_before_graph = cpu_ok && iq && !ciq && !miss_auto_;
+        if (cpu_ok_before_graph) cpu_ok = false;
         if (cpu_ok) {
             cpu_ = std::make_shared<CpuMoe>(tp_.cpu_threads);
             cpuj_host_ = sycl::malloc_host<int32_t>(CPUJ_INTS + 16, q_);
@@ -8370,13 +8376,22 @@ void Engine::fused_alloc() {
                 hev_ = std::make_unique<HostEvents>(q_, 2);
                 if (!hev_->ok()) hev_.reset();
             }
-            std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads)\n", cpu_->threads());
+            if (miss_auto_) {
+                cpu_on_ = false;  // PCIe until the first trial, which starts with the CPU
+                std::fprintf(stderr, "qwen4: cache misses: timing the CPU (%d threads) against PCIe while decoding, the faster kept "
+                             "(Q4_CPU_IQ=1 / 0 picks one)\n", cpu_->threads());
+            } else {
+                cpu_on_ = true;
+                std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads)\n", cpu_->threads());
+            }
         } else {  // say why: the misses are then read by the GPU from system RAM over PCIe (slower)
             std::string why;
             if (getenv("Q4_NO_CPU")) {
                 why = "Q4_NO_CPU is set";
             } else if (iq_off) {
-                why = "IQ expert formats, off by default (Q4_CPU_IQ=1 computes them on the CPU, which may help with many cores)";
+                why = "Q4_CPU_IQ=0";
+            } else if (cpu_ok_before_graph) {
+                why = "Q4_GRAPH with IQ expert formats (Q4_CPU_IQ=1 computes them on the CPU)";
             } else if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
                 why = "this CPU lacks AVX2 / FMA / F16C";
             } else {
@@ -8458,6 +8473,7 @@ void Engine::fple_rows(int pos0, int T) {
 void Engine::fforward(int T, int pos0, bool copy_logits) {
     const Hp & h = m_.hp;
     if (T > FT) throw std::runtime_error("qwen4 fused: batch too large");
+    const auto pass0 = std::chrono::steady_clock::now();
     // tokens, position; the n-gram rows (host, from the mapped table)
     for (int t = 0; t < T; ++t) f_tok_host_[t] = toks_[(size_t) pos0 + t];
     f_pos_host_[0] = pos0;
@@ -8484,7 +8500,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
         }
     } else {
         fple_rows(pos0, T);
-        const int key = T | (save_on_ ? 8 : 0) | (sel ? 16 : 0) | (copy_logits ? 32 : 0);
+        const int key = T | (save_on_ ? 8 : 0) | (sel ? 16 : 0) | (copy_logits ? 32 : 0) | (cpu_on_ ? 64 : 0);
         auto & G = fgraphs_[key];
         if (!G) {
             q_.wait();
@@ -8500,7 +8516,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
         }
         int next_router = 0;  // CPU mode: the layer whose router the next segment runs
         for (size_t i = 0; i < G->segs.size(); ++i) {
-            if (cpu_) {
+            if (cpu_on_) {
                 if (next_router < h.n_layer && fill_pend_[next_router]) {  // its slots admitted last pass are filled
                     q_.ext_oneapi_submit_barrier({fill_ev_[next_router]});
                     fill_pend_[next_router] = 0;
@@ -8521,6 +8537,76 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     }
     q_.wait();
     if (copy_logits) f_logits_host_.assign(f_lhost_, f_lhost_ + (size_t) T * h.n_vocab);
+    if (miss_auto_) miss_trial(T, std::chrono::duration<double>(std::chrono::steady_clock::now() - pass0).count());
+}
+
+void Engine::set_cpu_on(bool on) {
+    if (on == cpu_on_) return;
+    if (cpu_pend_ >= 0) cpu_flush();
+    drain_fills();  // the CPU mode's slot fills (copy engine) done before the GPU path admits into the same slots
+    cpu_on_ = on;
+}
+
+// Auto mode: which path the cache misses take, by timing decode passes in each. After WARM passes (the cache fills
+// first), BLOCKS blocks of BLOCK passes alternate CPU / PCIe; the first SKIP passes of a block are not timed (the cache
+// adapts to the other path's admission). Passes are compared at equal size T (draft verification passes are larger),
+// so draft acceptance cannot bias it. The CPU is kept when it is 3%+ faster; the trial runs again every AGAIN passes,
+// since the answer moves with the cache's coverage (context, slots lent to long prompts) and the CPU's load.
+void Engine::miss_trial(int T, double secs) {
+    constexpr int WARM = 32, BLOCK = 16, SKIP = 4, BLOCKS = 8, AGAIN = 8192;
+    MissTrial & m = mt_;
+    if (link_) {  // tensor parallel: the shards exchange after each MoE, one shard's timing is not its own; PCIe
+        set_cpu_on(false);
+        m.done = true;
+        miss_auto_ = false;
+        return;
+    }
+    const int p = m.pass++;
+    if (m.done) {
+        if (m.pass >= m.until) {  // again: straight into the blocks (the cache is warm)
+            const bool cur = cpu_on_;
+            m = MissTrial{};
+            m.pass = WARM;
+            if (!cur) set_cpu_on(true);
+        }
+        return;
+    }
+    const bool cur = cpu_on_;
+    if (p >= WARM && T >= 1 && T <= 4 && (p - WARM) % BLOCK >= SKIP) {
+        m.t[cur][T] += secs;
+        m.n[cur][T] += 1;
+    }
+    const int next = p + 1;
+    if (next < WARM) return;
+    if (next < WARM + BLOCKS * BLOCK) {
+        set_cpu_on((next - WARM) / BLOCK % 2 == 0);  // the CPU first
+        return;
+    }
+    // decide: the ratio of mean pass times at each size timed in both modes, weighted by the smaller count
+    double rs = 0, ws = 0;
+    int best = 0;
+    for (int t = 1; t <= 4; ++t) {
+        const int w = std::min(m.n[0][t], m.n[1][t]);
+        if (w < 4) continue;
+        rs += w * (m.t[1][t] / m.n[1][t]) / (m.t[0][t] / m.n[0][t]);
+        ws += w;
+        if (!best || w > std::min(m.n[0][best], m.n[1][best])) best = t;
+    }
+    if (ws == 0) {  // passes of too many different sizes: keep the current path, try again sooner
+        m.done = true;
+        m.until = m.pass + AGAIN / 4;
+        return;
+    }
+    const bool cpu = rs / ws < 0.97;
+    set_cpu_on(cpu);
+    m.done = true;
+    m.until = m.pass + AGAIN;
+    if (mt_logged_ != (int) cpu) {
+        const double mc = 1e3 * m.t[1][best] / m.n[1][best], mp = 1e3 * m.t[0][best] / m.n[0][best];
+        std::fprintf(stderr, "qwen4: cache misses: CPU %.2f ms a pass vs PCIe %.2f ms (%d-token passes; %d and %d timed): %s\n", mc, mp,
+                     best, m.n[1][best], m.n[0][best], cpu ? "computing them on the CPU" : "reading them over PCIe");
+        mt_logged_ = (int) cpu;
+    }
 }
 
 // CPU mode, the host's part of layer il's MoE: wait for the router's flag (seq), compute the missing experts, queue
@@ -8620,7 +8706,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     static const int forcehit = getenv("Q4_DC_FORCEHIT") ? 1 : 0;
     C.forcehit = forcehit;
     if (kprof && !rec) C.stat = (uint32_t *) f_miss_;
-    const bool cpum = cpu_ && !forcehit;
+    const bool cpum = cpu_on_ && !forcehit;
     if (cpum) {
         C.cpuj = cpuj_host_;
         C.xf = f_mixed_;
@@ -8797,7 +8883,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const Hp & h = m_.hp;
     std::future<void> ple_fut;
     static const bool ple_async = !getenv("Q4_PLE_SYNC");
-    if (!rec && ple_async && cpu_) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
+    if (!rec && ple_async && cpu_on_) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
     const int D = h.n_embd, HD = h.hc * D, V = h.n_vocab;
     const float eps = h.eps;
     // Q4_SKIP (timing experiments only, wrong output): comma list of hc, dn, qsa, moe, head
