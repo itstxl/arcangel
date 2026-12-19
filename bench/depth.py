@@ -38,7 +38,7 @@ ask = ("\n\nUsing the code above as context where it helps, write a C++17 functi
        "integers into one sorted vector in O(n log k), with a short doc comment and three unit tests using assert. "
        "Code only.")
 body = {"messages": [{"role": "user", "content": ctx + ask}], "temperature": temp, "max_tokens": maxtok,
-        "seed": seed, "chat_template_kwargs": {"reasoning_effort": "off"}}
+        "seed": seed, "chat_template_kwargs": {"reasoning_effort": "none"}}
 req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                              {"Content-Type": "application/json"})
 r = json.loads(urllib.request.urlopen(req, timeout=3600).read())
