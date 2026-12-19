@@ -34,6 +34,8 @@ Release candidate on nightly.
   (the prompt snapshot, at the prompt's end) did not keep them: after a reply longer than the ring, restoring the
   snapshot and continuing pooled that block from other tokens' keys, a slightly wrong key in the indexer's selection
   past 2k tokens. Snapshots now keep those up to 3 rows per attention layer.
+- **Qwen4: GGUFs with a BF16 PLE conv kernel load correctly** (#41). `ple_conv1d.weight` was read as F16 or F32
+  only: a BF16 copy (some community quants, e.g. VAL-APEX) was read as F32, garbage weights read past the tensor.
 - **Builds ~6x faster:** the GPU code is compiled per kernel by up to 8 `ocloc` processes at once (`INK_DEVICE_SPLIT`,
   `INK_LINK_JOBS`): the engine's compile step 1,680 -> 258 s on 24 threads, same load time and speed.
 - **Docker / installer: `tokenizers` pinned below 1.0.** tokenizers 1.0 dropped `Tokenizer.token_to_id`, which the

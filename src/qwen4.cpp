@@ -355,6 +355,11 @@ void quant_x(sycl::queue & q, const float * x, int n, const Q8 & o) {
     });
 }
 
+// element i of the PLE conv kernel (F32, F16 or BF16: some community GGUFs keep it in BF16)
+inline float ple_conv_w(const uint8_t * p, uint32_t type, size_t i) {
+    return type == q::F16 ? q::f16(p + 2 * i) : type == q::BF16 ? q::bf16(p + 2 * i) : ((const float *) p)[i];
+}
+
 // codebooks in local memory
 struct Cb {
     const uint32_t * g3xxs;
@@ -2965,7 +2970,7 @@ void Engine::ple(const float * res_in, float * res, int pos) {
         const int c = (int) i[0];
         float s = 0.0f;
         for (int k = 0; k < K; ++k) {
-            const float w = wt == q::F16 ? q::f16(wp + 2 * (k + K * c)) : ((const float *) wp)[k + K * c];
+            const float w = ple_conv_w(wp, wt, k + K * c);
             const int back = (K - 1 - k) * dil;  // tokens back
             const float x = back == 0 ? nrm[c] : hs[(size_t) (hist - back) * HD + c];
             s += w * x;
@@ -4167,7 +4172,7 @@ void Engine::ple_b(int T, int pos0, float * res) {
     q_.parallel_for(sycl::range<1>(HD), [=](sycl::id<1> i) {
         const int c = (int) i[0];
         float w[8];
-        for (int k = 0; k < K; ++k) w[k] = wt == q::F16 ? q::f16(wp + 2 * (k + K * c)) : ((const float *) wp)[k + K * c];
+        for (int k = 0; k < K; ++k) w[k] = ple_conv_w(wp, wt, k + K * c);
         for (int t = 0; t < T; ++t) {
             float s = 0.0f;
             for (int k = 0; k < K; ++k) {
@@ -8025,8 +8030,7 @@ void k_fple(sycl::queue & q, int T, const float * key, const float * val, float 
             for (int k = 0; k < 8; ++k)
                 for (int j = 0; j < K; ++j) {
                     const int c = e0 + k;
-                    w[k][j] = cwt == q::F16 ? (float) sycl::bit_cast<sycl::half>(*(const uint16_t *) (cw + 2 * (j + K * c)))
-                                            : ((const float *) cw)[j + K * c];
+                    w[k][j] = ple_conv_w(cw, cwt, j + K * c);
                 }
             for (int t = 0; t < T; ++t) {
                 float kv[8], qv[8], g[8];
