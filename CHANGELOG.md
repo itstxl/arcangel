@@ -14,6 +14,42 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **Qwen4: session cache on disk.** `ARCANGEL_SESSION_CACHE=/folder` (`--session-cache`) saves long
+  conversations' engine state (20,000+ tokens; ~13.4 KB a token), so they continue in about a second instead of
+  being read again (minutes at long context) after a restart, a sleep, or when more conversations are in use than
+  the RAM stash keeps. Saves append only what is new: when the server switches away, before a sleep, on SIGTERM,
+  and every 16k new tokens. Capped at `ARCANGEL_SESSION_CACHE_GB` (50), least recently used first. Saved state
+  is used only by the same model, K/V setting and engine build. C API: `ink_kv_layout`, `ink_rows_read` /
+  `ink_rows_write`, `ink_state_save` / `ink_state_load`. Metrics for both caches: `prompt_reused_tokens_total`
+  by source (`live`, `stash`, `disk`), the RAM stashes (bytes against the budget, stashes, switches back,
+  drops by reason, restore time) and the session cache's saves, loads, misses, evictions and errors.
+- **A long prompt whose last part changed no longer reads everything again** when an older stash or the session cache
+  holds a copy that ends before the change (a 160k-token conversation: ~165 s). The server compared how many tokens
+  each copy shares, and the live conversation always shared the most, though its state cannot be rewound. The RAM
+  stash now keeps up to six copies (was three; `ARCANGEL_STASH_RAM_GB` still caps it) and, when full, drops a
+  conversation's copies older than its last two first. The session cache keeps the states of a conversation's last
+  two saves (~65 MB more each), and no longer writes a whole second copy (~2 GB at 160k tokens) when an agent forks a
+  conversation for one reply. New metric
+  `prompt_reread_tokens_total`; `stash_drops_total` has `reason="outdated"`.
+- **Qwen4: a stashed conversation keeps the reply written after its prompt.** Switching away kept the conversation
+  only up to its last prompt's end, so the next turn read the model's own reply again (agents taking turns on a card:
+  ~10 s after a 9,236-token reply). A stash now holds the conversation up to the reply's end, with the state at the
+  prompt's end beside it for a reply that comes back changed. Replies under 128 tokens are still left out; a kept one
+  costs its tokens and ~65 MB for the second state, both counted in `ARCANGEL_STASH_RAM_GB`.
+- **Stashing when two conversations share a long start:** a conversation is now stashed whenever switching would lose
+  1,024+ of its tokens. Before, two agent sessions with the same long system prompt never stashed each other. The log
+  now says when a conversation is stashed, switched back to (with the restore time) or dropped.
+- **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
+  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps conversations in
+  host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
+  with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget).
+- **Sleep when idle:** `ARCANGEL_SLEEP_IDLE_SECONDS` (`--sleep-idle-seconds`), like llama.cpp's flag. After that
+  many seconds without a chat completion the engine closes, giving the card's VRAM (and pinned host RAM) back. The
+  next chat completion loads the model again first (a 503 if it cannot). `/health`, `/stats`, `/metrics`,
+  `/v1/models` and `/tokenize` answer without waking it. Off by default.
+
 ## v1.3.0
 
 Release candidate on nightly.
