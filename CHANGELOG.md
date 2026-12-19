@@ -14,6 +14,34 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **CPU experts (Qwen4 and Inkling): AVX-VNNI, AVX-VNNI-INT8 and AVX-512 VNNI kernels
+  (experimental).** The CPU expert kernels used AVX2's two-step int8 dot product (maddubs + madd, and a sign trick
+  for signed weights) on every CPU, Inkling's even on AVX-512 ones. Both engines now build their 256-bit kernels once
+  per instruction set and use the best the CPU has: AVX-512 VNNI (Qwen4: its 512-bit kernels; Inkling: the 256-bit
+  ones with the EVEX `vpdpbusd`, which Zen 4 has without AVX-VNNI), AVX-VNNI-INT8 (`vpdpbssd`, signed x signed: no
+  sign trick, the signs applied to the weights once instead of to each token's activations), AVX-VNNI (`vpdpbusd`),
+  AVX2. Qwen4: IQ3_XXS / IQ3_S / IQ4_XS change (with `Q4_CPU_IQ=1`, which these formats need for the CPU path;
+  the K-quants' scaled dots stay maddubs + madd, nothing to gain);
+  Inkling: all formats (Q2_0, IQ2_S / XXS / XS, IQ1_S, NVFP4, Q8_0, the K-quants, Q5_0). The integer sums are the
+  AVX2 ones in every set. The start-up log names the ISA (`offload: ... on the CPU (12 threads, AVX-VNNI)`,
+  `qwen4: cache misses computed on the CPU (12 threads, AVX-VNNI)`); `INK_CPU_ISA` / `Q4_CPU_ISA` =
+  `avx2|avxvnni|avxvnniint8|avx512` force one (one the CPU lacks: the best below it, with a log line).
+  `test-cpu-experts` and `test-qwen4-cpu` check every ISA the CPU has. Checked under Intel SDE (emulated Alder Lake,
+  Arrow Lake, Sapphire Rapids): every layer of Inkling's and Qwen4's Q2 and Q4 files matches the AVX2 results, and
+  testers' Intel CPUs (AVX-VNNI, Arrow Lake's AVX-VNNI-INT8) pass every layer too. Their decode was about 1-1.5% faster
+  on 6-core parts; AVX-512 speed is unmeasured: reports welcome, see
+  [docs/usage.md](docs/usage.md#cpu-experts-offloading).
+- **Qwen4 CPU experts: AVX-512 VNNI kernels (experimental).** The CPU computes the
+  hot-expert cache's misses with AVX2 kernels only, which on AVX-512 CPUs leaves their VNNI dot products (unsigned x
+  signed bytes into int32 in one instruction) and 512-bit vectors unused. Each kernel (Q4_K / Q5_K / Q6_K, IQ3_XXS,
+  IQ3_S, IQ4_XS; the one- and two-row ones) now has an AVX-512 version taking two 32-value blocks a vector, chosen at
+  start-up on CPUs with AVX-512 F / BW / VL / VNNI (Zen 4 / 5, Ice Lake and later); the start-up log names the ISA
+  (`(12 threads, AVX-512 VNNI)`), `Q4_CPU_ISA=avx2|avx512` overrides it, and other CPUs run the AVX2 kernels as
+  before. `test-qwen4-cpu` checks every ISA the CPU has. Checked under Intel SDE (emulated Sapphire Rapids); speed on
+  real AVX-512 hardware is unmeasured: reports welcome, see [docs/qwen4.md](docs/qwen4.md#cpu-experts-the-hot-expert-caches-misses).
+
 ## v1.3.0
 
 Release candidate on nightly.

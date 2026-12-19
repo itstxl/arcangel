@@ -8201,7 +8201,7 @@ void Engine::fused_alloc() {
                 hev_ = std::make_unique<HostEvents>(q_, 2);
                 if (!hev_->ok()) hev_.reset();
             }
-            std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads)\n", cpu_->threads());
+            std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads, %s)\n", cpu_->threads(), cpu_->isa());
         } else {  // say why: the misses are then read by the GPU from system RAM over PCIe (slower)
             std::string why;
             if (getenv("Q4_NO_CPU")) {
