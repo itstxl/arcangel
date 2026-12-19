@@ -157,8 +157,8 @@ each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt re
 **by Mistral AI** · `./install.sh --model mistral5` · API model `mistral-5-nano`
 
 A 95B-parameter mixture of experts (512 experts, 10 per token, ~7B active) with hybrid attention (Gated DeltaProduct
-+ sparse attention); text preview. ArcAngel caches experts on the card and in system RAM and reads the rest from SSD,
-with the CPU computing some of the misses; ~50 tok/s decoding and ~210 tok/s prompt reading on a B580 (IQ2_XXS).
+and sparse attention); text preview. ArcAngel caches experts on the card and in system RAM and reads the rest from
+SSD, with the CPU computing some of the misses; ~50 tok/s decoding and ~210 tok/s prompt reading on a B580 (IQ2_XXS).
 
 <details>
 <summary><b>Performance and recipes</b></summary>
