@@ -1,5 +1,13 @@
 #include "gguf_file.h"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdlib>
+#include <memory>
+#ifdef INK_IO_URING
+#include <liburing.h>
+#endif
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -18,7 +26,7 @@ const TypeInfo * type_info(uint32_t type) {
         {18, {"IQ3_XXS", 256, 98}}, {19, {"IQ1_S", 256, 50}},  {22, {"IQ2_S", 256, 82}},
         {23, {"IQ4_XS", 256, 136}}, {39, {"MXFP4", 32, 17}},  {40, {"NVFP4", 64, 36}},
         {20, {"IQ4_NL", 32, 18}},   {21, {"IQ3_S", 256, 110}},
-        {42, {"Q2_0", 64, 18}},
+        {42, {"Q2_0", 64, 18}},    {10, {"Q2_K", 256, 84}},
     };
     auto it = table.find(type);
     return it == table.end() ? nullptr : &it->second;
@@ -148,11 +156,136 @@ GgufFile::GgufFile(const std::string & path) {
         if (data_start + t.offset + t.n_bytes > size_) throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of the file");
         t.data = base + data_start + t.offset;
     }
+    const auto * arch = find("general.architecture");
+    if (arch && arch->s == "nemochonk") {
+        const auto same_file = "/proc/self/fd/" + std::to_string(fd_);
+        direct_fd_ = ::open(same_file.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    }
 }
 
 GgufFile::~GgufFile() {
     if (map_) munmap(map_, size_);
     if (fd_ >= 0) ::close(fd_);
+    if (direct_fd_ >= 0) ::close(direct_fd_);
+}
+
+namespace {
+
+bool read_at(int fd, unsigned char * out, size_t bytes, size_t offset) {
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t got = pread(fd, out + done, bytes - done, (off_t) (offset + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        done += (size_t) got;
+    }
+    return true;
+}
+
+constexpr size_t direct_page = 4096;
+
+bool is_resident(const uint8_t * at, size_t bytes) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(at);
+    const size_t offset = addr % direct_page;
+    const size_t pages = (bytes + offset + direct_page - 1) / direct_page;
+    thread_local std::vector<unsigned char> resident;
+    resident.resize(pages);
+    if (mincore(reinterpret_cast<void *>(addr - offset), pages * direct_page, resident.data()) != 0) return false;
+    return std::all_of(resident.begin(), resident.end(), [](unsigned char page) { return page & 1; });
+}
+
+
+struct ReadBuffer {
+    std::unique_ptr<uint8_t, decltype(&std::free)> aligned{nullptr, std::free};
+    size_t capacity = 0;
+    size_t start = 0, bytes = 0, skip = 0;
+    bool complete = false;
+
+    void prepare(size_t offset, size_t n, size_t file_size) {
+        complete = false;
+        start = offset / direct_page * direct_page;
+        skip = offset - start;
+        bytes = (n + skip + direct_page - 1) / direct_page * direct_page;
+        // Buffered reads cover an unaligned end of file and filesystems that reject direct I/O.
+        if (bytes > file_size - start) { bytes = 0; return; }
+        if (capacity >= bytes) return;
+        auto * p = static_cast<uint8_t *>(std::aligned_alloc(direct_page, bytes));
+        if (!p) throw std::bad_alloc();
+        aligned.reset(p);
+        capacity = bytes;
+    }
+};
+
+#ifdef INK_IO_URING
+struct ReadRing {
+    io_uring ring{};
+    bool ready = io_uring_queue_init(2, &ring, 0) == 0;
+    ~ReadRing() { if (ready) io_uring_queue_exit(&ring); }
+};
+#endif
+
+}  // namespace
+
+void GgufFile::read(std::span<const Read> requests) {
+    thread_local std::array<ReadBuffer, 2> buffers;
+    if (requests.size() > buffers.size()) throw std::runtime_error("gguf: too many simultaneous reads");
+    std::array<size_t, 2> offsets{};
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto & r = requests[i];
+        const auto * base = static_cast<const uint8_t *>(r.file->map_);
+        offsets[i] = (size_t) (r.source - base);
+        if (offsets[i] > r.file->size_ || r.bytes > r.file->size_ - offsets[i])
+            throw std::runtime_error("gguf: read outside file");
+        buffers[i].complete = false;
+        buffers[i].bytes = 0;
+        if (r.file->direct_fd_ >= 0 && !(r.try_page_cache && is_resident(r.source, r.bytes)))
+            buffers[i].prepare(offsets[i], r.bytes, r.file->size_);
+    }
+
+#ifdef INK_IO_URING
+    thread_local ReadRing async;
+    if (async.ready) {
+        int count = 0;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            auto & b = buffers[i];
+            if (!b.bytes) continue;
+            auto * sqe = io_uring_get_sqe(&async.ring);
+            if (!sqe) break;
+            io_uring_prep_read(sqe, requests[i].file->direct_fd_, b.aligned.get(), b.bytes, b.start);
+            io_uring_sqe_set_data64(sqe, i);
+            ++count;
+        }
+        int submitted = count ? io_uring_submit(&async.ring) : 0;
+        if (submitted < 0) submitted = 0;
+        for (int i = 0; i < submitted; ++i) {
+            io_uring_cqe * cqe = nullptr;
+            int status;
+            do { status = io_uring_wait_cqe(&async.ring, &cqe); } while (status == -EINTR);
+            if (status < 0) { submitted = -1; break; }
+            auto & b = buffers[io_uring_cqe_get_data64(cqe)];
+            b.complete = cqe->res >= 0 && (size_t) cqe->res == b.bytes;
+            io_uring_cqe_seen(&async.ring, cqe);
+        }
+        if (submitted != count) {
+            io_uring_queue_exit(&async.ring);
+            async.ready = false;
+        }
+    }
+#endif
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto & r = requests[i];
+        const auto & b = buffers[i];
+        if (b.complete || (b.bytes && read_at(r.file->direct_fd_, b.aligned.get(), b.bytes, b.start))) {
+            std::memcpy(r.dest, b.aligned.get() + b.skip, r.bytes);
+        } else if (!read_at(r.file->fd_, r.dest, r.bytes, offsets[i])) {
+            throw std::runtime_error("gguf: unable to read tensor data");
+        }
+    }
+}
+
+void GgufFile::prefetch(const uint8_t * p, size_t n) const {
+    const auto base = static_cast<const uint8_t *>(map_);
+    posix_fadvise(fd_, (off_t) (p - base), (off_t) n, POSIX_FADV_WILLNEED);
 }
 
 void GgufFile::release(const uint8_t * p, size_t n) const {

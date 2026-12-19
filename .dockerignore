@@ -14,3 +14,6 @@
 !server/requirements.txt
 !server/chat_template.sha256
 !server/tokenizer.sha256
+
+!profiles/
+!profiles/nano-q4.routes

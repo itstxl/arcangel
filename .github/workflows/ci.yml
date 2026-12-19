@@ -31,13 +31,14 @@ jobs:
 
       - name: Scripts, server and workflows parse
         run: |
-          bash -n install.sh uninstall.sh server/run.sh
+          for script in install.sh uninstall.sh server/run.sh; do bash -n "$script"; done
+          bash tests/test_nano_recipes.sh
           /tmp/venv/bin/python -m py_compile server/inkling_server.py
           /tmp/venv/bin/python -c "import glob, yaml; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml')]"
           awk -F'\t' '!/^#/ && NF && NF != 18 { print "cards.tsv: " $1 " has " NF " columns, want 18"; bad = 1 } END { exit bad }' cards.tsv
 
       - name: Server tests
-        run: /tmp/venv/bin/python -m pytest -q tests/test_spec_server.py tests/test_chat_template.py tests/test_session_cache.py
+        run: /tmp/venv/bin/python -m pytest -q tests/test_spec_server.py tests/test_chat_template.py tests/test_mistral5.py tests/test_session_cache.py
 
       - name: CPU kernel-math tests
         run: |
@@ -68,5 +69,6 @@ jobs:
           source /opt/intel/oneapi/setvars.sh >/dev/null
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DINK_AOT=OFF
           cmake --build build -j"$(nproc)"
+          ./build/test-mistral5-cpu
           # the server's library must not need the Level Zero development files (the image has the runtime only)
           ! readelf -d build/libinkling.so | grep -q 'NEEDED.*libze_loader.so\]'

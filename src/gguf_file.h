@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,15 @@ public:
     const GgufTensor * tensor(const std::string & name) const;
 
     uint64_t file_size() const { return size_; }
+    struct Read {
+        const GgufFile * file;
+        const uint8_t * source;
+        uint8_t * dest;
+        size_t bytes;
+        bool try_page_cache = false;
+    };
+    static void read(std::span<const Read> requests);
+    void prefetch(const uint8_t * p, size_t n) const;
     // Drop [p, p + n) of the mapping from this process and from the page cache once it has been copied: a 10-18 GB
     // model file otherwise fills the cache, and with a high vm.swappiness the kernel then swaps out other memory
     // (including offloaded experts) rather than dropping it.
@@ -73,6 +83,7 @@ public:
 private:
     void * map_ = nullptr;
     int fd_ = -1;
+    int direct_fd_ = -1;
     uint64_t size_ = 0;
     std::map<std::string, GgufValue> meta_;
     std::vector<GgufTensor> tensors_;
