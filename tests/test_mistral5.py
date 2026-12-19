@@ -1,3 +1,4 @@
+import ctypes
 import json
 import os
 import unittest
@@ -72,12 +73,19 @@ class Mistral5ParserTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO"), "requires a Nano GGUF and Intel Arc GPU")
 class Mistral5EngineTest(unittest.TestCase):
-    def test_prefill_and_partial_commit(self):
+    def open_engine(self, context, chunk):
         path = str(Path(os.environ["ARCANGEL_TEST_NANO"]).resolve())
         lib = Path(os.environ.get("ARCANGEL_TEST_LIB", "build/libinkling.so")).resolve()
-        engine = Engine(lib, path, 512, 16, kv_bits=16)
+        engine = Engine(lib, path, context, chunk, kv_bits=16)
+        engine.lib.ink_close.argtypes = [ctypes.c_void_p]
+        engine.lib.ink_close.restype = None
+        self.addCleanup(engine.lib.ink_close, engine.h)
         self.assertEqual(engine.arch, 2)
         tok = Tokenizer.from_file(str(gguf_assets(path, "mistral5") / "tokenizer.json"))
+        return engine, tok
+
+    def test_prefill_and_partial_commit(self):
+        engine, tok = self.open_engine(512, 16)
         prompt = '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Reply with just the word: ready[/INST]'
         tokens = tok.encode(prompt, add_special_tokens=False).ids
         engine.prefill(tokens, 0)
@@ -107,3 +115,25 @@ class Mistral5EngineTest(unittest.TestCase):
         engine.step(first, pos)
         engine.step(proposal[0], pos + 1)
         np.testing.assert_allclose(rolled_back, engine.logits, atol=2e-4, rtol=2e-5)
+
+    @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO_LONG"), "requires a long Nano prefill run")
+    def test_prefill_sparse_boundary(self):
+        engine, tok = self.open_engine(4096, 2048)
+        source = Path(__file__).read_text() * 4
+        ids = tok.encode("<s>[INST]Review this code.\n" + source, add_special_tokens=False).ids
+        # The first 2,048 keys use dense attention. Cross the boundary with a
+        # partial tile, then check the same final token on the decode path.
+        engine.prefill(ids[:2048], 0)
+        engine.check(engine.lib.ink_save(engine.h, 1, 2048))
+        engine.prefill(ids[2048:2113], 2048)
+        batch = engine.logits.copy()
+        self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), 2048)
+        engine.prefill(ids[2048:2112], 2048)
+        engine.step(ids[2112], 2112)
+
+        def log_probs(values):
+            x = values.astype(np.float64) - values.max()
+            return x - np.log(np.exp(x).sum())
+
+        a, b = log_probs(batch), log_probs(engine.logits)
+        self.assertLess(float(np.sum(np.exp(a) * (a - b))), 0.03)

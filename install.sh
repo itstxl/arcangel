@@ -1014,6 +1014,7 @@ ARCANGEL_CARD=$card
 ARCANGEL_MODEL=$(printf %q "$model")
 $([ $family = inkling ] && echo "ARCANGEL_ASSETS=$assets" || echo "# The tokenizer and chat template come from the GGUF.")
 $([ $family != mistral5 ] || printf '%s\n' "ARCANGEL_MISTRAL5_MIXED=$nano_mixed" "ARCANGEL_MTP=$nano_mtp")
+$([ "$setup" != nano-xxs ] || printf 'ARCANGEL_MISTRAL5_PROFILE=%q\n' "$REPO/profiles/nano-q4.routes")
 $([ "$setup" != nano-hybrid ] || printf 'ARCANGEL_MISTRAL5_COLD=%q\nARCANGEL_MISTRAL5_PROFILE=%q\nARCANGEL_MISTRAL5_HOT_EXPERTS=179\nARCANGEL_MISTRAL5_CPU_EXPERTS=2\nARCANGEL_MISTRAL5_CPU_MXFP4=1\n' "$nano_cold" "$REPO/profiles/nano-q4.routes")
 $([ -z "$nano_head" ] || printf 'ARCANGEL_MISTRAL5_MTP=%q\n' "$(dirname "$model")/$nano_head")
 ARCANGEL_CTX=$ctx
@@ -1146,6 +1147,7 @@ if [ "$setup" = nano-hybrid ]; then
   set_env ARCANGEL_MISTRAL5_CPU_MXFP4 1
 else
   for key in COLD PROFILE HOT_EXPERTS CPU_EXPERTS CPU_MXFP4; do unset_env "ARCANGEL_MISTRAL5_$key"; done
+  if [ "$setup" = nano-xxs ]; then set_env ARCANGEL_MISTRAL5_PROFILE /opt/arcangel/profiles/nano-q4.routes; fi
 fi
 # speculative decoding: the server reads these from the container's environment
 if [ $family = mistral5 ]; then

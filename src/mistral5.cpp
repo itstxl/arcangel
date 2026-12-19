@@ -8,6 +8,10 @@
 #include "quant.h"
 #include "weight_ops.h"
 
+#ifdef INK_MKL
+#include <oneapi/mkl.hpp>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -402,7 +406,12 @@ struct Engine::Impl {
     bool batch_experts = setting("ARCANGEL_MISTRAL5_BATCH_EXPERTS", 1, 1);
     std::vector<float> logits, host_scores;
     Pinned<float> host_routes, host_weights;
-    std::vector<int32_t> host_indices;
+    std::vector<int32_t> host_indices, selected, key_order;
+    int attn_tile;
+    int gemm_limit = 0;
+#ifdef INK_MKL
+    float * dense_keys = nullptr, * dense_values = nullptr, * dense_index = nullptr;
+#endif
     Pinned<int32_t> input_rows, output_rows;
     std::vector<std::vector<uint64_t>> route_counts;
     std::string profile_output;
@@ -708,7 +717,7 @@ Weight Engine::Impl::load_host(const std::string & name, int cols, int rows) {
 }
 
 Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int chunk)
-    : queue(q), memory(q), context(n_ctx), batch(chunk > 0 ? std::min(chunk, 1024) : setting("ARCANGEL_MISTRAL5_CHUNK", 512, 1024)) {
+    : queue(q), memory(q), context(n_ctx), batch(chunk) {
     open_shards(files, model);
     // Hybrid: the most routed experts (ARCANGEL_MISTRAL5_PROFILE) from this model, the rest from a smaller GGUF.
     if (const char * cold = getenv("ARCANGEL_MISTRAL5_COLD"); cold && *cold) open_shards(cold_files, cold);
@@ -899,6 +908,13 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         max_ff = std::max(max_ff, l.up.rows);
     }
 
+    const bool iq2 = std::any_of(layers.begin(), layers.end(), [](const Layer & l) {
+        return l.expert_hidden && l.expert_up.tensor->type == q::IQ2_XXS;
+    });
+    // Larger chunks amortize expert uploads. Leave space for the working set on a busy card.
+    const int preferred = iq2 && describe(queue.get_device()).free_bytes >= 4096 * mib ? 2048 : 512;
+    if (batch <= 0) batch = setting("ARCANGEL_MISTRAL5_CHUNK", preferred, 4096);
+    batch = std::clamp(batch, 1, std::min(context, 4096));
     residual = memory.device<float>((size_t) batch * width * streams);
     x = memory.device<float>((size_t) batch * width);
     y = memory.device<float>((size_t) batch * width);
@@ -913,8 +929,19 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     gate = memory.device<float>((size_t) batch * val);
     idx_q = memory.device<float>((size_t) batch * idx_dim * idx_heads);
     idx_weight = memory.device<float>((size_t) batch * idx_heads);
-    idx_scores = memory.device<float>(context);
-    attn_scores = memory.device<float>((size_t) heads * std::min(top_k, context));
+    // Limit the indexer scratch to 16 MiB even at million-token context.
+    attn_tile = std::min({batch, 64, std::max(1, (1 << 22) / context)});
+    idx_scores = memory.device<float>((size_t) attn_tile * context);
+#ifdef INK_MKL
+    if (batch >= 64 && top_k <= 4096 && idx_heads <= heads) {
+        gemm_limit = std::min({context, 2 * top_k, 4096});
+        const size_t size = (size_t) gemm_limit * head_dim;
+        dense_index = memory.device<float>((size_t) gemm_limit * idx_dim);
+        dense_keys = memory.device<float>(size);
+        dense_values = memory.device<float>(size);
+    }
+#endif
+    attn_scores = memory.device<float>((size_t) attn_tile * heads * std::max(gemm_limit, std::min(top_k, context)));
     wide = memory.device<float>((size_t) batch * std::max({max_ff, val, heads * head_dim}));
     output_device = memory.device<float>((size_t) std::min(batch, fast_check) * vocab);
     draft_pick = memory.host<int32_t>(1);
@@ -933,7 +960,8 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     expert_up = memory.device<float>((size_t) batch * n_used * max_expert_ff);
     expert_down = memory.device<float>((size_t) batch * n_used * latent);
     route_weights = memory.device<float>((size_t) batch * n_used);
-    indices = memory.device<int32_t>(std::min(top_k, context));
+    selected.resize((size_t) attn_tile * std::min(top_k, context));
+    indices = memory.device<int32_t>(selected.size());
     expert_inputs = memory.device<int32_t>((size_t) batch * n_used);
     expert_outputs = memory.device<int32_t>((size_t) batch * n_used);
     expert_ptrs = memory.device<const uint8_t *>((size_t) 2 * fast_check * n_used);
@@ -967,8 +995,9 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         host_parts.resize((size_t) batch * n_used * latent);
     }
     host_weights.allocate(memory, (size_t) batch * n_used);
-    host_scores.resize(std::max(context, n_experts));
-    host_indices.resize(std::max(context, n_experts));
+    host_scores.resize((size_t) attn_tile * context);
+    host_indices.resize(n_experts);
+    key_order.resize(context);
     input_rows.allocate(memory, (size_t) batch * n_used);
     output_rows.allocate(memory, (size_t) batch * n_used);
 
@@ -1019,8 +1048,14 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
                        queue.has_property<sycl::property::queue::enable_profiling>()
                            ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
                            : sycl::property_list{sycl::property::queue::in_order{}});
+    const bool preload = setting("ARCANGEL_MISTRAL5_PRELOAD", 1, 1);
+    if (preload && iq2 && copy_q && batch >= 128 && profile_path && *profile_path && !mixed &&
+        setting("ARCANGEL_MISTRAL5_STREAM", 1, 1)) {
+        constexpr size_t bytes = 72 * mib;
+        readers.stream_buffers(&*copy_q, memory.device<uint8_t>(bytes), memory.host<uint8_t>(bytes), bytes);
+    }
     if (early_route && async_route) route_job.worker = std::thread([this] { route_job.run(); });
-    if (setting("ARCANGEL_MISTRAL5_PRELOAD", 1, 1)) {
+    if (preload) {
         const auto t0 = std::chrono::steady_clock::now();
         size_t bytes = 0;
         for (auto & l : layers)
@@ -1119,32 +1154,51 @@ void Engine::Impl::delta(Layer & l, int count) {
     const auto * aa = alpha, * bb = beta, * g = gate, * decay = l.decay.floats(), * dt = l.dt.floats();
     const float min_decay = decay_min;
     auto * out = wide;
-    queue.parallel_for(sycl::nd_range<1>((size_t) val * key_width, key_width), [=](sycl::nd_item<1> it) {
-        const int column = it.get_group(0), h = column / value_width, i = it.get_local_id(0);
-        const size_t state_idx = (size_t) column * key_width + i;
-        float s = state[state_idx];
-        const auto group = it.get_group();
-        for (int t = 0; t < count; ++t) {
-            const auto * row = mix + (size_t) t * channels;
-            const float a = aa[t * groups_count + h] + dt[h];
-            const float softplus = sycl::fmax(a, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(a)));
-            s *= sycl::exp(sycl::fmax(min_decay, decay[h] * softplus));
-            for (int st = 0; st < steps; ++st) {
-                const float kv = row[key * (st + 1) + h * key_width + i];
-                const float vv = row[key * (steps + 1) + st * val + column];
-                const float b = bb[(t * steps + st) * groups_count + h];
-                const float sum = sycl::reduce_over_group(group, s * kv, sycl::plus<float>());
-                s += kv * (vv - sum) / (1.0f + sycl::exp(-b));
+    // A subgroup owns a state column during prefill. Keeping four values per lane
+    // avoids four work-group reductions and their barriers at every recurrent step.
+    auto recurrent = [&]<int lanes>() {
+        constexpr int elements = key_width / lanes;
+        queue.parallel_for(sycl::nd_range<1>((size_t) val * lanes, lanes), [=](sycl::nd_item<1> it)
+                           [[sycl::reqd_sub_group_size(32)]] {
+            const int column = it.get_group(0), h = column / value_width, i = it.get_local_id(0);
+            const size_t state_idx = (size_t) column * key_width + i;
+            float s[elements];
+            for (int j = 0; j < elements; ++j) s[j] = state[state_idx + j * lanes];
+            auto reduce = [&](float v) {
+                if constexpr (lanes == 32) return sycl::reduce_over_group(it.get_sub_group(), v, sycl::plus<float>());
+                else return sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>());
+            };
+            for (int t = 0; t < count; ++t) {
+                const auto * row = mix + (size_t) t * channels;
+                const float a = aa[t * groups_count + h] + dt[h];
+                const float softplus = sycl::fmax(a, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(a)));
+                const float factor = sycl::exp(sycl::fmax(min_decay, decay[h] * softplus));
+                for (auto & v : s) v *= factor;
+                for (int st = 0; st < steps; ++st) {
+                    const auto * kv = row + key * (st + 1) + h * key_width + i;
+                    const float vv = row[key * (steps + 1) + st * val + column];
+                    const float b = bb[(t * steps + st) * groups_count + h];
+                    float dot = 0;
+                    for (int j = 0; j < elements; ++j) dot += s[j] * kv[j * lanes];
+                    const float error = vv - reduce(dot);
+                    for (int j = 0; j < elements; ++j) s[j] += kv[j * lanes] * error / (1.0f + sycl::exp(-b));
+                }
+                float dot = 0;
+                for (int j = 0; j < elements; ++j) {
+                    if (saved_state && t + 1 < count) saved_state[(t + 1) * s_stride + state_idx + j * lanes] = s[j];
+                    dot += s[j] * row[h * key_width + i + j * lanes];
+                }
+                const float sum = reduce(dot);
+                if (i == 0) {
+                    const float z = g[t * val + column];
+                    out[t * val + column] = sum * sycl::rsqrt((float) key_width) * z / (1.0f + sycl::exp(-z));
+                }
             }
-            if (saved_state && t + 1 < count) saved_state[(t + 1) * s_stride + state_idx] = s;
-            const float sum = sycl::reduce_over_group(group, s * row[h * key_width + i], sycl::plus<float>());
-            if (i == 0) {
-                const float z = g[t * val + column];
-                out[t * val + column] = sum * sycl::rsqrt((float) key_width) * z / (1.0f + sycl::exp(-z));
-            }
-        }
-        state[state_idx] = s;
-    });
+            for (int j = 0; j < elements; ++j) state[state_idx + j * lanes] = s[j];
+        });
+    };
+    if (count > fast_check) recurrent.template operator()<32>();
+    else recurrent.template operator()<key_width>();
 
     const float epsilon = eps;
     const auto * norm = l.state_norm.floats();
@@ -1183,38 +1237,105 @@ void Engine::Impl::attention(Layer & l, int count, int pos, bool cache_only) {
     auto * iscores = idx_scores;
     auto * scores = attn_scores;
     auto * attn = wide;
-    for (int t = 0; t < count; ++t) {
+#ifdef INK_MKL
+    using namespace oneapi::mkl;
+    const bool gemm = dense_keys && count >= 64 && pos < gemm_limit;
+    if (gemm) {
+        // Expand the already rounded KV cache once for all dense tiles in the chunk.
+        float * dk = dense_keys, * dv = dense_values;
+        queue.parallel_for(sycl::range<1>((size_t) std::min(pos + count, gemm_limit) * d), [=](sycl::id<1> i) {
+            dk[i] = (float) keys[i];
+            dv[i] = (float) values[i];
+        });
+        if (pos + count > top_k) {
+            auto * di = dense_index;
+            queue.parallel_for(sycl::range<1>((size_t) std::min(pos + count, gemm_limit) * id),
+                               [=](sycl::id<1> i) { di[i] = (float) index_keys[i]; });
+        }
+    }
+#endif
+    for (int t = 0; t < count;) {
         const int seen = pos + t + 1;
-        const int span = std::min(seen, top_k);
+        // Keep a tile on one side of the sparse boundary. Each dense row only visits
+        // its causal prefix. Sparse rows have individual, position-sorted key lists.
         const bool sparse = seen > top_k;
+        const int nq = std::min({attn_tile, count - t, sparse ? attn_tile : top_k - seen + 1});
+        const int last = seen + nq - 1;
+        const bool rectangular = count >= 64 && last <= gemm_limit;
+        const int stride = rectangular ? last : std::min(last, top_k);
+        const int span = std::min(seen, top_k);
         if (sparse) {
-            queue.parallel_for(sycl::nd_range<1>((size_t) seen * id, id), [=](sycl::nd_item<1> it) {
-                const int p = it.get_group(0), i = it.get_local_id(0);
-                const float k = (float) index_keys[p * id + i];
+#ifdef INK_MKL
+            if (rectangular) {
+                // Reuse the attention workspace for all indexer heads, then the selected-key mask.
+                blas::row_major::gemm(queue, transpose::nontrans, transpose::trans, nq * ih, last, id, 1.0f,
+                                      iq + (size_t) t * ih * id, id, dense_index, id, 0.0f, scores, last);
+                queue.parallel_for(sycl::range<1>((size_t) nq * last), [=](sycl::id<1> i) {
+                    const int row = i[0] / last, p = i[0] % last;
+                    float sum = 0;
+                    for (int j = 0; j < ih; ++j)
+                        sum += sycl::fmax(0.0f, scores[(row * ih + j) * last + p]) * iw[(t + row) * ih + j];
+                    iscores[i] = sum;
+                });
+            } else
+#endif
+            queue.parallel_for(sycl::nd_range<1>((size_t) nq * last * id, id), [=](sycl::nd_item<1> it) {
+                const int pair = it.get_group(0), i = it.get_local_id(0);
+                const int row = pair / last, p = pair % last;
+                if (p >= seen + row) return;
+                const float k = (float) index_keys[(size_t) p * id + i];
                 float s = 0;
                 for (int head = 0; head < ih; ++head) {
-                    const float prod = iq[(t * ih + head) * id + i] * k;
+                    const float prod = iq[((t + row) * ih + head) * id + i] * k;
                     const float dot = sycl::reduce_over_group(it.get_group(), prod, sycl::plus<float>());
-                    s += sycl::fmax(0.0f, dot) * iw[t * ih + head];
+                    s += sycl::fmax(0.0f, dot) * iw[(t + row) * ih + head];
                 }
-                if (i == 0) iscores[p] = s;
+                if (i == 0) iscores[pair] = s;
             });
-            queue.memcpy(host_scores.data(), iscores, (size_t) seen * sizeof(float)).wait_and_throw();
-            std::iota(host_indices.begin(), host_indices.begin() + seen, 0);
-            std::nth_element(host_indices.begin(), host_indices.begin() + span, host_indices.begin() + seen,
-                             [&](int a, int b) { return host_scores[a] == host_scores[b] ? a < b : host_scores[a] > host_scores[b]; });
-            std::sort(host_indices.begin(), host_indices.begin() + span);
-            queue.memcpy(sel, host_indices.data(), (size_t) span * sizeof(int32_t)).wait_and_throw();
+            queue.memcpy(host_scores.data(), iscores, (size_t) nq * last * sizeof(float)).wait_and_throw();
+            for (int row = 0; row < nq; ++row) {
+                const auto * score = host_scores.data() + row * last;
+                auto begin = key_order.begin(), end = begin + seen + row;
+                std::iota(begin, end, 0);
+                std::nth_element(begin, begin + span, end, [&](int a, int b) {
+                    return score[a] == score[b] ? a < b : score[a] > score[b];
+                });
+                auto * dst = selected.data() + row * span;
+                // For short prefixes, scanning against the first excluded key avoids sorting top_k indices.
+                if (seen + row <= 8 * span) {
+                    const int cut = begin[span];
+                    for (int j = 0; j < seen + row; ++j)
+                        if (score[j] > score[cut] || (score[j] == score[cut] && j < cut)) *dst++ = j;
+                } else {
+                    std::copy_n(begin, span, dst);
+                    std::sort(dst, dst + span);
+                }
+            }
+            queue.memcpy(sel, selected.data(), (size_t) nq * span * sizeof(int32_t)).wait_and_throw();
         }
         constexpr int subgroup = 16;
         constexpr int per_group = wg / subgroup;
-        const size_t score_groups = ((size_t) h * span + per_group - 1) / per_group;
+        const size_t score_groups = ((size_t) nq * h * stride + per_group - 1) / per_group;
+#ifdef INK_MKL
+        if (rectangular) {
+            if (sparse) {
+                queue.memset(iscores, 0, (size_t) nq * last * sizeof(float));
+                queue.parallel_for(sycl::range<1>((size_t) nq * span), [=](sycl::id<1> i) {
+                    iscores[(i[0] / span) * last + sel[i]] = 1;
+                });
+            }
+            blas::row_major::gemm(queue, transpose::nontrans, transpose::trans, nq * h, stride, d,
+                                  1.0f / std::sqrt((float) d), query + (size_t) t * h * d, d, dense_keys, d, 0.0f, scores, stride);
+        } else
+#endif
         queue.parallel_for(sycl::nd_range<1>(score_groups * wg, wg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
             const int pair = it.get_group(0) * per_group + sg.get_group_id()[0];
-            if (pair >= h * span) return;
-            const int head = pair / span, j = pair % span, p = sparse ? sel[j] : j;
-            const auto * q = query + (t * h + head) * d;
+            if (pair >= nq * h * stride) return;
+            const int row = pair / stride, j = pair % stride;
+            if (!sparse && j >= span + row / h) return;
+            const int p = sparse ? sel[(row / h) * span + j] : j;
+            const auto * q = query + (t * h + row) * d;
             const auto * k = keys + p * d;
             float sum = 0;
             const int lane = sg.get_local_id()[0];
@@ -1222,26 +1343,42 @@ void Engine::Impl::attention(Layer & l, int count, int pos, bool cache_only) {
             sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
             if (lane == 0) scores[pair] = sum * sycl::rsqrt((float) d);
         });
-        queue.parallel_for(sycl::nd_range<1>((size_t) h * wg, wg), [=](sycl::nd_item<1> it) {
+        queue.parallel_for(sycl::nd_range<1>((size_t) nq * h * wg, wg), [=](sycl::nd_item<1> it) {
             const int head = it.get_group(0), i = it.get_local_id(0);
-            auto * s = scores + head * span;
+            auto * s = scores + head * stride;
+            const int length = sparse ? stride : span + head / h;
+            if (rectangular && sparse)
+                for (int p = i; p < stride; p += wg)
+                    if (!iscores[(head / h) * stride + p]) s[p] = -INFINITY;
             float max_score = -INFINITY;
-            for (int p = i; p < span; p += wg) max_score = sycl::fmax(max_score, s[p]);
+            for (int p = i; p < length; p += wg) max_score = sycl::fmax(max_score, s[p]);
             max_score = sycl::reduce_over_group(it.get_group(), max_score, sycl::maximum<float>());
             float sum = 0;
-            for (int p = i; p < span; p += wg) {
+            for (int p = i; p < length; p += wg) {
                 s[p] = sycl::exp(s[p] - max_score);
                 sum += s[p];
             }
             sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-            for (int p = i; p < span; p += wg) s[p] /= sum;
+            for (int p = i; p < length; p += wg) s[p] /= sum;
+            for (int p = length + i; p < stride; p += wg) s[p] = 0;
         });
-        queue.parallel_for(sycl::range<1>((size_t) h * d), [=](sycl::id<1> i) {
+#ifdef INK_MKL
+        if (rectangular) {
+            blas::row_major::gemm(queue, transpose::nontrans, transpose::nontrans, nq * h, d, stride,
+                                  1.0f, scores, stride, dense_values, d, 0.0f, attn + (size_t) t * h * d, d);
+        } else
+#endif
+        queue.parallel_for(sycl::range<1>((size_t) nq * h * d), [=](sycl::id<1> i) {
             const int head = i[0] / d, col = i[0] % d;
             float sum = 0;
-            for (int p = 0; p < span; ++p) sum += scores[head * span + p] * (float) values[(sparse ? sel[p] : p) * d + col];
+            const int length = sparse ? stride : span + head / h;
+            for (int p = 0; p < length; ++p) {
+                const int key = sparse ? sel[(head / h) * span + p] : p;
+                sum += scores[head * stride + p] * (float) values[(size_t) key * d + col];
+            }
             attn[(size_t) t * h * d + i[0]] = sum;
         });
+        t += nq;
     }
     mul(queue, l.wo, wide, y, count);
 }
@@ -1320,25 +1457,27 @@ Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il) 
             output_rows[at++] = pos;
         }
     }
-    // Decode on the routing thread: the main thread queues these copies (in finish_experts) to keep the queue's lock
-    // out of the upload path.
-    const bool deferred = route_job.active;
-    if (!deferred) {
-        queue.memcpy(expert_inputs, input_rows.data(), (size_t) at * sizeof(int32_t));
-        queue.memcpy(expert_outputs, output_rows.data(), (size_t) at * sizeof(int32_t));
-        queue.memcpy(route_weights, host_weights.data(), (size_t) at * sizeof(float));
-    }
     const int ff = l.expert_hidden;
-    tick(P_ROUTE);
     // Decode: the routed experts in a few launches (one per projection and format group) instead of three each.
     // The layer's experts keep their GPU slots until the launches are queued (ExpertCache pins them).
     // Checks (a few tokens) too, while the layer's GPU slots hold every routed expert at once (the launches follow
     // the visit).
     const bool batched = batch_experts && !cpu && count <= std::min(batch, fast_check) &&
                          (count == 1 ? (int) work.size() == used : (int) work.size() <= l.experts->gpu_slots());
+    // Decode on the routing thread: the main thread queues these copies (in finish_experts) to keep the queue's lock
+    // out of the upload path.
+    const bool deferred = route_job.active && batched;
+    if (!deferred) {
+        queue.memcpy(expert_inputs, input_rows.data(), (size_t) at * sizeof(int32_t));
+        queue.memcpy(expert_outputs, output_rows.data(), (size_t) at * sizeof(int32_t));
+        queue.memcpy(route_weights, host_weights.data(), (size_t) at * sizeof(float));
+    }
+    tick(P_ROUTE);
     const bool chunk_dp4a = dp4a_experts && count > 1 && !cpu && m % 256 == 0 && ff % 256 == 0;
     if (chunk_dp4a) quantize_blocks(queue, latent_in, count * m, chunk_q, chunk_d, false);
-    const bool overlap = early && copy_q && !cpu;
+    // A prefill can reuse a device slot within the same layer. Keep uploads and their
+    // consumers in order when the full working set does not fit.
+    const bool overlap = early && copy_q && !cpu && batched;
     if (overlap) readers.copy_queue(&*copy_q);
     struct Restore {
         ExpertReaders & r;
@@ -1494,6 +1633,13 @@ void Engine::Impl::report_timeline() {
 }
 
 void Engine::Impl::route_begin(Layer & l, int count) {
+#ifdef INK_MKL
+    if (count >= 16 && l.router.type == q::F32) {
+        using namespace oneapi::mkl;
+        blas::row_major::gemm(queue, transpose::nontrans, transpose::trans, count, n_experts, width,
+                              1.0f, routed, width, l.router.floats(), width, 0.0f, route_logits, n_experts);
+    } else
+#endif
     mul(queue, l.router, routed, route_logits, count);
     // Add selection bias on the GPU, leaving the router logits intact for the mixture weights.
     const auto * bias = l.bias.floats();
@@ -1669,7 +1815,7 @@ void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, boo
         if (predict && count == 1) predict_routes(il);
         read_connection(x, l.attn.read, l.attn_norm, residual, count);
         if (l.expert_hidden) read_connection(routed, l.moe_read, l.pre_exp_norm, residual, count);
-        if (early_route && count <= std::min(batch, fast_check) && l.experts && cpu_tokens < 1) {
+        if (early_route && l.experts && cpu_tokens < 1) {
             route_begin(l, count);
             if (async_route && route_job.worker.joinable() && !prof.active)
                 route_job.start([this, &l, il, count] { return route_visit(l, count, (size_t) il); });

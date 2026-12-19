@@ -52,6 +52,8 @@ public:
     ~ExpertReaders();
     // The caller waited for the whole queue: every host slot the GPU read so far may be reused.
     void drained();
+    // Shared staging buffers for pipelined native expert uploads during long prompts.
+    void stream_buffers(sycl::queue * copy, uint8_t * device, uint8_t * host, size_t bytes);
     // Uploads on a second queue (nullptr: the cache's queue). The caller orders the kernels that read them after it.
     void copy_queue(sycl::queue * queue);
     // Diagnostics: collect the upload events (nullptr: off).
@@ -64,8 +66,8 @@ private:
 };
 
 // Each layer owns a fixed share of the GPU and host budgets. Expert precision is selected at load time; moving a
-// weight between tiers leaves its precision unchanged. The host tier is pinned and inclusive: an expert read from
-// the SSD lands in RAM first, so dropping it from the GPU needs no copy back.
+// weight between tiers leaves its precision unchanged. A profiled IQ2 preload uses disjoint GPU and pinned RAM
+// slots. Streaming a prompt through temporary banks leaves those placements intact.
 class ExpertCache {
 public:
     ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
@@ -85,7 +87,7 @@ public:
     void prefetch(std::span<const int32_t> experts);
     // GPU slots of the smallest pool: a visit with at most this many experts keeps them all resident until it returns.
     int gpu_slots() const;
-    // Fill the free RAM slots from the SSD (most routed experts first); returns the bytes read.
+    // Fill GPU (profiled IQ2 only) and RAM from SSD, most routed first. Returns pinned RAM bytes.
     size_t preload(ExpertReaders & readers);
     size_t device_bytes() const;
     size_t host_bytes() const;

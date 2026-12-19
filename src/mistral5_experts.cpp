@@ -88,6 +88,9 @@ struct ExpertReaders::Impl {
     uint8_t * staging = nullptr;
     size_t capacity = 0;
     std::optional<sycl::context> context;
+    sycl::queue * stream = nullptr;
+    uint8_t * stream_device = nullptr, * stream_host = nullptr;
+    size_t stream_bytes = 0;
     bool gpu_pack = true;
     ExpertPolicy policy;
     // Host slots the GPU may still be reading (zero-copy kernels, asynchronous uploads) carry the sequence number of
@@ -180,6 +183,12 @@ struct ExpertReaders::Impl {
 ExpertReaders::ExpertReaders(int threads, bool pack, ExpertPolicy policy)
     : impl_(std::make_unique<Impl>(threads, pack, policy)) {}
 ExpertReaders::~ExpertReaders() = default;
+void ExpertReaders::stream_buffers(sycl::queue * copy, uint8_t * device, uint8_t * host, size_t bytes) {
+    impl_->stream = copy;
+    impl_->stream_device = device;
+    impl_->stream_host = host;
+    impl_->stream_bytes = bytes;
+}
 void ExpertReaders::drained() { impl_->drained = impl_->zc_seq; }
 void ExpertReaders::copy_queue(sycl::queue * queue) { impl_->copy = queue; }
 void ExpertReaders::trace_uploads(std::vector<sycl::event> * events) { impl_->traced = events; }
@@ -224,7 +233,7 @@ struct ExpertCache::Impl {
             if (peak) for (size_t i = 0; i < profile.size(); ++i)
                 entries[i].hits = (unsigned) (16.0 * profile[i] / peak);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return profile[a] > profile[b]; });
-        ranked = order;
+            if (peak) ranked = order;
         }
         const int native = mixed ? std::min(hot, (int) entries.size()) : (int) entries.size();
         const int cold = (int) entries.size() - native;
@@ -455,6 +464,13 @@ size_t ExpertCache::preload(ExpertReaders & readers) {
         const auto & h = cache.hosts[i];
         room[i] = (size_t) std::count(h.owners.begin(), h.owners.end(), -1);
     }
+    // A routing profile lets us populate disjoint GPU and RAM tiers before the first prompt.
+    // Restrict this to native IQ2 models so mixed-precision conversion stays on demand.
+    auto & gpu = cache.pools[0];
+    const size_t device_slots = !cache.mixed && !cache.ranked.empty() &&
+        cache.up.tensor->type == q::IQ2_XXS ? gpu.owners.size() : 0;
+    room[0] += device_slots;
+    size_t next_device = 0;
     for (int id : order) {
         auto & e = cache.entries[id];
         if (e.hslot >= 0 || e.slot >= 0 || cache.converted(id)) continue;
@@ -475,7 +491,15 @@ size_t ExpertCache::preload(ExpertReaders & readers) {
         auto fresh = f.get();
         auto & e = cache.entries[id];
         const auto & host = cache.hosts[e.hot ? 0 : 1];
-        if (fresh.convert || fresh.data.size() != host.slot_bytes || !cache.take_host_slot(e, pool)) continue;
+        if (fresh.convert || fresh.data.size() != host.slot_bytes) continue;
+        if (next_device < device_slots) {
+            cache.queue.memcpy(gpu.data + next_device * gpu.slot_bytes, fresh.data.data(), gpu.slot_bytes).wait_and_throw();
+            gpu.owners[next_device] = id;
+            e.slot = (int) next_device++;
+            e.released = true;
+            continue;
+        }
+        if (!cache.take_host_slot(e, pool)) continue;
         std::memcpy(cache.host_data(e), fresh.data.data(), fresh.data.size());
         e.host_at = ++cache.clock;
         loaded += fresh.data.size();
@@ -502,7 +526,8 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
     const bool cpu = host_input && !pool.workers.empty() && cpu_supported(up.type, cache.down.tensor->type);
     pool.cpu_jobs = cpu;
     pool.prefill = tokens > 1;
-    const size_t window = pool.workers.size() * 2;
+    // Read ahead while the GPU is working through resident experts.
+    const size_t window = tokens >= 128 && pool.stream ? 64 : pool.workers.size() * 2;
     std::vector<std::future<PackedExpert>> pending(tasks.size());
     size_t next = 0, outstanding = 0;
     for (const auto & t : tasks) cache.entries.at(t.id).layer = true;
@@ -578,6 +603,66 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
             }
         };
         top_up();
+        // The routing readback drains the previous layer. Within a layer, overlap
+        // transfers with resident work, then rotate three banks of streamed weights.
+        // An upload must finish before its bank is read, and the last projection
+        // must finish before the next upload can overwrite the device bank.
+        constexpr size_t banks = 3;
+        const size_t bytes = cache.pools[0].slot_bytes;
+        const size_t batch = pool.stream_bytes / banks / bytes;
+        if (tokens >= 128 && pool.stream && batch && !cpu && !cache.mixed &&
+            !cache.ranked.empty() && up.type == q::IQ2_XXS) {
+            auto & copy = *pool.stream;
+            auto & compute = cache.queue;
+            std::array<sycl::event, banks> uploaded, consumed;
+            size_t first = 0;
+            while (first < order.size() && cache.entries[tasks[order[first]].id].slot >= 0) ++first;
+            const auto resident = [&] {
+                for (size_t j = 0; j < first; ++j) {
+                    const auto & task = tasks[order[j]];
+                    auto & e = cache.entries[task.id];
+                    e.gpu_at = ++cache.clock;
+                    run(task, cache.weights(task.id, cache.pools[0], e.slot));
+                }
+            };
+            if (first == order.size()) resident();
+            for (size_t start = first, turn = 0; start < order.size(); start += batch, ++turn) {
+                const size_t bank = turn % banks, end = std::min(start + batch, order.size());
+                if (turn >= banks) copy.ext_oneapi_submit_barrier({consumed[bank]});
+                Impl::Pool stage;
+                stage.data = pool.stream_device + bank * batch * bytes;
+                stage.slot_bytes = bytes;
+                bool waited = false;
+                for (size_t j = start; j < end; ++j) {
+                    const size_t i = order[j], offset = (j - start) * bytes;
+                    auto & e = cache.entries[tasks[i].id];
+                    const uint8_t * src;
+                    if (e.hslot >= 0) {
+                        e.host_at = ++cache.clock;
+                        src = cache.host_data(e);
+                    } else {
+                        if (!waited && turn >= banks) uploaded[bank].wait_and_throw();
+                        waited = true;
+                        auto fresh = pending[i].get();
+                        --outstanding;
+                        top_up();
+                        auto * dst = pool.stream_host + bank * batch * bytes + offset;
+                        std::memcpy(dst, fresh.data.data(), bytes);
+                        src = dst;
+                    }
+                    copy.memcpy(stage.data + offset, src, bytes);
+                }
+                uploaded[bank] = copy.ext_oneapi_submit_barrier();
+                if (!turn) resident();
+                compute.ext_oneapi_submit_barrier({uploaded[bank]});
+                for (size_t j = start; j < end; ++j) {
+                    const auto & task = tasks[order[j]];
+                    run(task, cache.weights(task.id, stage, (int) (j - start)));
+                }
+                consumed[bank] = compute.ext_oneapi_submit_barrier();
+            }
+            return;
+        }
         for (const size_t i : order) {
             top_up();
             if (pending[i].valid()) --outstanding;
@@ -597,6 +682,7 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
             cache.queue.memcpy(device_output + off, host_output + off, latent * sizeof(float));
         }
     } catch (...) {
+        if (pool.stream) pool.stream->wait();
         for (auto & f : pending) if (f.valid()) f.wait();
         for (auto & e : cache.entries) e.in_use = false;
         throw;

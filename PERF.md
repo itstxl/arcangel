@@ -1,5 +1,33 @@
 # Performance notes
 
+## Mistral 5 Nano IQ2_XXS prefill on B580 (2026-12-19)
+
+The 12 GB B580 shared the desktop. The engine used 98,304 context capacity, 16-bit KV, a 12 GiB
+expert RAM budget and oneMKL. Input was the same code review prompt with the source of
+`src/mistral5.cpp` from `6a7d07f`. The benchmark restores the empty sequence before each pass.
+Model loading and tokenization are excluded. The first run includes any first-use kernel costs.
+
+| Tokens | 6a7d07f first / second (tok/s) | Optimized JIT first / second (tok/s) | Final-position KL vs 6a7d07f |
+| ---: | ---: | ---: | ---: |
+| 2,048 | 156 / 164 | 577 / 590 | 0.00471 |
+| 4,096 | 131 / 132 | 526 / 538 | 0.00031 |
+
+Both next-token choices matched. These are two positions, not a model-wide quality evaluation.
+The original 1,024-token `iqbench/prefill.py` prompt measured 424 / 447 tok/s at 8K capacity.
+Prompt length matters because reading a larger chunk amortizes expert transfers. Past position 4,096
+the indexer and attention use the sparse gather path. Full-length 96K prompts remain untested.
+
+The `nano-xxs` installer now supplies the existing routing profile. It places different weights
+in VRAM and RAM, then streams misses in three banks while resident experts run. Large expert
+groups use int8 XMX. The mixer uses subgroup reductions, and the router and tiled attention
+use FP32 oneMKL products with a causal or indexer-selected mask.
+
+```sh
+git show 6a7d07f:src/mistral5.cpp > /tmp/nano-input.cpp
+export ARCANGEL_MISTRAL5_PROFILE="$PWD/profiles/nano-q4.routes" ARCANGEL_MISTRAL5_RAM_MB=12288
+python bench/mistral5_prefill.py /path/to/model-IQ2_XXS.gguf --input /tmp/nano-input.cpp --context 98304 --tokens 4096
+```
+
 ## Mistral 5 Nano hybrid with 179 Q4 experts (2026-12-18, B580)
 
 With a fixed 16 GiB RAM cache, a 44-token prompt and 96 greedy steps, extending CPU offload to
