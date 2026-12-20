@@ -21,12 +21,14 @@ Released 2026-12-20.
 - **Mistral 5 Nano (NemoChonk) on Intel Arc.** ArcAngel now serves the 95B-parameter, ~7B-active text preview on
   discrete Arc GPUs with expert caching across VRAM, system RAM and SSD. Install with
   `./install.sh --model mistral5`. Only the B580 has been tested for Nano; other card recipes are estimates.
-- **ArcAngel Seraph: Q4-comparable HumanEval+ in a smaller download.** The single-file Hybrid 179 model is
-  [on Hugging Face](https://huggingface.co/Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF).
-  At 34.9 GiB it is 70.2% of the 49.7 GiB Q4 quant; `--setup nano-hybrid` downloads it directly. On 164
-  HumanEval tasks, Seraph scored 95.7% base / 90.9% plus and Q4 scored 95.1% / 90.9%. Both used greedy
-  decoding, low reasoning, 8K context and a 6,144-token output cap; four Seraph and three Q4 answers reached
-  the cap. One task is 0.61 percentage points, so this is not evidence of a general quality advantage.
+- **ArcAngel Seraph: Q4-level coding scores in 30% less space.** Seraph is our own single-file build of Mistral 5
+  Nano. For each layer it keeps the 179 most-routed experts (of 512) from Unsloth's UD-Q4_K_XL and takes the rest
+  from IQ2_XXS, using routing statistics we measured. At 34.9 GiB it is 29.8% smaller than the 49.7 GiB Q4 quant.
+  On 164 EvalPlus HumanEval tasks it scored 95.7% base / 90.9% plus and Q4 scored 95.1% / 90.9% (greedy decoding,
+  low reasoning, 8K context, 6,144-token output cap; four Seraph and three Q4 answers reached the cap). Outputs are
+  not identical to Q4 (87% top-1 token agreement), and one task is 0.61 percentage points, so this is not evidence of
+  a general quality advantage. [Download it on Hugging Face](https://huggingface.co/Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF)
+  or install with `--setup nano-hybrid`.
 - **Nano IQ2_XXS: faster prompt reading and fresh code.** On a shared B580, a 4,096-token code prompt read at
   526–538 tok/s at 96K capacity; a 1,024-token prompt read at 424–447 tok/s at 8K. On three fresh-code server
   prompts, decode averaged 43.5 tok/s with the automatic ~14 GiB expert RAM cache and copy drafting off. These
