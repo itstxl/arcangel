@@ -52,13 +52,15 @@ dflash2=1
 tp=0  # 1: the model split across two cards (tensor parallel, EXPERIMENTAL): Inkling's --setup dual, Qwen4's --dual
 family=inkling  # or qwen4 (--model qwen4, or picked from a menu when no --model is given)
 model_set=0
-nano_mtp=0 nano_mixed=0 nano_head="" nano_cold=""
+nano_mtp=0 nano_mixed=0 nano_head=""
 NANO_Q2_REPO=ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF
 NANO_Q2_REV=5b23cecc099385045e5a93341377e3996b42a536
 NANO_XXS_REPO=AtomicChat/NemoChonk-Nano-95B-A7B-GGUF
 NANO_XXS_REV=bba6846a4e3ac82f21905d03d70607fab2810fda
 NANO_Q4_REPO=unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF
 NANO_Q4_REV=25d0e9572ce7fec24a70273d1b1e745f5f052290
+NANO_SERAPH_REPO=Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF
+NANO_SERAPH_REV=c729dd08e5215589b284df5633e4d1449ba33aae
 NANO_PREFIX=NemoChonk-Nano-95B-A7B-Preview
 
 usage() {
@@ -79,7 +81,7 @@ Options:
   --model qwen4      install Qwen4-35B-A3B (unsloth/Qwen4-35B-A3B-GGUF) instead of Inkling 2 Mini; its experts
                      stay in system RAM (Q2: 12.8 GiB, Q4: 20.4 GiB) with a hot-expert cache on the card
   --model mistral5   install Mistral 5 Nano with tiered expert storage (preview)
-  --setup nano-xxs|nano-hybrid|nano-q2|nano-q4  Mistral recipes: IQ2_XXS, Q4 + IQ2_XXS (179 hot, CPU offload), IQ2_M or UD-Q4_K_XL
+  --setup nano-xxs|nano-hybrid|nano-q2|nano-q4  Mistral recipes: IQ2_XXS, Seraph single-file hybrid (179 hot, CPU offload), IQ2_M or UD-Q4_K_XL
   --mixed-experts    use 2-bit cold MXFP4 experts with Mistral; ARCANGEL_MISTRAL5_PROFILE keeps the hot experts native
   --mtp              enable Mistral's MTP head (nano-q2 / nano-q4); download the separate head when using nano-q4
   --models-dir DIR   where to download models (default: $DATA/models)
@@ -214,6 +216,8 @@ nano_files() {
     mkdir -p "$dir"
     if [ "$setup" = nano-xxs ]; then
       nano_fetch "$NANO_XXS_REPO" "$NANO_XXS_REV" "$NANO_PREFIX-IQ2_XXS/$gguf_name" 28946523744 "$dir"
+    elif [ "$setup" = nano-hybrid ]; then
+      nano_fetch "$NANO_SERAPH_REPO" "$NANO_SERAPH_REV" "$gguf_name" 37490011776 "$dir"
     elif [ "$setup" = nano-q2 ]; then
       nano_fetch "$NANO_Q2_REPO" "$NANO_Q2_REV" "$gguf_name" 37037981248 "$dir"
     else
@@ -223,17 +227,6 @@ nano_files() {
   fi
   [ -f "$model" ] || die "no such file: $model"
   model=$(realpath "$model")
-  if [ "$setup" = nano-hybrid ]; then
-    dir=$(dirname "$model")
-    local cold_name=$NANO_PREFIX-IQ2_XXS.gguf
-    nano_cold=$(nano_find "$cold_name")
-    if [ -f "$dir/$cold_name" ] || [ -z "$nano_cold" ]; then nano_cold=$dir/$cold_name; fi
-    nano_fetch "$NANO_XXS_REPO" "$NANO_XXS_REV" "$NANO_PREFIX-IQ2_XXS/$cold_name" 28946523744 "$(dirname "$nano_cold")"
-    if [ "$route" = docker ] && [ "$nano_cold" != "$dir/$cold_name" ]; then
-      ln "$nano_cold" "$dir/$cold_name" || die "Docker needs $cold_name alongside the Q4 shards. Place a copy there and retry."
-    fi
-    nano_cold=$(realpath "$nano_cold")
-  fi
   if [ "$nano_mtp" = 1 ] && [ "$setup" = nano-q4 ]; then
     dir=$(dirname "$model")
     nano_head=mtp-$NANO_PREFIX-Q8_0.gguf
@@ -367,7 +360,7 @@ if [ $family = mistral5 ]; then
   if [ -z "$setup" ] && [ "$yes" = 0 ] && [ "$build_only" = 0 ]; then
     echo "  1) Speed    nano-xxs (AtomicChat IQ2_XXS, 27 GiB)"
     if [ "$nano_quality" = nano-hybrid ]; then
-      echo "  2) Quality  nano-hybrid (179 hot Q4 experts per layer, IQ2_XXS cold, CPU offload, 76.7 GiB)"
+      echo "  2) Quality  nano-hybrid / Seraph (179 hot Q4 experts per layer, IQ2_XXS cold, CPU offload, 34.9 GiB)"
     else
       echo "  2) Quality  nano-q4 (Unsloth UD-Q4_K_XL, 49.7 GiB)"
     fi
@@ -380,19 +373,15 @@ if [ $family = mistral5 ]; then
     nano-xxs|xxs) setup=nano-xxs; quant=IQ2_XXS; gguf_name=$NANO_PREFIX-IQ2_XXS.gguf
       [ "$nano_mtp" = 0 ] || die "the IQ2_XXS file has no MTP head: use --setup nano-q2 or nano-q4 with --mtp" ;;
     nano-q2|q2) setup=nano-q2; quant=IQ2_M; gguf_name=$NANO_PREFIX-IQ2_M.gguf ;;
-    nano-hybrid|nano-q4|q4)
-      if [ "$setup" = nano-hybrid ]; then
-        [ -s "$REPO/profiles/nano-q4.routes" ] || die "missing profiles/nano-q4.routes"
-        [ "$nano_mtp" = 0 ] || die "use nano-q4 or nano-q2 for --mtp"
-        [ -z "$model" ] || [ "${model##*/}" = "$NANO_PREFIX-UD-Q4_K_XL-00001-of-00002.gguf" ] || die "nano-hybrid needs the first Unsloth UD-Q4_K_XL shard"
-        [ -z "$model" ] || [ -f "${model%-00001-of-00002.gguf}-00002-of-00002.gguf" ] || die "missing second Q4 shard"
-      else setup=nano-q4; fi
+    nano-hybrid) quant="Seraph Hybrid 179"; gguf_name=$NANO_PREFIX-ArcAngel-Hybrid179.gguf
+      [ "$nano_mtp" = 0 ] || die "use nano-q4 or nano-q2 for --mtp"
+      [[ ${model##*/} != *-00001-of-00002.gguf ]] || die "nano-hybrid requires the single-file Seraph GGUF, not a Q4 shard" ;;
+    nano-q4|q4) setup=nano-q4
       quant=UD-Q4_K_XL; gguf_name=$NANO_PREFIX-UD-Q4_K_XL-00001-of-00002.gguf
       gguf2_name=$NANO_PREFIX-UD-Q4_K_XL-00002-of-00002.gguf ;;
     *) die "with --model mistral5, --setup is nano-xxs, nano-hybrid, nano-q2 or nano-q4" ;;
   esac
   [ -z "$model" ] || gguf_name=${model##*/}
-  if [ "$setup" = nano-hybrid ]; then quant="Hybrid 179 (Q4 + IQ2_XXS)"; fi
   ok "$cname, Mistral 5 Nano $setup: $quant, $ctx context, 16-bit K/V cache"
 elif [ $family = qwen4 ]; then
   if [ "$setup" = dual ]; then tp=1; setup=""; fi
@@ -586,6 +575,7 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
     case $setup in
       nano-xxs) weights="IQ2_XXS (27.0 GiB)" ;;
       nano-q2) weights="IQ2_M (34.5 GiB)" ;;
+      nano-hybrid) weights="Seraph single-file hybrid (34.9 GiB)" ;;
       *) weights="both UD-Q4_K_XL shards (49.7 GiB)" ;;
     esac
     echo "  model:     download $weights into $models_dir/Mistral-5-Nano"
@@ -600,7 +590,7 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
     echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) to $models_dir"
   fi
   if [ "$setup" = nano-hybrid ]; then
-    echo "  experts:   179 hot per layer with CPU offload, plus IQ2_XXS cold (27 GiB, reused when available)"
+    echo "  experts:   179 hot per layer with CPU offload, plus IQ2_XXS cold in the same file"
   fi
   if [ $dflash2 = 1 ]; then
     d2plan=$DATA/dflash2
@@ -1015,7 +1005,7 @@ ARCANGEL_MODEL=$(printf %q "$model")
 $([ $family = inkling ] && echo "ARCANGEL_ASSETS=$assets" || echo "# The tokenizer and chat template come from the GGUF.")
 $([ $family != mistral5 ] || printf '%s\n' "ARCANGEL_MISTRAL5_MIXED=$nano_mixed" "ARCANGEL_MTP=$nano_mtp")
 $([ "$setup" != nano-xxs ] || printf 'ARCANGEL_MISTRAL5_PROFILE=%q\n' "$REPO/profiles/nano-q4.routes")
-$([ "$setup" != nano-hybrid ] || printf 'ARCANGEL_MISTRAL5_COLD=%q\nARCANGEL_MISTRAL5_PROFILE=%q\nARCANGEL_MISTRAL5_HOT_EXPERTS=179\nARCANGEL_MISTRAL5_CPU_EXPERTS=2\nARCANGEL_MISTRAL5_CPU_MXFP4=1\n' "$nano_cold" "$REPO/profiles/nano-q4.routes")
+$([ "$setup" != nano-hybrid ] || printf 'ARCANGEL_MISTRAL5_CPU_EXPERTS=2\nARCANGEL_MISTRAL5_CPU_MXFP4=1\n')
 $([ -z "$nano_head" ] || printf 'ARCANGEL_MISTRAL5_MTP=%q\n' "$(dirname "$model")/$nano_head")
 ARCANGEL_CTX=$ctx
 ARCANGEL_KV_BITS=$kv
@@ -1023,10 +1013,11 @@ ARCANGEL_SETUP=$setup
 ARCANGEL_OFFLOAD=$offload
 $([ $tp != 1 ] || printf '%s\n' "# EXPERIMENTAL: the model split across two cards (tensor parallel). ARCANGEL_TP_DEVS=0,1 picks the cards" \
   "# (Level Zero numbering, as ARCANGEL_DEVICE); unset: the two discrete cards with the most memory." "ARCANGEL_TP=2")
-# speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580). With
+# Copy drafting uses no extra VRAM and is on for every setup: it only drafts when the reply repeats the prompt (edited
+# files, quoted code), and the check keeps the output unchanged. Set this to an empty value to disable it. With
 # offloading too (ARCANGEL_OFFLOAD_SPEC=0 turns it off there). Or a DSpark draft GGUF path (full VRAM only; slower than
 # plain on discrete cards).
-ARCANGEL_SPEC=$([ $family != mistral5 ] && echo copy || true)
+ARCANGEL_SPEC=copy
 # the DFlash2 draft model: guesses new text too, checked only when its confidence says it pays (~+17% on top of copy
 # drafting on a B580). "off" turns it off; the server also starts without it if it does not fit.
 ARCANGEL_DFLASH2=$([ $dflash2 = 1 ] && echo "$DATA/dflash2" || echo off)
@@ -1140,9 +1131,7 @@ set_env KV_BITS "$kv"
 if [ -n "$offload" ]; then set_env INK_OFFLOAD "$offload"; else unset_env INK_OFFLOAD; fi
 if [ "$chip" = bmg_g21 ]; then unset_env INK_AOT_TARGETS; else set_env INK_AOT_TARGETS "$chip"; fi
 if [ "$setup" = nano-hybrid ]; then
-  set_env ARCANGEL_MISTRAL5_COLD "/models/${nano_cold##*/}"
-  set_env ARCANGEL_MISTRAL5_PROFILE /opt/arcangel/profiles/nano-q4.routes
-  set_env ARCANGEL_MISTRAL5_HOT_EXPERTS 179
+  for key in COLD PROFILE HOT_EXPERTS; do unset_env "ARCANGEL_MISTRAL5_$key"; done
   set_env ARCANGEL_MISTRAL5_CPU_EXPERTS 2
   set_env ARCANGEL_MISTRAL5_CPU_MXFP4 1
 else
@@ -1150,13 +1139,12 @@ else
   if [ "$setup" = nano-xxs ]; then set_env ARCANGEL_MISTRAL5_PROFILE /opt/arcangel/profiles/nano-q4.routes; fi
 fi
 # speculative decoding: the server reads these from the container's environment
+set_env ARCANGEL_SPEC copy
 if [ $family = mistral5 ]; then
-  unset_env ARCANGEL_SPEC
   set_env ARCANGEL_MISTRAL5_MIXED "$nano_mixed"
   set_env ARCANGEL_MTP "$nano_mtp"
   if [ -n "$nano_head" ]; then set_env ARCANGEL_MISTRAL5_MTP "/models/$nano_head"; else unset_env ARCANGEL_MISTRAL5_MTP; fi
 else
-  set_env ARCANGEL_SPEC copy
   unset_env ARCANGEL_MTP
   unset_env ARCANGEL_MISTRAL5_MTP
   unset_env ARCANGEL_MISTRAL5_MIXED

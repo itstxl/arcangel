@@ -138,6 +138,20 @@ class Engine:
         if hasattr(L, "ink_max_check"):
             L.ink_max_check.argtypes = [ctypes.c_void_p]
             self.max_check = L.ink_max_check(self.h)
+        self.max_greedy_check = self.max_check
+        if self.arch == 2 and hasattr(L, "ink_max_greedy_check"):
+            L.ink_max_greedy_check.argtypes = [ctypes.c_void_p]
+            self.max_greedy_check = L.ink_max_greedy_check(self.h)
+        self.max_sample_check = self.max_check
+        if self.arch == 2 and hasattr(L, "ink_max_sample_check"):
+            L.ink_max_sample_check.argtypes = [ctypes.c_void_p]
+            self.max_sample_check = L.ink_max_sample_check(self.h)
+        self.kv_bits = kv_bits
+        self.mtp_kv_bits = 0
+        if self.arch == 2 and hasattr(L, "ink_mistral5_kv_bits"):
+            L.ink_mistral5_kv_bits.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.kv_bits = L.ink_mistral5_kv_bits(self.h, 0)
+            self.mtp_kv_bits = L.ink_mistral5_kv_bits(self.h, 1)
         self.logits = np.zeros(self.n_vocab, dtype=np.float32)
         self.lp = self.logits.ctypes.data_as(f32p)
         self._vlogits = None
@@ -426,8 +440,8 @@ class NanoTextTemplate:
         from itertools import groupby
 
         out = [bos_token]
-        effort = reasoning_effort if reasoning_effort in ("low", "high", "max") else "low"
-        settings = _tojson({"reasoning_effort": effort})
+        effort = reasoning_effort if reasoning_effort in ("none", "low", "high", "max") else "low"
+        settings = _tojson({"reasoning_effort": "low" if effort == "none" else effort})
         call_order = {}
 
         def text(message):
@@ -474,6 +488,8 @@ class NanoTextTemplate:
                 call_order.clear()
             else:
                 raise ValueError(f"Unsupported role: {role}")
+        if effort == "none" and kwargs.get("add_generation_prompt"):
+            out.append("[THINK][/THINK]")
         return "".join(out)
 
 
@@ -1148,7 +1164,8 @@ class Server:
         self.version = version_string()
         tp = os.environ.get("ARCANGEL_TP", "")
         tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
-        print(f"ArcAngel {self.version}: engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {args.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}{tp_note}", flush=True)
+        cache_bits = getattr(self.eng, "kv_bits", args.kv_bits)
+        print(f"ArcAngel {self.version}: engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {cache_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}{tp_note}", flush=True)
         self.model_info = {
             "id": args.name,
             "object": "model",
@@ -1188,7 +1205,10 @@ class Server:
                 content = message["content"]
                 if isinstance(content, list) and any(part.get("type") in ("image", "image_url") for part in content):
                     raise ValueError("Mistral 5 Nano accepts text input")
-            effort = {"none": "low", "minimal": "low", "off": "low", "medium": "high", "xhigh": "max"}.get(effort, effort)
+            if isinstance(self.tmpl, NanoTextTemplate) and effort in ("none", "off"):
+                effort = "none"
+            else:
+                effort = {"none": "low", "minimal": "low", "off": "low", "medium": "high", "xhigh": "max"}.get(effort, effort)
             return self.tmpl.render(messages=messages, tools=tools, reasoning_effort=effort,
                                     add_generation_prompt=True, bos_token="<s>", eos_token="</s>")
         if self.qwen4:
@@ -1236,13 +1256,26 @@ class Server:
         spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
-        mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "3" if self.mistral5 else "1"))
+        mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "1"))
         copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
         # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
         # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)
         copy_long = min(15, getattr(self.eng, "max_check", 8) - 1)
         copy_k = min(copy_k, copy_long)  # --spec-draft-k past the engine's check limit (8 with CPU experts)
-        copy_cur = copy_k
+        # Nano can verify long copied runs. Greedy checks return token IDs, sampled
+        # checks return logits. Keep reasoning and tool-call matches short.
+        if self.mistral5:
+            cap = (getattr(self.eng, "max_greedy_check", copy_long + 1) if temp <= 0
+                   else getattr(self.eng, "max_sample_check", copy_long + 1))
+            copy_long = min(511, cap - 1)
+            copy_k = min(copy_k, copy_long)
+        # A long check that fails costs many plain steps (an 8-token fresh check ~4, 128 ~27 on a B580), so long
+        # copies start at 16 and grow 4x while every drafted token is kept. A check costs less per token as it
+        # grows, and a partly kept one no longer reruns the model.
+        copy_cur = min(16, copy_long) if copy_long > 15 else copy_k
+        # Rewriting a whole file copies hundreds of tokens at a time, so the first kept check grows straight to the
+        # limit. Once a copy breaks off partway (an edit between copied lines), checks grow 4x at a time instead.
+        copy_growth = 32
         min_match = int(getattr(self.args, "spec_min_match", 8))
         drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None
         spec_steps = spec_drafted = spec_accepted = 0
@@ -1277,7 +1310,8 @@ class Server:
             _p0 = time.perf_counter()
             if drafter is not None:
                 drafter.append(t)
-                max_draft = min(copy_cur, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                limit = copy_k if copy_long > 15 and parser.mode != "text" else copy_cur
+                max_draft = min(limit, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 draft = drafter.propose(max_draft)
                 copy_draft = bool(draft)
             _p1 = time.perf_counter()
@@ -1337,7 +1371,14 @@ class Server:
                 spec_steps += 1
                 spec_drafted += len(draft)
                 spec_accepted += a
-                if copy_draft:
+                if copy_draft and copy_long > 15 and parser.mode == "text":
+                    if a == len(draft):
+                        copy_cur = min(copy_long, max(copy_cur, copy_growth * len(draft)))
+                    else:
+                        copy_growth = 4
+                        if 2 * a < len(draft):
+                            copy_cur = min(16, copy_long)
+                elif copy_draft and copy_long <= 15:
                     copy_cur = copy_long if a == len(draft) else copy_k if 2 * a < len(draft) else copy_cur
                 stop_i = next((i for i, dt in enumerate(draft[:a]) if dt == stop_id or dt == eos_id), None)
                 if stop_i is not None:

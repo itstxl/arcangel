@@ -96,6 +96,8 @@ HumanEval+ score 94.5% / 90.2% with it. Offload setup, other cards and the accur
 | Arc 130V (Lunar Lake) | 32 GB shared | UD-Q4_K_M, 32k | UD-Q2_K_XL, 96k | not yet |
 | Arc 130V / 140V (Lunar Lake) | 16 GB shared | UD-Q2_K_XL, 32k | UD-IQ1_S, 64k | not yet |
 
+For independent results on the B60, B70 and Lunar Lake, see [community-reported performance](docs/benchmarks.md#arc-pro-b60-24-gb).
+
 **Offload** keeps the experts of the 12 layers that run once per token in system RAM and computes them on the
 CPU alongside the GPU (needs ~32 GB of RAM); on Lunar Lake, whose GPU shares the system's memory, it is a smaller
 quant with more context instead. Two of the same card can split the model between them
@@ -158,29 +160,48 @@ each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt re
 
 A 95B-parameter mixture of experts (512 experts, 10 per token, ~7B active) with hybrid attention (Gated DeltaProduct
 and sparse attention); text preview. ArcAngel caches experts on the card and in system RAM and reads the rest from
-SSD, with the CPU computing some of the misses; ~50 tok/s decoding and ~210 tok/s prompt reading on a B580 (IQ2_XXS).
+SSD, with the CPU computing some of the misses; on a B580, IQ2_XXS measured ~43.5 tok/s on fresh code and
+526–538 tok/s reading a 4,096-token prompt in separate tests.
 
 <details>
 <summary><b>Performance and recipes</b></summary>
 
-Arc B580 (12 GB), 31 GiB of system RAM. IQ2_XXS for speed; Hybrid 179 for quality: the 179 most-routed experts per
+Arc B580 (12 GB), 31 GiB of system RAM. IQ2_XXS for speed; [ArcAngel Seraph](https://huggingface.co/Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF) for quality: the 179 most-routed experts per
 layer at Q4 and IQ2_XXS for the rest, with CPU offload on by default.
 
-| | IQ2_XXS (`--setup nano-xxs`) | Hybrid 179 (`--setup nano-hybrid`) |
+| | IQ2_XXS (`--setup nano-xxs`) | Seraph (`--setup nano-hybrid`) |
 |---|---|---|
-| Model files | 27.0 GiB | 76.7 GiB |
-| Prompt reading (1,024 tokens) | **211 tok/s** | 121 tok/s |
-| Decoding, fresh prompt (256 tokens) | **45 tok/s** | 16.8 tok/s |
-| Decoding, warm cache | **50 tok/s** | |
+| Model files | 27.0 GiB | 34.9 GiB (Seraph single-file hybrid) |
+| Prompt reading (1,024 tokens) | **424–447 tok/s** | 121 tok/s |
+| Prompt reading (4,096 tokens) | **526–538 tok/s** | not measured |
+| Fresh-code decode (three prompts) | **43.5 tok/s** | 19.4 tok/s |
+| Decoding, warm cache (earlier test) | **50 tok/s** | |
 
-The hybrid row used 8K context capacity and automatic cache sizing. In a separate short-prompt test at the B580
+**Seraph coding quality:** on EvalPlus HumanEval, Seraph matched Q4 on the extended tests while its single model file
+is 70.2% of Q4's size. These are 164 Python tasks, not a measure of every coding workload.
+
+| Model | Model file size | HumanEval pass@1 | HumanEval+ pass@1 |
+|---|---:|---:|---:|
+| [ArcAngel Seraph](https://huggingface.co/Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF) | 34.9 GiB | 95.7% | 90.9% |
+| Unsloth UD-Q4_K_XL | 49.7 GiB | 95.1% | 90.9% |
+
+Both used greedy decoding, low reasoning effort, 8,192 context and a 6,144-token output cap; four Seraph responses
+and three Q4 responses reached the cap. One task is 0.61 percentage points, so the base-score difference is small.
+
+The IQ2_XXS prefill measurements used the engine benchmark, 8K context for 1,024 tokens and 96K context with a
+12 GiB expert RAM cache for 4,096 tokens. Fresh-code decode used the chat server at 8K context with copy drafting off
+and approximately 14 GiB of expert RAM; it averaged C, Python and Rust prompts (192 tokens per prompt for IQ2_XXS,
+128 for Seraph). On a separate copy-heavy sampled rewrite, IQ2_XXS reached 110 tok/s with copy drafting and MTP
+enabled; this is not a fresh-code result. Measurements are separate runs on a shared B580.
+
+The earlier hybrid prefill measurement used 8K context capacity and automatic cache sizing. In a separate short-prompt test at the B580
 default 96K capacity, with a fixed 16 GiB expert RAM cache, MXFP4 CPU offload raised hybrid decoding from 12.9 to
 14.0 tok/s. Full-length 96K prompts are untested. Quality checks and profiles: [PERF.md](PERF.md).
 
 | GPU | Memory | Default | Quality | Context | Tested |
 |---|---|---|---|---|---|
-| Arc B570 | 10 GB | IQ2_XXS | Hybrid 179 | 8k | not yet |
-| **Arc B580** | 12 GB | IQ2_XXS | Hybrid 179 | 96k | both |
+| Arc B570 | 10 GB | IQ2_XXS | ArcAngel Seraph | 8k | not yet |
+| **Arc B580** | 12 GB | IQ2_XXS | ArcAngel Seraph | 96k | both |
 | Arc Pro B50 | 16 GB | IQ2_XXS | Q4 (`--setup nano-q4`) | 96k | not yet |
 | Arc Pro B60 | 24 GB | Q4 | Q4 | 96k | not yet |
 | Arc Pro B70 | 32 GB | Q4 | Q4 | 96k | not yet |

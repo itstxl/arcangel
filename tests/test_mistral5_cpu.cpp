@@ -1,4 +1,5 @@
 // Exercise both native IQ codebooks without a GPU or model download.
+#include "mistral5_budget.h"
 #include "mistral5_cpu.h"
 #include "quant.h"
 
@@ -12,6 +13,27 @@
 using namespace ink;
 
 int main() {
+    // A broad layer benefits from extra slots more than a single hot expert.
+    // Keep an unprofiled layer's share, skip dense layers, never round up.
+    const std::vector<size_t> slots{10, 0, 10, 20};
+    const std::vector<std::vector<uint64_t>> routes{{50, 0, 0, 0, 0}, {}, {10, 10, 10, 10, 10}, {0, 0}};
+    auto budgets = mistral5::expert_ram_budgets(slots, routes, 90, 0);
+    if (budgets != std::vector<size_t>{20, 0, 40, 30}) return 1;
+    for (size_t ram = 0; ram <= 150; ++ram) {
+        budgets = mistral5::expert_ram_budgets(slots, routes, ram, 40);
+        if (std::accumulate(budgets.begin(), budgets.end(), size_t{0}) > ram || budgets[1] ||
+            budgets[3] != ram / 3 || budgets[0] > 50 || budgets[2] > 50) return 1;
+    }
+    // Hybrid layers: hot experts are larger and live in their own pool. Budgets stay whole slots of the right
+    // pool, never more hot slots than hot experts, and never exceed the RAM given.
+    const std::vector<mistral5::ExpertSlots> mixed{{20, 10, 2}, {}, {20, 10, 1}};
+    const std::vector<std::vector<uint64_t>> mixed_routes{{40, 30, 5, 5, 5}, {}, {10, 10, 10, 10, 10}};
+    for (size_t ram = 0; ram <= 200; ++ram) {
+        const auto b = mistral5::expert_ram_budgets(mixed, mixed_routes, ram, 25);
+        if (b[0][0] + b[0][1] + b[2][0] + b[2][1] > ram || b[1][0] || b[1][1]) return 1;
+        if (b[0][0] % 20 || b[0][0] > 40 || b[0][1] % 10 || b[0][1] > 30) return 1;
+        if (b[2][0] % 20 || b[2][0] > 20 || b[2][1] % 10 || b[2][1] > 40) return 1;
+    }
     if (!mistral5::cpu_supported(q::IQ2_S, q::IQ3_S)) return 0;
     if (mistral5::cpu_supported(q::MXFP4, q::IQ2_S)) return 1;
     constexpr int latent = 256, hidden = 512;

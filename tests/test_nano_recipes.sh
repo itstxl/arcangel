@@ -22,4 +22,6 @@ done
 result=$(plan b580 n --setup nano-hybrid --ctx 8192)
 grep -Fq "8192 context" <<<"$result"
 grep -Fq "179 hot per layer with CPU offload" <<<"$result"
+grep -Fq "Seraph" <<<"$result"
+if plan b580 n --setup nano-hybrid --model /tmp/model-00001-of-00002.gguf; then exit 1; fi
 if plan b580 n --setup nano-hybrid --mtp; then exit 1; fi

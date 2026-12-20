@@ -467,6 +467,29 @@ def test_copy_checks_stay_within_engine_max_check(max_check, draft_k):
     assert max(sizes) <= max_check
     assert max(sizes) == max_check  # long checks are still used up to the limit
 
+def test_nano_sampled_copy_can_use_long_checks():
+    seg = list(range(120, 240))
+    prompt = [1, 3] + seg + [5]
+    desired = [1, 3] + seg + [6]
+    def oracle(seq):
+        index = len(seq) - len(prompt)
+        return desired[index] if index < len(desired) else 6
+    eng = MockEngine(400, 512, oracle)
+    eng.max_check = 8
+    eng.max_sample_check = 96
+    sizes = []
+    verify = eng.verify
+    eng.verify = lambda toks, pos: (sizes.append(len(toks)), verify(toks, pos))[1]
+    server = make_server(eng, StubTokenizer({}, make_specials()), spec_copy=True, max_tokens=150)
+    server.mistral5 = True
+    server.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    result = server.generate({"messages": [], "temperature": 0.5, "seed": 3}, lambda kind, text: None)
+    assert result["finish"] == "stop"
+    assert result["timing"]["spec_accepted"] >= 80
+    assert max(sizes) > 8 and max(sizes) <= 96
+    assert not eng.uncommitted_verify
+
+
 # --------------------------------------------------------------------------------------------------
 # GET /metrics
 

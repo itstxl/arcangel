@@ -5,7 +5,7 @@ ArcAngel serves the text model on a single discrete Intel Arc Battlemage card. I
 | Recipe | Weight files | Download |
 | --- | --- | ---: |
 | `nano-xxs` | AtomicChat IQ2_XXS: IQ2_XXS and Q2_K experts, Q8_0 dense weights, no MTP head | 27.0 GiB |
-| `nano-hybrid` | Both Unsloth Q4 shards plus AtomicChat IQ2_XXS, with CPU offload | 76.7 GiB |
+| `nano-hybrid` | Seraph: single-file hybrid, with CPU offload | 34.9 GiB |
 | `nano-q2` | ggml-org IQ2_M, with an embedded MTP head | 34.5 GiB |
 | `nano-q4` | Unsloth UD-Q4_K_XL in two shards, with MXFP4 routed experts | 49.7 GiB |
 | `nano-q4 --mtp` | The same two shards plus Unsloth's Q8_0 MTP file | 53.0 GiB |
@@ -22,14 +22,14 @@ The installer offers speed and quality choices. Press Enter or use `-y` for the 
 
 | Card | Default | Quality option | Context capacity |
 | --- | --- | --- | ---: |
-| B570 (10 GB) | IQ2_XXS | Hybrid 179 | 8,192 |
-| B580 (12 GB) | IQ2_XXS | Hybrid 179 | 98,304 |
+| B570 (10 GB) | IQ2_XXS | ArcAngel Seraph | 8,192 |
+| B580 (12 GB) | IQ2_XXS | ArcAngel Seraph | 98,304 |
 | Pro B50 (16 GB) | IQ2_XXS | Full Q4 | 98,304 |
 | Pro B60 / B70 (24 / 32 GB) | Full Q4 | Full Q4 | 98,304 |
 
 Only the B580 has been tested. The 98,304-token setting was checked with short requests. Other cards are estimates based on VRAM. The B570 keeps a smaller context to leave room for expert staging. The Pro cards have more room for Q4 experts, though even the B70 still needs host memory and SSD backing. Choose `nano-xxs` on any card to reduce disk and RAM pressure.
 
-Hybrid 179 runs up to two RAM-resident expert misses per layer on the CPU during decode. At 98,304 capacity with a fixed 16 GiB expert RAM cache on the B580, this raised short-prompt decode from 12.94 to 14.02 tok/s. The installer reuses existing files and supplies the routing profile. For Docker it hard-links a separately stored IQ2_XXS file beside Q4 when possible. Across filesystems, place the cold file beside Q4 first.
+Hybrid 179 runs up to two RAM-resident expert misses per layer on the CPU during decode. At 98,304 capacity with a fixed 16 GiB expert RAM cache on the B580, this raised short-prompt decode from 12.94 to 14.02 tok/s. The installer uses the single-file Seraph hybrid and its embedded routing profile. The installer downloads [ArcAngel Seraph](https://huggingface.co/Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF), or reuses an existing local file.
 
 IQ2_XXS is smaller and closer to the Q4 model than IQ2_M in our coding sample. Teacher-forced on 4 coding prompts (512 positions) against UD-Q4_K_XL, it scores a mean KL of 0.55 with 73% top-1 agreement; IQ2_M scores 1.17 and 64%. On a B580 with 31 GiB of RAM, IQ2_XXS decodes at 31-33 tok/s through the API with the default settings. Add `--mtp` to enable drafting with `nano-q2` or `nano-q4`. With a local split model, pass its first shard via `--model /path/to/NemoChonk-Nano-…-00001-of-00002.gguf`. The installer builds the current checkout when using Docker. Nano uses 16-bit K/V.
 
@@ -66,7 +66,7 @@ Before the decode work in PERF.md, the IQ2_M API smoke test on a B580 with 31 Gi
 
 On the later build with the default 4-bit dense weights, the 179-expert setting reached 16.8 tok/s on a fresh 44-token prompt followed by 256 greedy steps at 8,192 context. A 1,024-token prompt processed at 121 tok/s. On the same four teacher-forced coding prompts used above, its mean KL against the saved Q4 reference was 0.117 and top-1 agreement was 87.3%. With dense weights left at Q8 and CPU experts off, it scored 0.106 and 87.7%. The current full-Q4 path also differs from the older saved reference (mean KL 0.008), so the older and newer quality numbers are not directly comparable. These are small tests, not an evaluation of complete coding tasks.
 
-The native `nano-hybrid` recipe writes these settings to `arcangel.env`. Paths may be quoted for the shell. `ARCANGEL_MODEL` points to the first Unsloth shard, and the second shard must be beside it.
+The legacy two-file hybrid can be configured with these settings in `arcangel.env`. Paths may be quoted for the shell. `ARCANGEL_MODEL` points to the first Unsloth shard, and the second shard must be beside it.
 
 ```sh
 ARCANGEL_MODEL=/path/to/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
@@ -75,6 +75,15 @@ ARCANGEL_MISTRAL5_PROFILE=/path/to/arcangel/profiles/nano-q4.routes
 ARCANGEL_MISTRAL5_HOT_EXPERTS=179
 ARCANGEL_MISTRAL5_CPU_EXPERTS=2
 ARCANGEL_MISTRAL5_CPU_MXFP4=1
+```
+
+**Single-file hybrid.** `tools/mistral5_hybrid_gguf.py` writes the same 179-expert hybrid as one 34.9 GiB GGUF (the two source downloads total 76.6 GiB). It copies the quantized bytes unchanged. Each MoE layer's experts are renumbered so the hot ones come first: the hot experts go in `ffn_{up,down}_exps.weight` (Q4) and the rest in `ffn_{up,down}_exps_cold.weight` (IQ2_XXS). The router rows and bias are permuted to match, and the routing profile is stored in the file. Only ArcAngel reads this layout. Load it as the model with no `ARCANGEL_MISTRAL5_COLD` or `ARCANGEL_MISTRAL5_PROFILE`: the engine uses the stored profile, and renumbers a profile given in the original numbering. On the B580, with CPU experts off, it produced the same text as the two-file setup at the same speed (16.76 / 16.75 tok/s).
+
+```sh
+pip install gguf   # or put llama.cpp's gguf-py on PYTHONPATH
+python tools/mistral5_hybrid_gguf.py /path/to/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+    /path/to/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf profiles/nano-q4.routes \
+    /path/to/NemoChonk-Nano-95B-A7B-Preview-ArcAngel-Hybrid179.gguf
 ```
 
 Use weights from the same model checkpoint. The supplied profile is a starting point, and a trace from representative prompts can improve its choice of experts. The installer offers `nano-q4` for the full Q4 model. The Compose image includes the profile at `/opt/arcangel/profiles/nano-q4.routes` and reads both models from `/models/`.
@@ -87,6 +96,10 @@ To preserve frequently used experts in MXFP4, start the server with native weigh
 
 Native installations can set these values in `arcangel.env`. For Docker, set them in the Compose environment and use paths visible to the container. The default model mount is read-only, so a trace needs a writable destination such as `/tmp` or a writable volume.
 
-Set `ARCANGEL_MTP=1` to use an embedded head, or `ARCANGEL_MISTRAL5_MTP` to point to a standalone GGUF. Drafting checks stay on the target model and preserve the committed recurrent state when a draft is rejected.
+Set `ARCANGEL_MTP=1` to use an embedded head, or `ARCANGEL_MISTRAL5_MTP` to point to a standalone GGUF. Drafting checks stay on the target model and preserve the committed recurrent state when a draft is rejected. MTP defaults to one proposal per check, and `ARCANGEL_MTP_K` sets a different length. MTP can slow some prompts, so benchmark it on the intended workload.
+
+The optional `ARCANGEL_MISTRAL5_DRAFT4=1` builds a separate 4-bit output head for MTP guesses when the source head is Q8_0. `ARCANGEL_MISTRAL5_MTP_KV8=1` stores the MTP block's keys, values and index keys in 8-bit form. Both affect draft proposals, which are checked by the target. The target's output head and KV cache remain at their existing precision. Set `ARCANGEL_MISTRAL5_KV8=1` to use an 8-bit KV cache for the target too. This can change output and should be evaluated for the intended workload. All three settings default to off. The server logs the target cache precision and the engine logs the number of 8-bit attention layers.
+
+Every installer recipe enables copy drafting (`ARCANGEL_SPEC=copy`). It drafts only when the reply repeats the prompt, and with MTP (`nano-q2` / `nano-q4` with `--mtp`) both drafters run. On the B580, Hybrid 179 went from 21.7 to 52.1 tok/s returning a renamed class (45.9 at temperature 0.7), and stayed slightly ahead on new code (20.8 to 22.1). Greedy and sampled checks can verify up to 511 copied tokens at a time when the prompt chunk permits it. Long sampled checks can temporarily consume over 1 GiB of host memory. Copy drafting helps most when answers contain long passages from the prompt. Use `ARCANGEL_SPEC=` to disable it. Run `python bench/mistral5_decode.py /path/to/model.gguf` to compare copy drafting and plain generation through the server, or `python bench/mistral5_mtp.py /path/to/model.gguf /path/to/mtp.gguf` to compare MTP draft lengths. Use `bench/mistral5_kv_quality.py` in `ref` and `cmp` modes to compare cache precision on teacher-forced tokens.
 
 The preview supports reasoning and tool calls through the text API. ArcAngel supplies the tool formatting for the text-only AtomicChat template. The Q4 and IQ2_M recipes use the tool templates in their GGUF files. Vision and tensor parallelism are outside this preview. Mixed precision changes model outputs and needs evaluation on the intended workload. The model weights carry the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/LICENSE.md).

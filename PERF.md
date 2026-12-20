@@ -1,5 +1,154 @@
 # Performance notes
 
+## Mistral 5 Nano IQ2_XXS fresh decode: RAM cache shared by routing spread (2026-12-19, B580)
+
+Release build, 8,192 context, chat server, `bench/mistral5_decode.py --case fresh --tokens 192 --warmup 64`
+(C, Python and Rust prompts, copy drafting off, 576 generated tokens). Single runs on the shared desktop.
+
+| Setting | SSD reads | tok/s |
+| --- | ---: | ---: |
+| 12 GiB RAM, equal share per layer (`ARCANGEL_MISTRAL5_BALANCE=0`) | 7,734 | 33.1 / 35.1 |
+| 12 GiB RAM, shared by routing spread (default) | 4,279 | 38.8 / 40.0 (JIT), 40.0 / 40.1 (release) |
+| 14 GiB RAM (the automatic budget here: available memory minus 6 GiB) | | 43.5 |
+| 16 GiB RAM (1.2 GB left free, some swap-in) | | 45.0 |
+
+The three output hashes matched between equal and shared budgets. Each layer keeps two thirds of its equal share,
+then the remaining slots go to whichever layer's next profiled expert avoids the most reads per byte
+(`src/mistral5_budget.h`).
+
+Hybrid 179 (UD-Q4_K_XL hot experts, IQ2_XXS cold file, two CPU experts, 14 GiB RAM, same benchmark at 128 tokens a
+prompt): the hot and cold RAM pools are sized per layer by the same ranking, each slot at its own size.
+
+| Hybrid 179 | tok/s |
+| --- | ---: |
+| Equal shares, footprint split (`ARCANGEL_MISTRAL5_BALANCE=0`) | 13.5 (12.9 with CPU experts off) |
+| Shared by routing spread | 19.4 (16.8 with CPU experts off) |
+
+With CPU experts off the three outputs matched between the two placements. With them on, the hybrid's text already
+varied between identical runs: which RAM hits run on the CPU depends on timing, and CPU and GPU round differently.
+
+Copy drafting on Hybrid 179 (256 tokens, plain then copy on the same prompt):
+
+| Request | Plain | Copy drafting |
+| --- | ---: | ---: |
+| Rename a class, greedy | 21.7 | **52.1** (207 of 210 kept in 4 checks) |
+| Rename a class, temperature 0.7 | 21.2 | 45.9 |
+| Add a docstring to every method | 19.0 | 22.7 |
+| New C function | 20.8 | 22.1 |
+| New C function, temperature 0.7 | 19.9 | 21.7 |
+
+Every installer recipe now enables it.
+
+An automatic RAM reserve of 4 GiB instead of 6 GiB gave IQ2_XXS 15.4 GiB here and 43.4 tok/s (the same as 14 GiB), but
+free memory fell to 184 MB and the desktop swapped ~1.6 GB, so the reserve stays at 6 GiB.
+
+Measured and not kept:
+- **Prefetching predicted SSD experts.** Applying the router of the layer one or two ahead to the current residual
+  and asking the page cache for the guessed SSD-only experts (`posix_fadvise`) without waiting: 35.4 against
+  37.2 tok/s.
+- **CPU experts:** 0 per layer 37.6, 2 (default) 40.0 / 39.5, 3 39.2, 4 37.5 tok/s.
+- **Host submission is off the critical path:** adding a 20 us spin to each of the ~375 decode matrix-vector launches
+  per token (7.5 ms of host time) slowed decode by ~0.5 ms a token. Fewer launches from the host would not help.
+  The GPU, PCIe uploads and SSD reads set the pace. With `ARCANGEL_MISTRAL5_HOSTPROF=1` the routing thread waits
+  6-9 ms a token on expert reads.
+
+Where a fresh token's ~25 ms goes: 24 MoE layers route to 10 experts each, and an expert (IQ2_XXS up plus Q2_K
+down) is 1.84 MB. Dense weights (4-bit) and the Q8 head stream ~2.7 GB a token, about 6 ms at the card's 456 GB/s.
+The rest is waiting for RAM uploads over PCIe and a handful of SSD reads a token, plus per-layer routing round trips. Taking away the
+6-9 ms of read waits would leave roughly 50-55 tok/s for fresh text on this machine.
+
+## Mistral 5 Nano IQ2_XXS decode: copy drafting up to 160 tok/s (2026-12-19, B580)
+
+8,192 context, 16-bit KV, prompt chunk 2048, 12 GiB expert RAM, the `nano-q4.routes` profile, through the chat server
+(`bench/mistral5_decode.py`, a 128-token warm-up request first, then plain and copy drafting on the same prompt).
+JIT development build, single runs on a shared desktop GPU.
+
+| Request (greedy unless noted) | Plain (tok/s) | Copy drafting (tok/s) | Copied |
+| --- | ---: | ---: | --- |
+| Rename a class, return the whole file | 38.0 | **160.4** | 283 of 296 tokens in 2 checks |
+| Add a docstring to every method | 37.8 | 42.9 | 245 of 380 in 13 checks |
+| New C function with explanation | 36.1 | 37.1 | 27 of 500 |
+| Rename a class, temperature 0.7 (checks of 8 with full logits, earlier build) | 36.7 | 68.4 | 248 of 296 in 37 checks |
+| New code, temperature 0.7 | 36.5 | 37.7 | 15 of 400 |
+
+Changes:
+- **Greedy checks pick tokens on the GPU** (`Engine::greedy`, `ink_verify_argmax`, `ink_max_greedy_check`): the head runs in
+  tiles of 32 rows and returns only token IDs, so a greedy check can hold up to 511 drafted tokens. The first
+  greedy step stops copying 1 MB of logits too.
+- **A partly kept long check reruns only the recurrent layers.** A check over 8 tokens keeps each DeltaProduct layer's
+  input in pinned host memory. Committing a prefix restores the recurrent states and reruns just those mixers over it.
+  The attention and indexer caches already hold the prefix. Keeping 64 of 128 now costs 36 ms instead of 380 ms
+  (mean next-step KL 0.003 against the full rerun, the same 40 greedy tokens). `ARCANGEL_MISTRAL5_REPLAY=0` restores
+  the old path.
+- **Copy check sizes:** long copies start at 16 tokens. The first fully kept check jumps to the limit (511), since a file
+  rewrite copies hundreds of tokens at once. After any copy breaks off partway, checks grow 4x at a time instead. Starting
+  every copy at 511 had made new code slower, and doubling from 16 got only 92 tok/s on the rewrite.
+- **Router:** for decode and checks of up to 8 tokens, one work-group per expert row computes the dot product, the
+  sigmoid and the biased selection score in a single kernel.
+- **Eviction:** RAM-tier experts loaded from the routing profile are evicted least popular first, and protected hot entries
+  are compared by hit count before age.
+- **The `nano-xxs` installer enables copy drafting** (`ARCANGEL_SPEC=copy`).
+
+What a check costs on fresh text (greedy, 8k context, IQ2_XXS):
+
+| Tokens in the check | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ms | 30 | 45 | 69 | 120 | 202 | 319 | 513 | 824 |
+
+**Why fresh decode stays near 36 tok/s.** Each token routes to its own experts, and about a quarter of the routed
+visits come from RAM or the SSD. Visits per token: ~74% VRAM, ~22% RAM (half computed on the CPU, half uploaded), and
+~4% SSD (~12 reads of ~1.4 MB). With the phases serialized (`ARCANGEL_MISTRAL5_PROF=1`), the dense path is ~17 ms per
+token (connections 3.8, DeltaProduct 5.9, shared FFN 2.4, head 2.1). Experts take 13–35 ms, and up to 23 ms of that is
+waiting on SSD reads. With O_DIRECT, 700 KB random reads on this 90%-full drive top out at 3.4 GB/s (0.5 ms each at
+queue depth 1).
+
+A check therefore costs ~12 ms per token even at 16 tokens, and MTP drafting (head from the IQ2_M file) gains at most
+~12% (K=1, 0.88 acceptance). More VRAM for experts (chunk 512: +800 MiB) did not change decode speed. A 15 GiB RAM tier
+made decode ~10% faster, but it pushed the desktop into swap first. Faster Level Zero submission
+(`SYCL_UR_USE_LEVEL_ZERO_V2`, driver in-order lists) made no difference: a microbenchmark puts submission at ~3 us a
+launch, ~4 ms of a token's ~1,400 launches.
+
+Later experiments are described below. Fewer launches per layer remain a possible route to faster fresh decode.
+
+## Mistral 5 Nano sampled copies and quantized caches (2026-12-19, B580)
+
+The shared B580 ran IQ2_XXS with 12 GiB expert RAM and the bundled route profile. The measurements are single JIT
+runs. The server benchmark used 8,192 context capacity and a 64-token warm-up. With temperature 0.7, the class rename
+went from 36.6 tok/s without copy drafting to **116.1 tok/s** with it. Both runs produced the same visible text in
+this seed. The earlier 8-token checks reached 68.4 tok/s. Longer checks keep the full logits for sampling, unlike
+greedy checks, and can temporarily use over 1 GiB of host memory for 512 rows and replay inputs. With MTP enabled,
+preparing the MTP cache in a batched embedding and normalization pass raised the same sampled rewrite from 45.9 to
+110.6 tok/s in a pair of runs. Both returned the same visible text. The final AOT release build reached 109.7 tok/s on that sampled
+rewrite with MTP enabled, against 35.2 tok/s without copy drafting. Its fresh-code run with MTP reached 32.5 tok/s.
+
+With the IQ2_M MTP block, a separate 4-bit output head covering the first 65,536 token IDs reduced the measured
+one-token draft from 8.61 ms to 5.90 ms and improved fresh greedy decode from 40.8 to 42.8 tok/s. A two-token draft
+was about 45 tok/s in both runs with the raw-engine prompt. With the server template on a fresh-code prompt, MTP
+reached 30.6 / 27.5 / 24.8 tok/s for draft lengths 1 / 2 / 3, compared with roughly 36 tok/s without MTP. MTP now
+defaults to one proposal, and can still slow generation. The target retains its original output head. A 700 MiB MTP expert cache reduced
+some draft cost but slowed target verification, so it was not retained. The optional 8-bit MTP KV cache produced 31 of the same 32 proposals as FP16 after a 4,100-token prompt,
+including the sparse attention path. All acceptance decisions and generated tokens matched. This is a small test.
+
+With 98,304 context capacity, the 8-bit target KV cache using a scale per 32 values gave the expert cache 4,331 MiB
+instead of 3,941 MiB in these runs. In four short teacher-forced prompts, the 8-bit and FP16 caches agreed on all 128
+top tokens and had mean KL 0.0005. On a 4,096-token prompt, the final-position KL was 0.000064 and the top token
+matched. These are limited tests, not a broad quality evaluation. An additional stress
+prompt exposed substantial differences between batched prefill and token-at-a-time processing, including with the
+existing FP16 cache. At the same final position, one AOT FP16 run had KL 0.08 and a JIT 8-bit run had KL 0.21,
+above the test's 0.03 threshold. The earlier FP16 build also failed on this input. To reproduce, run the opt-in
+`test_prefill_sparse_boundary` with `ARCANGEL_TEST_NANO_BOUNDARY=tests/fixtures/mistral5_boundary_stress.txt`.
+The 8-bit target cache is experimental and remains off by default. Full 96K prompts are untested.
+
+The existing `ARCANGEL_MISTRAL5_HEAD4=1` option quantizes the target output head and freed about 390 MiB more expert
+VRAM at 96K capacity. Against the FP16-KV, Q8-head reference on the same four short prompts it had mean KL 0.0019 and
+127/128 top-token agreement. A single fresh-code run with CPU experts off reached 34.1 tok/s. It changes target output,
+and this test did not establish a speed gain over the normal configuration, so it remains off by default.
+
+Use `ARCANGEL_MISTRAL5_DRAFT4=1` for the separate MTP draft head, `ARCANGEL_MISTRAL5_MTP_KV8=1` for its 8-bit cache,
+and `ARCANGEL_MISTRAL5_KV8=1` for the target's cache. The target cache can change outputs. MTP changes only draft
+proposals, which the target verifies. `bench/mistral5_mtp.py` measures plain generation and MTP draft/check timing.
+`bench/mistral5_kv_quality.py` compares the two cache modes on teacher-forced tokens.
+
 ## Mistral 5 Nano IQ2_XXS prefill on B580 (2026-12-19)
 
 The 12 GB B580 shared the desktop. The engine used 98,304 context capacity, 16-bit KV, a 12 GiB

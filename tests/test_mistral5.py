@@ -47,6 +47,18 @@ class Mistral5ParserTest(unittest.TestCase):
         body["tool_choice"] = "none"
         self.assertNotIn("[AVAILABLE_TOOLS]", Server.render(server, body))
 
+    def test_no_reasoning_prompt_closes_thinking(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "chat_template.jinja"
+            path.write_text("{{ bos_token }}[INST]{{ messages[0].content }}[/INST]")
+            template = load_gguf_template(path, mistral5=True)
+        server = SimpleNamespace(mistral5=True, args=SimpleNamespace(reasoning_effort="none"), tmpl=template)
+        prompt = Server.render(server, {"messages": [{"role": "user", "content": "Hello"}]})
+        self.assertIn('"reasoning_effort": "low"', prompt)
+        self.assertTrue(prompt.endswith('[/INST][THINK][/THINK]'))
+        server.args.reasoning_effort = "low"
+        self.assertTrue(Server.render(server, {"messages": [{"role": "user", "content": "Hello"}]}).endswith('[/INST]'))
+
     def test_reasoning_and_parallel_calls(self):
         parser = Mistral5Parser(Pieces())
         for token in (0, 4, 1, 5, 2, 6, 3, 7, 2, 8, 3, 9):
@@ -81,6 +93,11 @@ class Mistral5EngineTest(unittest.TestCase):
         engine.lib.ink_close.restype = None
         self.addCleanup(engine.lib.ink_close, engine.h)
         self.assertEqual(engine.arch, 2)
+        expected = 8 if os.environ.get("ARCANGEL_MISTRAL5_KV8") == "1" else 16
+        self.assertEqual(engine.kv_bits, expected)
+        if engine.has_mtp and hasattr(engine.lib, "ink_mistral5_kv_bits"):
+            expected_mtp = 8 if os.environ.get("ARCANGEL_MISTRAL5_MTP_KV8") == "1" else 16
+            self.assertEqual(engine.mtp_kv_bits, expected_mtp)
         tok = Tokenizer.from_file(str(gguf_assets(path, "mistral5") / "tokenizer.json"))
         return engine, tok
 
@@ -114,12 +131,113 @@ class Mistral5EngineTest(unittest.TestCase):
         self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), pos)
         engine.step(first, pos)
         engine.step(proposal[0], pos + 1)
-        np.testing.assert_allclose(rolled_back, engine.logits, atol=2e-4, rtol=2e-5)
+        if engine.has_mtp:
+            # MTP retains the prefix state computed by the batched check. Its arithmetic
+            # can differ from two single-token steps, so compare the distributions.
+            def log_probs(values):
+                x = values.astype(np.float64) - values.max()
+                return x - np.log(np.exp(x).sum())
+            a, b = log_probs(rolled_back), log_probs(engine.logits)
+            self.assertEqual(int(a.argmax()), int(b.argmax()))
+            self.assertLess(float(np.sum(np.exp(a) * (a - b))), 0.03)
+        else:
+            np.testing.assert_allclose(rolled_back, engine.logits, atol=2e-4, rtol=2e-5)
+
+    def test_mtp_batched_prompt_matches_single_steps(self):
+        engine, tok = self.open_engine(256, 64)
+        if not engine.has_mtp:
+            self.skipTest("requires an MTP head")
+        tokens = tok.encode('<s>[INST]Reply with one word: ready[/INST]', add_special_tokens=False).ids
+        engine.prefill(tokens, 0)
+        first = int(engine.logits.argmax())
+        batched = engine.mtp_draft(first, len(tokens), 2)
+        self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, engine.SNAP_ZERO)), 0)
+        for pos, token in enumerate(tokens):
+            engine.step(token, pos)
+        self.assertEqual(batched, engine.mtp_draft(first, len(tokens), 2))
+
+    def test_long_greedy_check_partial_commit(self):
+        engine, tok = self.open_engine(512, 64)
+        if engine.max_greedy_check <= 8:
+            self.skipTest("long greedy checks unavailable")
+        prompt = '<s>[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]Count from one to forty in words.[/INST]'
+        tokens = tok.encode(prompt, add_special_tokens=False).ids
+        engine.prefill(tokens, 0)
+        pos = len(tokens)
+        engine.check(engine.lib.ink_save(engine.h, 1, pos))
+        batch = [int(engine.logits.argmax()), *(tokens * 2)[1:24]]
+        # Keeping 10 of 24 reruns only the recurrent layers over the prefix. The next step must
+        # match a plain prefill of the same tokens.
+        self.assertEqual(len(engine.verify_argmax(batch, pos)), 24)
+        engine.commit(10)
+        engine.step(batch[10], pos + 10)
+        replayed = engine.logits.copy()
+        self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), pos)
+        engine.prefill(batch[:10], pos)
+        engine.step(batch[10], pos + 10)
+
+        def log_probs(values):
+            x = values.astype(np.float64) - values.max()
+            return x - np.log(np.exp(x).sum())
+
+        a, b = log_probs(engine.logits), log_probs(replayed)
+        self.assertEqual(int(a.argmax()), int(b.argmax()))
+        self.assertLess(float(np.sum(np.exp(a) * (a - b))), 0.03)
+
+    def test_long_sample_check_partial_commit(self):
+        engine, tok = self.open_engine(512, 64)
+        if engine.max_sample_check <= 8:
+            self.skipTest("long sampled checks unavailable")
+        tokens = tok.encode("<s>[INST]Count to forty.[/INST]", add_special_tokens=False).ids
+        engine.prefill(tokens, 0)
+        pos = len(tokens)
+        engine.check(engine.lib.ink_save(engine.h, 1, pos))
+        batch = (tokens * 8)[:40]
+        rows = engine.verify(batch, pos).copy()
+        self.assertEqual(rows.shape, (40, engine.n_vocab))
+        self.assertTrue(np.isfinite(rows).all())
+        engine.commit(19)
+        engine.step(batch[19], pos + 19)
+        replayed = engine.logits.copy()
+        replay_draft = engine.mtp_draft(int(replayed.argmax()), pos + 20, 1) if engine.has_mtp else None
+        self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), pos)
+        # Compare with the original full-model replay after the same check.
+        previous = os.environ.get("ARCANGEL_MISTRAL5_REPLAY")
+        os.environ["ARCANGEL_MISTRAL5_REPLAY"] = "0"
+        try:
+            engine.verify(batch, pos)
+            engine.commit(19)
+        finally:
+            if previous is None:
+                os.environ.pop("ARCANGEL_MISTRAL5_REPLAY", None)
+            else:
+                os.environ["ARCANGEL_MISTRAL5_REPLAY"] = previous
+        engine.step(batch[19], pos + 19)
+        self.assertEqual(int(replayed.argmax()), int(engine.logits.argmax()))
+        self.assertEqual(int(rows[19].argmax()), int(engine.logits.argmax()))
+        if engine.has_mtp:
+            self.assertEqual(replay_draft, engine.mtp_draft(int(engine.logits.argmax()), pos + 20, 1))
+        reforwarded = engine.logits.copy()
+        # Both batched paths drift from token-at-a-time decoding (KL ~0.03 on this repetitive prompt).
+        # The replay must stay about as close to it as the full rerun.
+        self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), pos)
+        for i in range(20):
+            engine.step(batch[i], pos + i)
+        def kl(values, other):
+            def log_probs(v):
+                x = v.astype(np.float64) - v.max()
+                return x - np.log(np.exp(x).sum())
+            a, b = log_probs(values), log_probs(other)
+            return float(np.sum(np.exp(a) * (a - b)))
+        self.assertLess(kl(engine.logits, replayed), kl(engine.logits, reforwarded) + 0.02)
+        self.assertLess(kl(reforwarded, replayed), 0.06)
 
     @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO_LONG"), "requires a long Nano prefill run")
     def test_prefill_sparse_boundary(self):
         engine, tok = self.open_engine(4096, 2048)
-        source = Path(__file__).read_text() * 4
+        # Keep this input fixed when adding tests, so its boundary token does not change.
+        fixture = Path(os.environ.get("ARCANGEL_TEST_NANO_BOUNDARY", Path(__file__).parent / "fixtures/mistral5_prefill_input.txt"))
+        source = fixture.read_text() * 4
         ids = tok.encode("<s>[INST]Review this code.\n" + source, add_special_tokens=False).ids
         # The first 2,048 keys use dense attention. Cross the boundary with a
         # partial tile, then check the same final token on the decode path.

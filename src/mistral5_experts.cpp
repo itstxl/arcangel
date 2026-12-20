@@ -221,10 +221,10 @@ struct ExpertCache::Impl {
     std::array<Pool, 2> pools, hosts;  // [0] native precision, [1] 2-bit cold experts (mixed mode)
 
     Impl(sycl::queue & q, ExpertTensor u, ExpertTensor d, size_t vram, size_t ram, std::span<const uint64_t> profile,
-         int hot, bool quantize, ExpertTensor cu, ExpertTensor cd)
+         int hot, bool quantize, ExpertTensor cu, ExpertTensor cd, size_t native_host)
         : queue(q), up(u), down(d), cold_up(cu), cold_down(cd),
           mixed(cu.tensor || (quantize && (up.tensor->type == q::MXFP4 || down.tensor->type == q::MXFP4))),
-          entries((size_t) up.tensor->ne[2]) {
+          entries((size_t) (up.tensor->ne[2] + (cu.first ? cu.tensor->ne[2] : 0))) {
         if (!profile.empty() && profile.size() != entries.size()) throw std::runtime_error("mistral5: invalid expert profile");
         std::vector<int> order(entries.size());
         std::iota(order.begin(), order.end(), 0);
@@ -235,11 +235,14 @@ struct ExpertCache::Impl {
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return profile[a] > profile[b]; });
             if (peak) ranked = order;
         }
-        const int native = mixed ? std::min(hot, (int) entries.size()) : (int) entries.size();
+        // A single-file hybrid numbers its hot experts first: they are the native tensor's.
+        const int native = cold_up.first ? cold_up.first : mixed ? std::min(hot, (int) entries.size()) : (int) entries.size();
         const int cold = (int) entries.size() - native;
-        for (int i = 0; i < native; ++i) entries[order[i]].hot = true;
-        const uint32_t up_cold = format(*up.tensor, order.back());
-        const uint32_t down_cold = format(*down.tensor, order.back());
+        if (cold_up.first) for (int i = 0; i < native; ++i) entries[i].hot = true;
+        else for (int i = 0; i < native; ++i) entries[order[i]].hot = true;
+        const int coldest = cold_up.first ? (int) entries.size() - 1 : order.back();
+        const uint32_t up_cold = format(*up.tensor, coldest);
+        const uint32_t down_cold = format(*down.tensor, coldest);
         const size_t native_bytes = matrix_bytes(*up.tensor, up.tensor->type) + matrix_bytes(*down.tensor, down.tensor->type);
         const size_t cold_bytes = matrix_bytes(*up.tensor, up_cold) + matrix_bytes(*down.tensor, down_cold);
         pools[0].slot_bytes = hosts[0].slot_bytes = native_bytes;
@@ -248,7 +251,9 @@ struct ExpertCache::Impl {
         const double native_share = cold_up.tensor && native
             ? (double) native * native_bytes / ((double) native * native_bytes + (double) cold * cold_bytes)
             : (double) native / entries.size();
-        const size_t native_vram = (size_t) (vram * native_share), native_ram = (size_t) (ram * native_share);
+        const size_t native_vram = (size_t) (vram * native_share);
+        // The caller may size the two RAM pools itself (budgets ranked by routing, mistral5_budget.h).
+        const size_t native_ram = native_host != SIZE_MAX ? std::min(native_host, ram) : (size_t) (ram * native_share);
         try {
             allocate(pools[0], native_vram, native, false);
             allocate(pools[1], vram - native_vram, cold, false);
@@ -316,9 +321,9 @@ struct ExpertCache::Impl {
             result.data.resize(result.up_bytes + down_bytes);
             entries[expert].prefetched = false;
             const std::array requests{
-                GgufFile::Read{cold_up.file, cold_up.tensor->data + expert * result.up_bytes, result.data.data(),
+                GgufFile::Read{cold_up.file, cold_up.tensor->data + (size_t) (expert - cold_up.first) * result.up_bytes, result.data.data(),
                                result.up_bytes, false},
-                GgufFile::Read{cold_down.file, cold_down.tensor->data + expert * down_bytes,
+                GgufFile::Read{cold_down.file, cold_down.tensor->data + (size_t) (expert - cold_down.first) * down_bytes,
                                result.data.data() + result.up_bytes, down_bytes, false},
             };
             GgufFile::read(requests);
@@ -365,7 +370,11 @@ struct ExpertCache::Impl {
             const int o = pool.owners[s];
             if (o < 0) { best = s; break; }
             if (entries[o].in_use || entries[o].layer) continue;
-            if (best < 0 || entries[o].host_at < entries[pool.owners[best]].host_at) best = s;
+            if (best < 0) { best = s; continue; }
+            const auto & incumbent = entries[pool.owners[best]];
+            if (protect && entries[o].hits != incumbent.hits) {
+                if (entries[o].hits < incumbent.hits) best = s;
+            } else if (entries[o].host_at < incumbent.host_at) best = s;
         }
         if (best < 0) return false;
         if (pool.busy[best] > r.drained) r.sync(queue);  // the GPU may still be reading the old contents
@@ -444,9 +453,9 @@ struct ExpertCache::Impl {
 
 ExpertCache::ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
                          std::span<const uint64_t> profile, int hot_count, bool mixed, ExpertTensor cold_up,
-                         ExpertTensor cold_down)
+                         ExpertTensor cold_down, size_t native_host_bytes)
     : impl_(std::make_unique<Impl>(queue, up, down, device_bytes, host_bytes, profile, hot_count, mixed, cold_up,
-                                   cold_down)) {}
+                                   cold_down, native_host_bytes)) {}
 
 ExpertCache::~ExpertCache() = default;
 
@@ -470,7 +479,7 @@ size_t ExpertCache::preload(ExpertReaders & readers) {
     const size_t device_slots = !cache.mixed && !cache.ranked.empty() &&
         cache.up.tensor->type == q::IQ2_XXS ? gpu.owners.size() : 0;
     room[0] += device_slots;
-    size_t next_device = 0;
+    size_t next_device = 0, next_host = 0;
     for (int id : order) {
         auto & e = cache.entries[id];
         if (e.hslot >= 0 || e.slot >= 0 || cache.converted(id)) continue;
@@ -501,9 +510,12 @@ size_t ExpertCache::preload(ExpertReaders & readers) {
         }
         if (!cache.take_host_slot(e, pool)) continue;
         std::memcpy(cache.host_data(e), fresh.data.data(), fresh.data.size());
-        e.host_at = ++cache.clock;
+        // The profile is in descending popularity order. Evict the tail first
+        // when decode starts bringing in experts that missed both tiers.
+        e.host_at = cache.ranked.empty() ? ++cache.clock : picks.size() - next_host++;
         loaded += fresh.data.size();
     }
+    cache.clock = std::max<uint64_t>(cache.clock, picks.size());
     return loaded;
 }
 
@@ -720,7 +732,7 @@ void ExpertCache::prefetch(std::span<const int32_t> experts) {
         e.prefetched = true;
         for (ExpertTensor w : {impl_->up, impl_->down}) {
             const size_t bytes = matrix_bytes(*w.tensor, w.tensor->type);
-            w.file->prefetch(w.tensor->data + bytes * expert, bytes);
+            w.file->prefetch(w.tensor->data + bytes * (size_t) (expert - w.first), bytes);
         }
         if (--remaining == 0) break;
     }

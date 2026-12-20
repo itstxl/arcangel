@@ -18,16 +18,40 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 Release candidate on nightly.
 
-- **Mistral 5 Nano text preview.** Run `./install.sh --model mistral5` on a discrete Arc B570, B580,
-  Pro B50, B60 or B70. The installer downloads missing weights and configures the OpenAI-compatible
-  model `mistral-5-nano`. Experts are cached in VRAM and system RAM, with SSD reads for cache misses.
-- **Two Nano recipes on the B580.** IQ2_XXS (`nano-xxs`, 27 GiB) reached 211 tok/s on a 1,024-token
-  prompt and 44.9 tok/s generating from a fresh short prompt, or 50.3 tok/s warm. Hybrid 179
-  (`nano-hybrid`, 76.7 GiB) uses Q4 for the 179 most frequently routed experts per layer and IQ2_XXS
-  for the rest. CPU offload is enabled by default. With 96K context capacity and a 16 GiB expert RAM
-  cache it raised short-prompt decode from 12.9 to 14.0 tok/s. Full-length 96K prompts remain untested.
-  The Pro recipes offer full Q4. Only the B580 has been benchmarked for Nano.
-  See the [Nano guide](https://github.com/itstxl/arcangel/blob/nightly/docs/mistral5.md).
+- **Mistral 5 Nano (NemoChonk) on Intel Arc.** ArcAngel now serves the 95B-parameter, ~7B-active text preview on
+  discrete Arc GPUs with expert caching across VRAM, system RAM and SSD. Install with
+  `./install.sh --model mistral5`. Only the B580 has been tested for Nano; other card recipes are estimates.
+- **ArcAngel Seraph: Q4-comparable HumanEval+ in a smaller download.** The single-file Hybrid 179 model is
+  [on Hugging Face](https://huggingface.co/Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF).
+  At 34.9 GiB it is 70.2% of the 49.7 GiB Q4 quant; `--setup nano-hybrid` downloads it directly. On 164
+  HumanEval tasks, Seraph scored 95.7% base / 90.9% plus and Q4 scored 95.1% / 90.9%. Both used greedy
+  decoding, low reasoning, 8K context and a 6,144-token output cap; four Seraph and three Q4 answers reached
+  the cap. One task is 0.61 percentage points, so this is not evidence of a general quality advantage.
+- **Nano IQ2_XXS: faster prompt reading and fresh code.** On a shared B580, a 4,096-token code prompt read at
+  526–538 tok/s at 96K capacity; a 1,024-token prompt read at 424–447 tok/s at 8K. On three fresh-code server
+  prompts, decode averaged 43.5 tok/s with the automatic ~14 GiB expert RAM cache and copy drafting off. These
+  are separate measurements; context, RAM, prompt length and hardware affect throughput.
+- **Nano IQ2_XXS: copy drafting is on, and greedy copies are checked up to 511 tokens at a time.** Greedy checks pick
+  tokens on the GPU. A partly kept check reruns only the recurrent layers. On the B580 (IQ2_XXS), returning a
+  renamed class went from 38 to 160 tok/s greedy, or 37 to 116 tok/s at temperature 0.7. Fresh code remains near 37.
+  Optional 4-bit MTP output and 8-bit K/V caches reduce draft cost or memory use. The target's 8-bit cache changes
+  model outputs and is experimental.
+- **Nano IQ2_XXS: the RAM expert cache is shared out by how widely each layer routes.** With a routing profile, layers
+  that spread their routes over many experts get more RAM slots than layers with a few hot ones (each keeps two thirds
+  of an equal share). With a 12 GiB cache on the B580 this cut SSD reads on three fresh-code prompts from 7,734 to
+  4,279 and raised decode from 33-35 to 39-40 tok/s, with unchanged output. Hybrid 179 sizes its hot (Q4) and cold
+  (IQ2_XXS) RAM pools the same way: fresh code 13.5 -> 19.4 tok/s with a 14 GiB cache. `ARCANGEL_MISTRAL5_BALANCE=0`
+  restores equal shares.
+- **ArcAngel Seraph as one GGUF.** `tools/mistral5_hybrid_gguf.py` combines the hot Q4 and cold IQ2_XXS experts into
+  a single 34.9 GiB file, down from 76.6 GiB of downloads, with the quantized bytes copied unchanged. The engine reads
+  its layout directly, using the routing profile stored in the file. Same output and speed as the two-file setup.
+- **Nano Q4: RAM sharing by routing spread** applies too when a routing profile is set (fresh code 12.3 -> 13.1 tok/s,
+  same output).
+- **Copy drafting is on for every installer recipe**, Nano included. On Seraph a renamed class went from 21.7 to
+  52.1 tok/s greedy and 21.2 to 45.9 at temperature 0.7; new code 20.8 -> 22.1. `ARCANGEL_SPEC=` turns it off.
+
+- **Benchmark fix:** `bench/depth.py` now requests `reasoning_effort=none`, which avoids an HTTP 500 from
+  Inkling’s template and is also accepted by Qwen4.
 
 - **Qwen4: a restored snapshot keeps the indexer's keys of the unfinished block.** The indexer pools each 4-token
   block's raw keys when the block completes, from a ring that holds about one prompt chunk. A snapshot taken mid-block

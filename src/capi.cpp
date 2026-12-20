@@ -45,13 +45,6 @@ struct Handle {
     std::unique_ptr<ink::qwen4::Runner> q4;  // an Engine, or a TpPair (ARCANGEL_TP=2: both shards' models inside it)
 };
 
-int32_t argmax_of(const float * v, size_t n) {
-    size_t b = 0;
-    for (size_t i = 1; i < n; ++i)
-        if (v[i] > v[b]) b = i;
-    return (int32_t) b;
-}
-
 // times a decode call for the DFlash2 check-size policy (what a step or a check of n tokens costs here)
 struct CostTimer {
     ink::Dflash2Engine * d;
@@ -228,14 +221,26 @@ int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits)
     });
 }
 
+int ink_mistral5_kv_bits(void * hp, int mtp) {
+    auto * h = (Handle *) hp;
+    return h && h->mistral5 ? h->mistral5->kv_bits(mtp != 0) : 0;
+}
+
+int ink_max_sample_check(void * hp) {
+    auto * h = (Handle *) hp;
+    return h && h->mistral5 ? h->mistral5->max_sample_check() : ink_max_check(hp);
+}
+
+int ink_max_greedy_check(void * hp) {
+    auto * h = (Handle *) hp;
+    return h && h->mistral5 ? h->mistral5->max_greedy_check() : ink_max_check(hp);
+}
+
 int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t * out_toks) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         if (h->mistral5) {
-            const auto & l = h->mistral5->verify(toks, n, pos0);
-            const size_t vocab = h->mistral5->vocab();
-            if (out_toks)
-                for (int t = 0; t < n; ++t) out_toks[t] = argmax_of(l.data() + t * vocab, vocab);
+            h->mistral5->greedy(toks, n, pos0, out_toks, true);
             return 0;
         }
         if (h->q4) {
@@ -377,8 +382,9 @@ int ink_step_argmax(void * hp, int32_t tok, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         if (h->mistral5) {
-            const auto & l = h->mistral5->forward(&tok, 1, pos);
-            return (int) argmax_of(l.data(), l.size());
+            int32_t token;
+            h->mistral5->greedy(&tok, 1, pos, &token, false);
+            return (int) token;
         }
         if (h->q4) return (int) h->q4->step_argmax(tok, pos);
         CostTimer ct{h->dflash2.get(), 1, pos};

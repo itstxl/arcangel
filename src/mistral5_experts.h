@@ -18,6 +18,7 @@ namespace ink::mistral5 {
 struct ExpertTensor {
     const GgufFile * file = nullptr;
     const GgufTensor * tensor = nullptr;
+    int first = 0;  // the expert id of the tensor's first expert (a single-file hybrid's cold tensor: the hot count)
 };
 
 // Device pointers (an expert on the GPU) or pinned host pointers (read by the GPU over PCIe, zero-copy).
@@ -72,7 +73,7 @@ class ExpertCache {
 public:
     ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
                 std::span<const uint64_t> profile, int hot_count, bool mixed, ExpertTensor cold_up = {},
-                ExpertTensor cold_down = {});
+                ExpertTensor cold_down = {}, size_t native_host_bytes = SIZE_MAX);
     ~ExpertCache();
 
     // IDs are distinct and delivered in input order, even if reads complete out of order.
