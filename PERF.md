@@ -137,6 +137,20 @@ prompt exposed substantial differences between batched prefill and token-at-a-ti
 existing FP16 cache. At the same final position, one AOT FP16 run had KL 0.08 and a JIT 8-bit run had KL 0.21,
 above the test's 0.03 threshold. The earlier FP16 build also failed on this input. To reproduce, run the opt-in
 `test_prefill_sparse_boundary` with `ARCANGEL_TEST_NANO_BOUNDARY=tests/fixtures/mistral5_boundary_stress.txt`.
+
+Investigated 2026-12-20 (IQ2_XXS, FP16 KV, prefix 2,048 then up to 250 more tokens). The gap is not a batching
+offset. It appears only past the 2,048-key dense limit, where the indexer keeps the top 2,048 keys, and only at some
+positions: with CPU experts off, KL against token-at-a-time stepping was 0.011 or less at 15 of the 18 positions in
+2,104-2,121, with spikes of 0.66 at position 2,112 and 0.19 at 2,120. Before 2,048 (positions 1,500-1,984) it was 0.002 or less. Dumping
+the selected keys at position 2,112 showed the sets already differ in layer 7, where one swapped pair was
+1.6e-6 of the top score apart, and layers 17-36 then differ more. In layer 22 more than 65 keys scored exactly 0
+after the ReLU, so which of them are kept follows from the index tie-break and from which keys land on zero.
+The noise is not specific to batching: two token-at-a-time runs that differ only in CPU-expert rounding
+(2 CPU experts against 0) gave KL 0.43 at the same position. Across 83 positions between 2,049 and 2,297, batch against
+stepping and CPU-expert noise had similar spreads. On the default fixture the mean KL was 0.118 and 0.118, and the
+90th percentile 0.26 and 0.26. On the stress fixture the means were 0.025 and 0.042. Between 13% and 31% of positions exceed
+0.03, in both comparisons, so the 0.03 test only holds at its fixed position. Not checked: the sparse path against an
+independent implementation past 2,048 tokens.
 The 8-bit target cache is experimental and remains off by default. Full 96K prompts are untested.
 
 The existing `ARCANGEL_MISTRAL5_HEAD4=1` option quantizes the target output head and freed about 390 MiB more expert
