@@ -249,7 +249,9 @@ Level Zero, with kernels tuned to each model it runs:
 [@vvoland](https://github.com/vvoland) (Docker and Compose, template sandbox) ·
 [@alpha2beta](https://github.com/alpha2beta) (Lunar Lake, kernels, speculative decoding) ·
 [@marcellbaan](https://github.com/marcellbaan) (first Docker image, Arc Pro B60) ·
-[@prg3](https://github.com/prg3) (multi-GPU device selection)
+[@prg3](https://github.com/prg3) (multi-GPU device selection) ·
+[@ndragon798](https://github.com/ndragon798) (tensor parallel fixes, Prometheus metrics, Qwen4 and CPU-expert kernels, faster builds, Arc Pro B50 benchmarks) ·
+[@mosche-ai](https://github.com/mosche-ai) (AVX2 CPU-expert kernels)
 
 <br>
 
