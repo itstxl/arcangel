@@ -16,7 +16,7 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## v1.3.0
 
-Release candidate on nightly.
+Released 2026-12-20.
 
 - **Mistral 5 Nano (NemoChonk) on Intel Arc.** ArcAngel now serves the 95B-parameter, ~7B-active text preview on
   discrete Arc GPUs with expert caching across VRAM, system RAM and SSD. Install with
