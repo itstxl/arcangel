@@ -1,6 +1,7 @@
 """Benchmark fresh code without prompt lookup, or compare plain and copy-assisted Nano generation."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -60,10 +61,10 @@ def main():
             result = server.generate({"messages": [{"role": "user", "content": prompt}],
                                       "max_tokens": opts.tokens, "temperature": opts.temperature, "seed": 1},
                                      lambda kind, text: chunks.append((kind, text)))
-            print("content characters", sum(len(v) for k, v in chunks if k == "content"),
-                  "reasoning characters", sum(len(v) for k, v in chunks if k == "reasoning"))
+            print("content characters", sum(len(v) for k, v in chunks if k == "content" and isinstance(v, str)),
+                  "reasoning characters", sum(len(v) for k, v in chunks if k == "reasoning" and isinstance(v, str)))
             responses.append((result["finish"], result["timing"]["completion_tokens"],
-                              "".join(v for _, v in chunks)))
+                              "".join(v if isinstance(v, str) else json.dumps(v, sort_keys=True) for _, v in chunks)))
             if len(modes) == 1:
                 total_tokens += result["timing"]["completion_tokens"]
                 total_seconds += result["timing"]["gen_s"]

@@ -85,10 +85,20 @@ class Mistral5ParserTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO"), "requires a Nano GGUF and Intel Arc GPU")
 class Mistral5EngineTest(unittest.TestCase):
-    def open_engine(self, context, chunk):
+    def open_engine(self, context, chunk, skip=False):
         path = str(Path(os.environ["ARCANGEL_TEST_NANO"]).resolve())
         lib = Path(os.environ.get("ARCANGEL_TEST_LIB", "build/libinkling.so")).resolve()
-        engine = Engine(lib, path, context, chunk, kv_bits=16)
+        # Expert skipping (opt-in) approximates decode and short checks, not prompt processing: the consistency
+        # checks route every expert.
+        previous = os.environ.get("ARCANGEL_MISTRAL5_SKIP")
+        os.environ["ARCANGEL_MISTRAL5_SKIP"] = "300" if skip else "0"
+        try:
+            engine = Engine(lib, path, context, chunk, kv_bits=16)
+        finally:
+            if previous is None:
+                os.environ.pop("ARCANGEL_MISTRAL5_SKIP", None)
+            else:
+                os.environ["ARCANGEL_MISTRAL5_SKIP"] = previous
         engine.lib.ink_close.argtypes = [ctypes.c_void_p]
         engine.lib.ink_close.restype = None
         self.addCleanup(engine.lib.ink_close, engine.h)
@@ -96,7 +106,7 @@ class Mistral5EngineTest(unittest.TestCase):
         expected = 8 if os.environ.get("ARCANGEL_MISTRAL5_KV8") == "1" else 16
         self.assertEqual(engine.kv_bits, expected)
         if engine.has_mtp and hasattr(engine.lib, "ink_mistral5_kv_bits"):
-            expected_mtp = 8 if os.environ.get("ARCANGEL_MISTRAL5_MTP_KV8") == "1" else 16
+            expected_mtp = 16 if os.environ.get("ARCANGEL_MISTRAL5_MTP_KV8") == "0" else 8
             self.assertEqual(engine.mtp_kv_bits, expected_mtp)
         tok = Tokenizer.from_file(str(gguf_assets(path, "mistral5") / "tokenizer.json"))
         return engine, tok
@@ -142,6 +152,18 @@ class Mistral5EngineTest(unittest.TestCase):
             self.assertLess(float(np.sum(np.exp(a) * (a - b))), 0.03)
         else:
             np.testing.assert_allclose(rolled_back, engine.logits, atol=2e-4, rtol=2e-5)
+
+    def test_expert_skipping_decodes(self):
+        engine, tok = self.open_engine(512, 64, skip=True)
+        tokens = tok.encode('<s>[INST]Write a C function that reverses a string in place.[/INST]', add_special_tokens=False).ids
+        engine.prefill(tokens, 0)
+        pos, token = len(tokens), int(engine.logits.argmax())
+        for _ in range(24):
+            engine.step(token, pos)
+            self.assertTrue(np.isfinite(engine.logits).all())
+            token, pos = int(engine.logits.argmax()), pos + 1
+        checked = engine.verify([token, token, token], pos)
+        self.assertTrue(np.isfinite(checked).all())
 
     def test_mtp_batched_prompt_matches_single_steps(self):
         engine, tok = self.open_engine(256, 64)

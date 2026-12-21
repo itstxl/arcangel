@@ -2008,7 +2008,7 @@ def main():
                          "one engine a card sharing one copy of the experts and the n-gram table in host RAM, requests "
                          "side by side (default: ARCANGEL_DEVICES; unset: one card)")
     ap.add_argument("--n-ctx", default="32768", help="context length; with --devices, one for all or one a card (a,b)")
-    ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: the largest of 1024/512/256/128 that fits the free VRAM)")
+    ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: automatic based on model and free VRAM)")
     ap.add_argument("--kv-bits", default="8",
                     help="K/V cache precision, 8 or 4 (Mistral 5 Nano uses 16-bit); with --devices, one for all or one a card")
     ap.add_argument("--stash-ram-gb", type=float, default=None,

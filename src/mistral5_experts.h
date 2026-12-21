@@ -34,7 +34,7 @@ struct ExpertTask {
 };
 
 struct ExpertStats {
-    uint64_t gpu_hits = 0, host_hits = 0, reads = 0, cpu = 0, zero_copy = 0, admitted = 0;
+    uint64_t gpu_hits = 0, host_hits = 0, reads = 0, cpu = 0, zero_copy = 0, admitted = 0, skipped = 0;
     double get_ms = 0, cpu_wait_ms = 0, read_wait_ms = 0, sync_ms = 0;
     uint64_t syncs = 0, demoted = 0;  // host time fetching weights (SSD waits, copies, uploads) and waiting for CPU experts
 };
@@ -76,19 +76,23 @@ public:
                 ExpertTensor cold_down = {}, size_t native_host_bytes = SIZE_MAX);
     ~ExpertCache();
 
-    // IDs are distinct and delivered in input order, even if reads complete out of order.
+    // Tasks are distinct and visited by residency tier. When the final argument to run is true,
+    // enqueue all outstanding kernels before returning so the weights can be reused.
     void visit(ExpertReaders & readers, std::span<const ExpertTask> tasks, int tokens, bool protect,
                const float * host_input, const int32_t * input_rows, const int32_t * output_rows,
                float * host_output, float * device_output, ExpertStats & stats,
-               const std::function<void(const ExpertTask &, ExpertWeights)> & run,
-               int cpu_max = 0, std::vector<std::pair<size_t, ExpertWeights>> * cpu_claims = nullptr);
+               const std::function<void(const ExpertTask &, ExpertWeights, bool)> & run,
+               int cpu_max = 0, std::vector<std::pair<size_t, ExpertWeights>> * cpu_claims = nullptr,
+               const std::function<void()> & before_read_wait = {});
     // With cpu_max > 0, visit hands up to cpu_max RAM-resident (not GPU) tasks to the caller instead of running them:
     // (task index, pinned host weights), the coldest first. They stay pinned in RAM until release_cpu.
     void release_cpu(std::span<const int> experts);
     void prefetch(std::span<const int32_t> experts);
     // GPU slots of the smallest pool: a visit with at most this many experts keeps them all resident until it returns.
     int gpu_slots() const;
-    // Fill GPU (profiled IQ2 only) and RAM from SSD, most routed first. Returns pinned RAM bytes.
+    // Where expert e is now: 0 GPU, 1 pinned RAM, 2 neither (an SSD read).
+    int tier(int expert) const;
+    // Fill GPU (profiled IQ2 and hybrids) and RAM from SSD, most routed first. Returns pinned RAM bytes.
     size_t preload(ExpertReaders & readers);
     size_t device_bytes() const;
     size_t host_bytes() const;

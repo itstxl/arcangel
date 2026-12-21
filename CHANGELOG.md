@@ -48,6 +48,11 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   (`qwen3vl_merger`) and `/v1/chat/completions` then takes `image_url` parts with base64 `data:` URLs, several per
   request. Images are encoded on the card in memory borrowed from the expert cache for that moment (or on the CPU); follow-up turns do not encode them
   again. Without the option nothing changes. See [docs/vision.md](docs/vision.md) (#50, #53, by ndragon798).
+- Faster Mistral 5 Nano decode: the hyper-connection kernels use full-width work-groups, about 8% on IQ2_XXS fresh code (41 to 45 tok/s on a B580), with unchanged output.
+- Experimental Nano expert skipping (`ARCANGEL_MISTRAL5_SKIP`, off by default): decode drops light routed experts that are not on the GPU. IQ2_XXS reached 53 tok/s plain and 59 with MTP, Hybrid 179 28 instead of 18, but Hybrid 179 passed 20 of 30 Python tests instead of 26. See [Nano tuning](docs/mistral5.md).
+- `./install.sh --setup nano-xxs --mtp` downloads the standalone MTP head (3.29 GiB). MTP drafts now default to a 4-bit draft head, an 8-bit MTP KV cache and one routed expert.
+- Nano can compute RAM-resident experts on the CPU while waiting for other experts to load from disk during decode.
+- Faster Mistral 5 Nano prefill on IQ2_XXS and Hybrid 179. The engine groups expert work, overlaps weight transfers and selects sparse attention keys on the GPU. Larger automatic chunks and FP16 dense projections can change generated tokens. See [Nano tuning](docs/mistral5.md) for controls.
 
 ## v1.3.0
 

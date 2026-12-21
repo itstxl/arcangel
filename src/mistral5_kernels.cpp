@@ -170,25 +170,31 @@ inline int32_t unit_isum(const Unit & w, const int8_t * x) {
 // IQ2_XXS has one scale per 32 values, matching an int8 XMX reduction.
 // As in Qwen4's k_xmm8, stage a 128-column panel with packed int8 weights.
 namespace xmx = sycl::ext::oneapi::experimental::matrix;
-void iq2_xmx(sycl::queue & q, const uint8_t * base, size_t rb, int cols, int rows, int count, const int32_t * in,
+template <uint32_t T> void expert_xmx(sycl::queue & q, ExpertGroup group, size_t rb, int cols, int rows, const int32_t * in,
              const int32_t * out, const int8_t * xq, const float * xd, float * y) {
     constexpr int XMT = 2, XT = 32 * XMT, XR = 64, XK = 128;
-    const int rtiles = rows / XR, ntiles = (count + XT - 1) / XT;
+    static_assert(XT == ExpertGroup::tile_size);
+    const int rtiles = rows / XR, ntiles = group.tiles;
     q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<int8_t, 1> sA(XT * XK, cgh);
         sycl::local_accessor<float, 1> sD(XT * 4, cgh);
         sycl::local_accessor<uint32_t, 1> sB(XK / 4 * XR, cgh);
         sycl::local_accessor<float, 1> sW(4 * XR, cgh);
-        sycl::local_accessor<float, 1> sC(XT * XR, cgh);
         sycl::local_accessor<uint64_t, 1> g(256, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) rtiles * ntiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-            g[it.get_local_id(0)] = tables::iq2xxs_grid[it.get_local_id(0)];
+            const int index = it.get_local_id(0);
+            if constexpr (T == q::IQ2_XXS) g[index] = tables::iq2xxs_grid[index];
+            else g[index] = (uint8_t) tables::kvalues_fp4[index & 15] | ((uint64_t) (uint8_t) tables::kvalues_fp4[index >> 4] << 8);
             sycl::group_barrier(it.get_group());
             const auto sg = it.get_sub_group();
             const int gi = (int) it.get_group(0), t = (int) it.get_local_id(0), sgid = (int) sg.get_group_id()[0];
             const int rt = gi % rtiles, ti = gi / rtiles;
             const int row_base = rt * XR;
-            const int p0 = ti * XT, cnt = sycl::min(XT, count - p0);
+            int e = 0;
+            while (e + 1 < group.size && group.entries[e + 1].tile <= ti) ++e;
+            const auto & entry = group.entries[e];
+            const auto * base = entry.base;
+            const int p0 = (ti - entry.tile) * XT, cnt = sycl::min(XT, entry.count - p0);
             const int sm = sgid / 4, sn = sgid % 4;
             xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> acc[XMT];
             for (int m = 0; m < XMT; ++m) xmx::joint_matrix_fill(sg, acc[m], 0.0f);
@@ -204,7 +210,7 @@ void iq2_xmx(sycl::queue & q, const uint8_t * base, size_t rb, int cols, int row
                     const int u = i / (XK / 16), c = k0 + (i % (XK / 16)) * 16;
                     sycl::int4 v(0);
                     if (u < cnt) {
-                        const int row = in ? in[p0 + u] : p0 + u;
+                        const int row = in ? in[entry.start + p0 + u] : entry.offset + p0 + u;
                         v = *(const sycl::int4 *) (xq + (size_t) row * cols + c);
                     }
                     *(sycl::int4 *) &sA[u * XK + (i % (XK / 16)) * 16] = v;
@@ -213,13 +219,13 @@ void iq2_xmx(sycl::queue & q, const uint8_t * base, size_t rb, int cols, int row
                     const int u = i / 4, kb = i % 4;
                     float d = 0.0f;
                     if (u < cnt) {
-                        const int row = in ? in[p0 + u] : p0 + u;
+                        const int row = in ? in[entry.start + p0 + u] : entry.offset + p0 + u;
                         d = xd[(size_t) row * nb + k0 / 32 + kb];
                     }
                     sD[i] = d;
                 }
                 // weights: one 32-value block a work-item, its 8 words in packed rows (k / 4) of the tile
-                const Unit b = unit_decode<q::IQ2_XXS>(base + (size_t) r * rb, k0 / 32 + stp, &g[0]);
+                const Unit b = unit_decode<T>(base + (size_t) r * rb, k0 / 32 + stp, &g[0]);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) sB[(stp * 8 + k) * XR + n] = (uint32_t) b.w[k];
                 sW[stp * XR + n] = b.d;
@@ -247,15 +253,18 @@ void iq2_xmx(sycl::queue & q, const uint8_t * base, size_t rb, int cols, int row
                 }
                 sycl::group_barrier(it.get_group());
             }
-            auto pC = sC.template get_multi_ptr<sycl::access::decorated::no>();
-            for (int m = 0; m < XMT; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * XMT + m) * 128, 16, xmx::layout::row_major);
-            sycl::group_barrier(it.get_group());
-            for (int i = t; i < XT * XR; i += WG) {
-                const int u = i / XR, nn = i % XR;
-                const int rr2 = row_base + nn;
-                const int sgo = (u / (8 * XMT)) * 4 + nn / 16, m = (u / 8) % XMT;
-                if (u < cnt) y[(size_t) (out ? out[p0 + u] : p0 + u) * rows + rr2] =
-                    sC[(sgo * XMT + m) * 128 + (u % 8) * 16 + nn % 16];
+            // Write each accumulator directly to its routed token. Avoid
+            // staging an extra 16 KiB tile in local memory just for scatter.
+            for (int m = 0; m < XMT; ++m) {
+                const int tok0 = (sm * XMT + m) * 8;
+                sycl::ext::intel::experimental::matrix::joint_matrix_apply(
+                    sg, acc[m], [&](float & v, size_t row, size_t col) {
+                        const int u = tok0 + (int) row;
+                        if (u < cnt) {
+                            const int dest = out ? out[entry.start + p0 + u] : entry.offset + p0 + u;
+                            y[(size_t) dest * rows + row_base + sn * 16 + col] = v;
+                        }
+                    });
             }
         });
     });
@@ -368,12 +377,21 @@ void expert_matvec(sycl::queue & q, uint32_t type, const uint8_t * const * bases
     }
 }
 
+void expert_group(sycl::queue & q, uint32_t type, ExpertGroup group, size_t rb, int cols, int rows,
+                  const int32_t * in, const int32_t * out, const int8_t * xq, const float * xd, float * y) {
+    if (type == q::IQ2_XXS) expert_xmx<q::IQ2_XXS>(q, group, rb, cols, rows, in, out, xq, xd, y);
+    else if (type == q::MXFP4) expert_xmx<q::MXFP4>(q, group, rb, cols, rows, in, out, xq, xd, y);
+    else throw std::invalid_argument("unsupported grouped expert format");
+}
+
 void expert_tokens(sycl::queue & q, uint32_t type, const uint8_t * base, size_t rb, int cols, int rows, int count,
                    const int32_t * in, const int32_t * out, const int8_t * xq, const float * xd, float * y) {
     if (count <= 0) return;
-    constexpr int threshold = 32;
-    if (type == q::IQ2_XXS && count >= threshold && rows % 64 == 0 && cols % 256 == 0)
-        return iq2_xmx(q, base, rb, cols, rows, count, in, out, xq, xd, y);
+    if ((type == q::IQ2_XXS || type == q::MXFP4) && count >= ExpertGroup::threshold && rows % 64 == 0 && cols % 256 == 0) {
+        ExpertGroup group;
+        group.append(base, 0, 0, count);
+        return expert_group(q, type, group, rb, cols, rows, in, out, xq, xd, y);
+    }
     constexpr int NT = 8;
     if (type == q::MXFP4) {
         if (cols / 32 <= 32) launch_tokens<q::MXFP4, 8, NT>(q, base, rb, cols, rows, count, in, out, xq, xd, y);

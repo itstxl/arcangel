@@ -23,6 +23,21 @@ void expert_matvec(sycl::queue & q, uint32_t type, const uint8_t * const * bases
                    int rows_e, int slots, const int8_t * xq, const float * xd, int x_slot_blocks, float * y,
                    const int32_t * map = nullptr, int x_div = 1);
 
+// An in-flight bank can run several matrices per kernel. start indexes
+// the routing map, offset indexes the compact intermediate activations.
+struct ExpertGroup {
+    static constexpr int capacity = 16, threshold = 8, tile_size = 64;
+    struct Entry { const uint8_t * base; int start, offset, count, tile; };
+    Entry entries[capacity]{};
+    int tiles = 0, size = 0;
+    void append(const uint8_t * base, int start, int offset, int count) {
+        entries[size++] = {base, start, offset, count, tiles};
+        tiles += (count + tile_size - 1) / tile_size;
+    }
+};
+void expert_group(sycl::queue &, uint32_t type, ExpertGroup group, size_t rb, int cols, int rows,
+                  const int32_t * in, const int32_t * out, const int8_t * xq, const float * xd, float * y);
+
 // Prefill: one expert's matrix (rows of `cols` values at base) for `count` routed tokens: y[out[j] * rows + r] =
 // row r . x_in[j], x_i the int8 input at block offset i * cols / 32 (in / out in device memory; nullptr: j).
 void expert_tokens(sycl::queue & q, uint32_t type, const uint8_t * base, size_t row_bytes, int cols, int rows, int count,

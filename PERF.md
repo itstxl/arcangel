@@ -1,5 +1,142 @@
 # Performance notes
 
+## Mistral 5 Nano fresh-code decode: kernels, expert skipping and MTP (2026-12-21, B580)
+
+Same benchmark as the next section (`bench/mistral5_decode.py --case fresh --tokens 192 --warmup 64 --context 98304`,
+IQ2_XXS, the bundled route profile, 14 GiB of expert RAM, no prompt lookup), separately linked B580 kernels on a shared
+desktop. Each row is one 576-token run; repeated runs of a build agreed within about 1%.
+
+| Build | Plain tok/s | MTP tok/s |
+| --- | ---: | ---: |
+| Start of the day | 41.2 | 35.1 |
+| Hyper-connection kernels with 1,024 lanes, latent copy for CPU experts by kernel stores | 44.6 | 36.1 |
+| + expert skipping (opt-in, `ARCANGEL_MISTRAL5_SKIP=300`: 30% of the routing weight, at most 4 of 10) | 53.4 | 59.2 |
+| Hybrid 179 (128 tokens a prompt): no skipping / skipping / skipping + MTP | 18.1 / 28.1 / 24.7 | |
+
+The default build is the second row (44.6, +8%): the kernel changes are exact, expert skipping and MTP are opt-in.
+MTP used the standalone Q8_0 head with a one-expert draft, the 4-bit draft head and the 8-bit MTP KV cache (now the
+MTP defaults), one guess per check.
+
+Where the time went, from `unitrace -d` over 600 decoded tokens before these changes (ms a token): 4-bit dense
+matrix-vector kernels 6.1 (about 250 GB/s), Q8_0 ones including the head 4.1, uploads of experts 7.9 and copy-backs
+of released experts 3.1 on the copy engine, routed-expert kernels 2.3, the fused hyper-connection write-and-read
+1.5 (23 us a launch with one 128-lane work-group; 5 us with 1,024 lanes). Skipping every expert that is not on the GPU
+(a timing bound, not a usable setting) gave 56 tok/s plain and 69 with MTP: about 18 ms of GPU work a token remains.
+
+Expert skipping is an approximation. Quality checks on IQ2_XXS (`ARCANGEL_MISTRAL5_SKIP`):
+
+| Limit | KL vs Hybrid 179 | top-1 vs Hybrid 179 | top-1 vs no skipping | Python tests passed (of 30) |
+| --- | ---: | ---: | ---: | ---: |
+| 0 (off) | 0.286 | 88.7% | | 19 |
+| 0, CPU experts off (rounding only) | 0.287 | 88.7% | 98.2% | 18 |
+| 200 | 0.243 | 89.6% | 94.0% | 20 |
+| 300 | 0.246 | 89.2% | 91.7% | 18 |
+| 400 | 0.266 | 89.3% | | |
+
+The Hybrid 179 reference is six coding prompts, 256 greedy tokens each, teacher-forced; the "no skipping" column
+uses four of them at 192 tokens. The tests are 30 small standard-library Python functions with hidden asserts,
+greedy, one attempt each.
+
+On IQ2_XXS the teacher-forced numbers move toward Hybrid 179 and the test count stays within noise, but the stronger
+model shows the cost. Hybrid 179 itself, same 30 tests:
+
+| Hybrid 179 | Passed (of 30) |
+| --- | ---: |
+| No skipping (two runs, identical output) | 26 |
+| No skipping, CPU experts off (rounding only) | 26 |
+| Skip 100, RAM and SSD experts | 19 |
+| Skip 300, RAM and SSD experts | 20 |
+| Skip 300, SSD experts only (`SKIP_TIER=2`) | 21 |
+
+So skipping stays off by default, and MTP with it (without skipping MTP is slower). The all-4-bit dense path with a 4-bit head
+(`ARCANGEL_MISTRAL5_DENSE4_KEEP=none ARCANGEL_MISTRAL5_HEAD4=1`) was 14% faster but clearly worse: KL 0.317,
+top-1 87.1%.
+
+Measured and not kept:
+- **MTP alone.** Without skipping a two-token check cost 1.7 times a token at 98,304 context, against a 55% acceptance
+  rate, and loading the MTP block left 665 MiB less VRAM for experts. Draft experts 2, 4 and 10, a confidence gate on the
+  draft and prompt chunk 2048 were all slower than plain decode.
+- **A dense decode kernel that issues a row's loads before its dot products** (unroll 2, 4 and 8, 64-160 work-groups):
+  identical output, 1-3% slower than the shared kernel. More work-groups for the shared kernel did not help either.
+- **Event waits for reused RAM slots** instead of draining the GPU: no measurable change, kept because it waits less.
+- **400 extra empty kernels a token** (10 per layer): no measurable change, so launch count is not what limits decode.
+- **`ARCANGEL_MISTRAL5_RELEASE_HITS=0`** (no copy-backs, less RAM): 44.0 against 44.5 tok/s.
+
+## Mistral 5 Nano uncached prefill (2026-12-20, B580)
+
+Compared the installed v1.3.0 library (572fe74) and the optimized B580 release build on the same desktop.
+These runs preceded the decode scheduling change below. The table includes the first prompt in each mean. Each run starts with an empty sequence.
+Expert weights can stay cached. Tokenization and model loading are outside the timer.
+
+| Model | Prompt tokens | Runs per build | Installed tok/s | Optimized tok/s | Speedup |
+|---|---:|---:|---:|---:|---:|
+| IQ2_XXS | 2,048 | 2 | 581.5 | 786.5 | 1.35× |
+| IQ2_XXS | 4,096 | 3 | 534.8 | 1,060.5 | 1.98× |
+| IQ2_XXS | 8,192 | 2 | 351.8 | 1,036.7 | 2.95× |
+| Hybrid 179 (single file) | 4,096 | 2 | 138.2 | 804.2 | 5.82× |
+
+The context capacity was 98,304, with FP16 KV, 12 GiB of pinned expert RAM and the bundled route profile.
+Automatic chunks went from 2,048 on IQ2_XXS and 512 on Hybrid 179 to 4,096 for both. The larger chunks
+amortize expert reads and uploads. Smaller prompts gain less. With an explicit 8,192-token chunk, IQ2_XXS
+reached 1,214 and 1,203 tok/s on 8,192 tokens, leaving only 2,858 MiB for GPU experts. To repeat the 4,096-token case with the same text,
+run the following for each library and GGUF.
+
+```sh
+git show 6a7d07f:src/mistral5.cpp > /tmp/nano-prefill-input.cpp
+ARCANGEL_MISTRAL5_PROFILE=profiles/nano-q4.routes ARCANGEL_MISTRAL5_RAM_MB=12288 \
+  python bench/mistral5_prefill.py "$MODEL" --lib "$LIB" --input /tmp/nano-prefill-input.cpp \
+  --context 98304 --tokens 4096 --runs 3
+```
+
+Chunking and FP16 projections can change generated tokens. In a separate IQ2_XXS check with CPU experts
+disabled, we compared the prediction after prefill and after each of the next 31 actual code tokens
+(`--check-steps 31 --save-logits scores.npy`). At 4,096 tokens the builds agreed on 31/32 top tokens,
+with mean KL from installed to optimized of 0.047. Mean negative log likelihood of the actual next tokens
+went from 1.163 to 1.295. At 8,192 tokens they agreed on 27/32, with mean KL 0.198 and loss
+4.529 to 4.520. The first predicted token changed at 8,192. These short samples do not establish
+quality equivalence.
+
+The optional sparse-boundary check is sensitive to the build. On the default fixture the installed
+library measured KL 0.371 and the experimental JIT build 0.249 (limit 0.03). The prefill release build passed with defaults.
+The JIT run passed with `ARCANGEL_MISTRAL5_HALF=0`. In a later comparison with a 4,780 MiB GPU expert
+budget, the separately linked Nano kernels passed before the decode changes and measured KL 0.065 after
+them (0.275 with CPU experts disabled). The final fully linked release passed the default fixture in the
+full test run (35 passed, 2 skipped). The variation remains unresolved. See the sparse attention investigation below.
+
+## Mistral 5 Nano fresh-code decode (2026-12-20, B580)
+
+`bench/mistral5_decode.py --case fresh --tokens 192 --warmup 64 --context 98304` generated 576 tokens
+across C, Python and Rust with IQ2_XXS, the bundled route profile, no prompt lookup and no MTP.
+Rates use total generated tokens divided by total generation time. Expert counts include prompts and warm-up.
+
+CPU experts now run after the resident uploads have been queued and before waiting for a pending SSD read.
+The reader also skips zero-initializing buffers that it completely overwrites. With 3,700 MiB configured
+for GPU experts, both JIT builds produced identical text hashes on all three prompts at 12 GiB of expert RAM.
+
+| Setting | SSD expert reads | Decode tok/s |
+|---|---:|---:|
+| Before overlap, 12 GiB | 4,513 | 35.2 / 32.7 |
+| Overlap, 12 GiB | 4,513 | 37.0 |
+| Overlap, 14 GiB | 2,569 | 39.3 |
+
+The runs were on a shared desktop with some concurrent compilation. Reordering admissions to read directly
+into pinned slots changed the cache contents, raised reads to 5,293 and reached 35.9 tok/s. Splitting GPU
+slots by profile instead of evenly measured 37.8 against 38.0 tok/s at 13 GiB. Neither change was retained.
+
+The fully linked B580 release build with 14 GiB of expert RAM and automatic GPU sizing generated
+576 tokens in 14.284 seconds (40.32 tok/s overall, 40.14 C, 39.54 Python, 41.34 Rust). This is
+24.8 ms per token against the 10 ms needed for 100 tok/s. Reproduce with the following command.
+
+```sh
+ARCANGEL_MISTRAL5_PROFILE=profiles/nano-q4.routes ARCANGEL_MISTRAL5_RAM_MB=14336 \
+  python bench/mistral5_decode.py "$MODEL" --case fresh --plain-only --tokens 192 --warmup 64 --context 98304
+```
+
+With separately linked ahead-of-time Nano kernels, the same workload reached 39.8 tok/s. Reducing context capacity to 8,192 gave 40.1 tok/s. Keeping 98,304 capacity and combining
+512-token chunks, 8-bit KV and a 4-bit target head gave 41.1 tok/s. The latter changes precision and
+gives up large-chunk prefill, so those settings remain optional. A 15 GiB run hit a GPU timeout under
+memory pressure. The automatic RAM reserve remains 6 GiB.
+
 ## Mistral 5 Nano IQ2_XXS fresh decode: RAM cache shared by routing spread (2026-12-19, B580)
 
 Release build, 8,192 context, chat server, `bench/mistral5_decode.py --case fresh --tokens 192 --warmup 64`
