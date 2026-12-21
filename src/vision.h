@@ -23,6 +23,7 @@ public:
 
     int patch() const { return patch_; }  // pixels a patch side
     int merge() const { return merge_; }  // patches an image token side
+    int n_embd_width() const { return n_embd_; }  // the encoder's own width
     int n_out() const { return n_out_; }  // the text model's embedding width
     int n_tokens(int w, int h) const { return (w / (patch_ * merge_)) * (h / (patch_ * merge_)); }
 
@@ -30,6 +31,7 @@ public:
     void encode(const uint8_t * rgb, int w, int h, float * out);
 
 private:
+    friend struct GpuPass;  // vision_gpu.cpp: the blocks and the merger on the GPU
     // a linear layer: weights stay in the mapping (F32, F16, BF16 or Q8_0) and are unpacked 16 outputs at a time
     struct Linear {
         const GgufTensor * w = nullptr;
@@ -43,6 +45,9 @@ private:
     const GgufTensor & need(const std::string & name) const;
     std::vector<float> floats(const std::string & name, int64_t n) const;
     Linear linear(const std::string & name, int in, int out) const;
+    // the patches' embeddings x [patches][n_embd] and the cos / sin of their rotary angles cs [patches][head_dim / 2][2]
+    void embed(const uint8_t * rgb, int w, int h, float * x, float * cs);
+    void halves(const Linear & l, uint16_t * out);  // a layer's weights as f16 [out][in]
     void run(const Linear & l, const float * x, int n, float * y);  // y[n][out] = x[n][in] . w^T + bias
     void norm(const float * x, int n, const std::vector<float> & w, const std::vector<float> & b, float * y);
     void gelu(float * x, size_t n);

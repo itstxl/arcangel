@@ -5,6 +5,7 @@
 #include "device.h"
 #include "gguf_file.h"
 #include "tp.h"
+#include "vision.h"
 
 #include <sycl/sycl.hpp>
 
@@ -113,6 +114,9 @@ public:
     // images: allocates the rotary position table (text-only engines never read one); n_embd: the encoder's row width
     virtual void image_init(int n_embd) = 0;
     virtual const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) = 0;
+    // the image encoder on this engine's card, in memory borrowed from the expert cache as a long prompt does; false: not
+    // here (no such memory, or a small image, which the CPU encodes as fast), encode on the CPU
+    virtual bool encode_image(vision::Encoder &, const uint8_t *, int, int, float *) { return false; }
     virtual int batch_cap() const = 0;
     virtual const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) = 0;
     virtual std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) = 0;
@@ -167,6 +171,7 @@ public:
     // up to batch_cap() tokens. all = false: returns the logits after the last token; true (n <= 16): [n][vocab].
     const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false) override;
     void image_init(int n_embd) override;
+    bool encode_image(vision::Encoder & e, const uint8_t * rgb, int w, int h, float * out) override;
     const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) override;
     int batch_cap() const override { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
 
@@ -344,6 +349,7 @@ private:
     int S1_ = 0;
     bool lend_ = false, lent_ = false;
     uint8_t * lend_base_ = nullptr;
+    size_t lend_bytes_ = 0;
     uint8_t * bstage_big_ = nullptr;
     int bstage_big_n_ = 0;
     struct BScratch {

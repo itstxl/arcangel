@@ -14,6 +14,7 @@
 #include "vision.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -386,6 +387,24 @@ int ink_vision_info(void * vp, int32_t * out) {
 int ink_vision_encode(void * vp, const uint8_t * rgb, int w, int h, float * out) {
     return guarded([&] {
         ((ink::vision::Encoder *) vp)->encode(rgb, w, h, out);
+        return 0;
+    });
+}
+
+// ink_vision_encode, on the engine's card when it can: returns 1 when it ran there, 0 for the CPU
+int ink_image_encode(void * hp, void * vp, const uint8_t * rgb, int w, int h, float * out) {
+    return guarded([&] {
+        auto * h4 = (Handle *) hp;
+        auto & v = *(ink::vision::Encoder *) vp;
+        static const bool gpu = !getenv("ARCANGEL_IMAGE_GPU") || atoi(getenv("ARCANGEL_IMAGE_GPU")) != 0;
+        if (gpu && h4->q4) {
+            try {
+                if (h4->q4->encode_image(v, rgb, w, h, out)) return 1;
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "image encoder: failed on the GPU (%s); using the CPU\n", e.what());
+            }
+        }
+        v.encode(rgb, w, h, out);
         return 0;
     });
 }

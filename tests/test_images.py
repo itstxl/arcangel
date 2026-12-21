@@ -235,12 +235,12 @@ def test_copy_drafts_stop_at_an_image():
 def test_encoded_rows_are_kept_within_the_budget():
     calls = []
 
-    def ink_vision_encode(h, rgb, w, h_, out):
+    def ink_image_encode(eng, h, rgb, w, h_, out):
         calls.append((w, h_))
         return 0
 
     e = encoder()
-    e.h, e.lib, e.cache = 1, SimpleNamespace(ink_vision_encode=ink_vision_encode), images.OrderedDict()
+    e.h, e.engine, e.lib, e.cache = 1, 1, SimpleNamespace(ink_image_encode=ink_image_encode), images.OrderedDict()
     ims = [images.Image(np.asarray(solid((i, 0, 0))), 32) for i in range(3)]
     e.CACHE_BYTES = 2 * ims[0].n * 4 * 4
     for i in (0, 1, 0, 2, 0, 1):  # 2 evicts 1, the least recently used

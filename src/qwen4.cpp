@@ -3,6 +3,7 @@
 #include "qwen4.h"
 #include "qwen4_cpu.h"
 #include "sample.h"
+#include "vision_gpu.h"
 
 #include "device.h"
 #include "kernels.h"
@@ -2498,7 +2499,8 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     if (lend_) {
         slots_ = (int) S_total;
         S1_ = (int) (S_total - V);
-        lend_base_ = sycl::malloc_device<uint8_t>((size_t) V * per_slot, q_);
+        lend_bytes_ = (size_t) V * per_slot;
+        lend_base_ = sycl::malloc_device<uint8_t>(lend_bytes_, q_);
         if (!lend_base_) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
         allocs_.push_back(lend_base_);
         bs_big_ = carve_scratch(lend_base_, big_tb);
@@ -3284,6 +3286,18 @@ void Engine::image_init(int n_embd) {
     rope_from_ = n_ctx_;
     rope_rest(0, 0);
     q_.wait();
+}
+
+bool Engine::encode_image(vision::Encoder & e, const uint8_t * rgb, int w, int h, float * out) {
+    if (!lend_ || lent_ || e.n_tokens(w, h) < 64) return false;
+    const size_t need = vision::gpu_scratch(e, q_, w, h);
+    if (need == 0 || need > lend_bytes_) return false;
+    lend_begin();
+    struct Guard {
+        Engine * e;
+        ~Guard() { e->lend_end(); }
+    } guard{this};
+    return vision::encode_gpu(e, q_, lend_base_, lend_bytes_, rgb, w, h, out);
 }
 
 void Engine::rope_rest(int from, int delta) {

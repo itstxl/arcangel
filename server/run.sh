@@ -29,7 +29,7 @@ args=(--model "$model")
 # images (Qwen4): the projector GGUF, and the most tokens an image may take (docs/vision.md)
 [ -n "$ARCANGEL_MMPROJ" ] && args+=(--mmproj "$ARCANGEL_MMPROJ")
 [ -n "$ARCANGEL_IMAGE_MAX_TOKENS" ] && args+=(--image-max-tokens "$ARCANGEL_IMAGE_MAX_TOKENS")
-[ -n "$ARCANGEL_IMAGE_THREADS" ] && export ARCANGEL_IMAGE_THREADS
+for v in ARCANGEL_IMAGE_THREADS ARCANGEL_IMAGE_GPU; do [ -n "${!v}" ] && export "$v"; done
 [ -n "$ARCANGEL_CHUNK" ] && args+=(--chunk "$ARCANGEL_CHUNK")  # prompt chunk (default: automatic)
 [ -n "$ARCANGEL_HOST" ] && args+=(--host "$ARCANGEL_HOST")
 [ -n "$ARCANGEL_PORT" ] && args+=(--port "$ARCANGEL_PORT")

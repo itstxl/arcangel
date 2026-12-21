@@ -110,7 +110,7 @@ endif()
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/vision.cpp src/qwen4.cpp src/qwen4_cpu.cpp src/qwen4_tp.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
+target_sources(inkcore PRIVATE src/vision.cpp src/vision_gpu.cpp src/qwen4.cpp src/qwen4_cpu.cpp src/qwen4_tp.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
 
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
@@ -159,6 +159,9 @@ add_executable(test-qwen4 tests/test_qwen4.cpp)
 target_link_libraries(test-qwen4 PRIVATE inkcore)
 add_executable(test-qwen4-cpu tests/test_qwen4_cpu.cpp)
 target_link_libraries(test-qwen4-cpu PRIVATE inkcore)
+
+add_executable(test-vision-gpu tests/test_vision_gpu.cpp)
+target_link_libraries(test-vision-gpu PRIVATE inkcore)
 
 add_executable(test-tp tests/test_tp.cpp)
 target_link_libraries(test-tp PRIVATE inkcore)

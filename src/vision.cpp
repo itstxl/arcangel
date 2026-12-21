@@ -421,7 +421,7 @@ void Encoder::attention(const Block & b, const float * x, int n, const float * c
     run(b.proj, att.p, n, y);
 }
 
-void Encoder::encode(const uint8_t * rgb, int w, int h, float * out) {
+void Encoder::embed(const uint8_t * rgb, int w, int h, float * x, float * cs) {
     const int side = patch_ * merge_, D = n_embd_, P = patch_, M = merge_;
     if (w < side || h < side || w % side || h % side)
         throw std::runtime_error("vision: the image size must be a multiple of " + std::to_string(side));
@@ -435,8 +435,6 @@ void Encoder::encode(const uint8_t * rgb, int w, int h, float * out) {
             for (int dy = 0; dy < M; ++dy)
                 for (int dx = 0; dx < M; ++dx, ++i) px[i] = x + dx, py[i] = y + dy;
 
-    Buf x((size_t) n * D), t((size_t) n * D), a((size_t) n * D);
-    std::vector<float> cs((size_t) n * d);
     pool_->run((n + 15) / 16, [&](int k) {
         std::vector<float> in((size_t) P * P * 3);
         for (int i = k * 16; i < std::min(n, (k + 1) * 16); ++i) {
@@ -452,7 +450,7 @@ void Encoder::encode(const uint8_t * rgb, int w, int h, float * out) {
             const float wy = fy - (float) y0, wx = fx - (float) x0;
             const float * p00 = pos_.data() + ((size_t) y0 * side_ + x0) * D, * p01 = pos_.data() + ((size_t) y0 * side_ + x1) * D;
             const float * p10 = pos_.data() + ((size_t) y1 * side_ + x0) * D, * p11 = pos_.data() + ((size_t) y1 * side_ + x1) * D;
-            float * o = x.p + (size_t) i * D;
+            float * o = x + (size_t) i * D;
             for (int e = 0; e < D; ++e) {
                 const float * kw = patch_w_.data() + (size_t) e * in.size();
                 float s = patch_b_[e];
@@ -460,7 +458,7 @@ void Encoder::encode(const uint8_t * rgb, int w, int h, float * out) {
                 o[e] = s + (1 - wy) * ((1 - wx) * p00[e] + wx * p01[e]) + wy * ((1 - wx) * p10[e] + wx * p11[e]);
             }
             // rotary angles: the first half of the pairs turn with the row, the second with the column
-            float * r = cs.data() + (size_t) i * d;
+            float * r = cs + (size_t) i * d;
             for (int j = 0; j < quarter; ++j) {
                 const float f = std::pow(10000.0f, -(float) j / (float) quarter);
                 r[2 * j] = std::cos((float) py[i] * f);
@@ -470,7 +468,31 @@ void Encoder::encode(const uint8_t * rgb, int w, int h, float * out) {
             }
         }
     });
+}
 
+VIS_AVX2 static void to_half(const float * x, int n, uint16_t * o) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) _mm_storeu_si128((__m128i *) (o + i), _mm256_cvtps_ph(_mm256_loadu_ps(x + i), _MM_FROUND_TO_NEAREST_INT));
+    for (; i < n; ++i) o[i] = _cvtss_sh(x[i], _MM_FROUND_TO_NEAREST_INT);
+}
+
+void Encoder::halves(const Linear & l, uint16_t * out) {
+    const size_t rb = l.w->n_bytes / (size_t) l.out;
+    constexpr int R = 32;  // rows a task
+    pool_->run((l.out + R - 1) / R, [&](int k) {
+        thread_local std::vector<float> row;
+        row.resize((size_t) l.in);
+        for (int r = k * R; r < std::min(l.out, (k + 1) * R); ++r) {
+            unpack(l.w->type, l.w->data + (size_t) r * rb, l.in, row.data());
+            to_half(row.data(), l.in, out + (size_t) r * l.in);
+        }
+    });
+}
+
+void Encoder::encode(const uint8_t * rgb, int w, int h, float * out) {
+    const int D = n_embd_, M = merge_, n = (w / patch_) * (h / patch_);
+    Buf x((size_t) n * D), t((size_t) n * D), a((size_t) n * D), cs((size_t) n * (D / n_head_));
+    embed(rgb, w, h, x.p, cs.p);
     constexpr int FB = 2048;  // rows an MLP pass (bounds its scratch)
     Buf ff((size_t) std::min(n, FB) * n_ff_);
     auto add = [&](float * dst, const float * src) {
@@ -480,7 +502,7 @@ void Encoder::encode(const uint8_t * rgb, int w, int h, float * out) {
     };
     for (const Block & b : blocks_) {
         norm(x.p, n, b.ln1_w, b.ln1_b, t.p);
-        attention(b, t.p, n, cs.data(), a.p);
+        attention(b, t.p, n, cs.p, a.p);
         add(x.p, a.p);
         norm(x.p, n, b.ln2_w, b.ln2_b, t.p);
         for (int r = 0; r < n; r += FB) {

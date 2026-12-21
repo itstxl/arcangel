@@ -217,6 +217,7 @@ class Engine:
         L.ink_image_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int, i32p, f32p, ctypes.c_int, f32p]
         self.check(L.ink_image_init(self.h, vision.n_embd))
+        vision.engine = self.h
         self.vision = vision
 
     def prefill_images(self, toks, pos0, layout):
@@ -1726,7 +1727,7 @@ def main():
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
     ap.add_argument("--mmproj", default=os.environ.get("ARCANGEL_MMPROJ") or None,
                     help="Qwen4's image projector GGUF (mmproj-*.gguf, projector type qwen3vl_merger): accept image_url parts "
-                         "(base64 data: URLs) in chat requests; images are encoded on the CPU (default: ARCANGEL_MMPROJ)")
+                         "(base64 data: URLs) in chat requests; images take no VRAM of their own (default: ARCANGEL_MMPROJ)")
     ap.add_argument("--image-max-tokens", type=int, default=int(os.environ.get("ARCANGEL_IMAGE_MAX_TOKENS", "") or 1024),
                     help="with --mmproj: larger images are scaled down to this many tokens, 32 x 32 pixels each "
                          "(default: 1024, about a megapixel; more reads finer detail and takes longer to encode)")

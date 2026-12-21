@@ -134,7 +134,7 @@ class Layout:
 
 
 class Encoder:
-    """The projector GGUF, run on the CPU by libinkling.so. Keeps the rows of recent images: a client sends a
+    """The projector GGUF, run by libinkling.so on the engine's card or the CPU. Keeps the rows of recent images: a client sends a
     conversation's images again with every turn."""
 
     CACHE_BYTES = 256 << 20
@@ -149,7 +149,7 @@ class Encoder:
         lib.ink_vision_open.restype = ctypes.c_void_p
         lib.ink_vision_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
         lib.ink_vision_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32)]
-        lib.ink_vision_encode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+        lib.ink_image_encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
         self.h = lib.ink_vision_open(str(path).encode(), threads)
         if not self.h:
             raise RuntimeError("--mmproj: " + lib.ink_error().decode())
@@ -160,6 +160,7 @@ class Encoder:
             raise ValueError(f"--image-max-tokens must be at least {MIN_TOKENS}")
         self.max_tokens = max_tokens
         self.cache = OrderedDict()
+        self.engine = None  # the engine's handle, whose card encodes when it can
 
     def take(self, body):
         """The request with its image parts decoded and replaced by markers: (body, Media), Media None without images."""
@@ -190,10 +191,11 @@ class Encoder:
             t0 = time.time()
             x = np.empty((im.n, self.n_embd), dtype=np.float32)
             rgb = np.ascontiguousarray(im.rgb)
-            if self.lib.ink_vision_encode(self.h, rgb.ctypes.data_as(ctypes.c_char_p), rgb.shape[1], rgb.shape[0],
-                                          x.ctypes.data_as(ctypes.POINTER(ctypes.c_float))) < 0:
+            on = self.lib.ink_image_encode(self.engine, self.h, rgb.ctypes.data_as(ctypes.c_char_p), rgb.shape[1], rgb.shape[0],
+                                           x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            if on < 0:
                 raise RuntimeError("image encoder: " + self.lib.ink_error().decode())
-            print(f"image: {rgb.shape[1]} x {rgb.shape[0]}, {im.n} tokens, encoded in {time.time() - t0:.2f} s", flush=True)
+            print(f"image: {rgb.shape[1]} x {rgb.shape[0]}, {im.n} tokens, encoded on the {'GPU' if on else 'CPU'} in {time.time() - t0:.2f} s", flush=True)
             self.cache[im.key] = x
             while len(self.cache) > 1 and sum(v.nbytes for v in self.cache.values()) > self.CACHE_BYTES:
                 self.cache.popitem(last=False)
