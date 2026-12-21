@@ -112,7 +112,7 @@ quant with more context instead. Two of the same card can split the model betwee
 A mixture of experts (256 experts, 8 per token, 3B active) with hybrid attention (Gated DeltaNet + sparse attention)
 and a built-in MTP block, which ArcAngel uses for drafting. Its experts stay in pinned system RAM with a hot-expert
 cache on the card (the experts it misses computed by the CPU), so every card runs both recipes; ~118 tok/s new code
-on a B580.
+on a B580. With the model's `mmproj` file it reads images too ([docs/vision.md](docs/vision.md)).
 
 <details>
 <summary><b>Performance and recipes</b></summary>

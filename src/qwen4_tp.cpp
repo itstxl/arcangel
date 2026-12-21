@@ -175,6 +175,12 @@ int32_t TpPair::step_argmax(int32_t tok, int pos) {
 const std::vector<float> & TpPair::prefill(const std::vector<int32_t> & toks, int pos0, bool all) {
     return both([&](int i) -> const std::vector<float> & { return eng_[i]->prefill(toks, pos0, all); });
 }
+void TpPair::image_init(int n_embd) {
+    both([&](int i) { eng_[i]->image_init(n_embd); });
+}
+const std::vector<float> & TpPair::prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) {
+    return both([&](int i) -> const std::vector<float> & { return eng_[i]->prefill_images(toks, pos0, im); });
+}
 const std::vector<float> & TpPair::verify(const std::vector<int32_t> & toks, int pos0) {
     return both([&](int i) -> const std::vector<float> & { return eng_[i]->verify(toks, pos0); });
 }

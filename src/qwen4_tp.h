@@ -33,6 +33,8 @@ public:
     const std::vector<float> & step(int32_t tok, int pos) override;
     int32_t step_argmax(int32_t tok, int pos) override;
     const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false) override;
+    void image_init(int n_embd) override;
+    const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) override;
     int batch_cap() const override { return eng_[0]->batch_cap(); }
     const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) override;
     std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) override;

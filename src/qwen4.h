@@ -30,6 +30,7 @@ struct Hp {
     int idx_heads = 4, idx_dim = 128, idx_top_k = 2048, idx_pool = 4;
     int ple_layer = 1, ple_ngram = 3, ple_heads_per_ngram = 8, ple_conv = 4, ple_dim = 128;
     int32_t ple_eos = 248044;
+    int rope_sections[3] = {11, 11, 10};  // interleaved M-RoPE: rotary pairs turned by the (t, h, w) position
     int draft_special0 = 0;  // the first control token id (the chat's special tokens, at the end of the vocabulary)
     uint64_t ple_mult[3] = {};
     uint32_t ple_off[16] = {}, ple_vocab[16] = {};
@@ -92,6 +93,16 @@ private:
     std::vector<void *> allocs_;
 };
 
+// Image tokens inside a prompt (docs/vision.md): the rotary position (t, h, w) of every prompt token, and the rows of
+// the image encoder that replace the token embeddings of the image tokens
+struct ImagePrompt {
+    const int32_t * rope = nullptr;  // [tokens][3]
+    const int32_t * at = nullptr;    // [n]: the image tokens' indices in the prompt, ascending
+    const float * embd = nullptr;    // [n][n_embd]
+    int n = 0;
+    int next = 0;                    // the rotary position of the token after the prompt
+};
+
 // What the C API drives: one Engine, or tensor parallel over two cards (TpPair, qwen4_tp.h)
 class Runner {
 public:
@@ -99,6 +110,9 @@ public:
     virtual const std::vector<float> & step(int32_t tok, int pos) = 0;
     virtual int32_t step_argmax(int32_t tok, int pos) = 0;
     virtual const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false) = 0;
+    // images: allocates the rotary position table (text-only engines never read one); n_embd: the encoder's row width
+    virtual void image_init(int n_embd) = 0;
+    virtual const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) = 0;
     virtual int batch_cap() const = 0;
     virtual const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) = 0;
     virtual std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) = 0;
@@ -152,6 +166,8 @@ public:
     // Several tokens at positions pos0, pos0 + 1, ... (pos0 = the tokens so far) through the batched path, in chunks of
     // up to batch_cap() tokens. all = false: returns the logits after the last token; true (n <= 16): [n][vocab].
     const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false) override;
+    void image_init(int n_embd) override;
+    const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) override;
     int batch_cap() const override { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
 
     // Speculative decoding with the MTP block (greedy). verify(): tokens[0..n) (n <= spec_max()) at pos0 through the
@@ -234,8 +250,26 @@ private:
         // the indexer's raw keys of the incomplete last block (the ring overwrites them once the sequence runs on
         // kring_ positions): [attention layer][pool] rows of idx_dim
         std::vector<float> ktail;
+        // images: the rotary positions of the incomplete last block's tokens, and what follows the sequence
+        std::vector<int32_t> rope_tail;
+        int rope_delta = 0;
     };
     std::map<int, Snap> snaps_;
+
+    // Images. rope_: the (t, h, w) rotary position of every cache position [n_ctx][3] on the device, null until
+    // image_init() (then a token's rotary position is its cache position). From rope_from_ on the table holds
+    // position + rope_delta_: an image takes fewer rotary positions than tokens.
+    int32_t * rope_ = nullptr;
+    std::vector<int32_t> rope_host_;
+    int rope_from_ = 0, rope_delta_ = 0;
+    void rope_rest(int from, int delta);  // the table from `from` on = position + delta
+    const ImagePrompt * img_ = nullptr;   // the prompt being read, and where it starts
+    int img_pos0_ = 0;
+    float * img_rows_ = nullptr;  // pinned host memory: the current chunk's image rows [TB][n_embd], their positions
+    int32_t * img_at_ = nullptr;
+    int img_cap_ = 0, img_n_ = 0;
+    void stage_images(int pos0, int T);
+    void put_images(float * dst, int streams, int pos0, int T);  // over the token embeddings dst [T][streams][n_embd]
 
     // fused path (qwen4.cpp "Fused decode path"): T <= 4 tokens at pos0 (toks_ already holds them); logits of every token
     // into f_logits_ and their argmax into f_am_host_ (host)

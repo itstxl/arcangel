@@ -321,6 +321,10 @@ const float * act_round(sycl::queue & q, uint32_t wtype, const float * x, int n)
     return y;
 }
 
+// The position rotary pair l of cache position pos turns by: interleaved M-RoPE, the pairs taking the (t, h, w) position
+// in turn (sections 11, 11, 10). Without a table (text only) all three are the cache position.
+inline float rope_pos(const int32_t * rope, int pos, int l) { return (float) (rope ? rope[(size_t) pos * 3 + l % 3] : pos); }
+
 inline float sigm(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 inline float silu(float x) { return x * sigm(x); }
 
@@ -1971,6 +1975,8 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
     hp.head_dim = gi("attention.key_length");
     hp.rope_dims = gi("rope.dimension_count");
     hp.rope_base = (float) f.get(a + "rope.freq_base").as_float();
+    if (const GgufValue * rs = f.find(a + "rope.dimension_sections"))
+        for (size_t i = 0; i < 3; ++i) hp.rope_sections[i] = i < rs->arr.size() ? (int) rs->arr[i].as_int() : 0;
     hp.eps = (float) f.get(a + "attention.layer_norm_rms_epsilon").as_float();
     hp.n_expert = gi("expert_count");
     hp.n_used = gi("expert_used_count");
@@ -2864,6 +2870,7 @@ void Engine::reset() {
     q_.wait();
     toks_.clear();
     catch_n_ = 0;
+    if (rope_) rope_rest(0, 0);
 }
 
 void Engine::emit(const std::string & name, int il, const float * p, int64_t n) {
@@ -3079,6 +3086,7 @@ void Engine::qsa(int il, const float * x, float * out, int pos) {
     mv(q_, L.wk, x, kf);
     mv(q_, L.wv, x, vf);
     const float eps = h.eps, base = h.rope_base;
+    const int32_t * rp = rope_;
     const float * qn = L.q_norm.f32(), * kn = L.k_norm.f32();
     // per-head RMSNorm, then NeoX RoPE on the first RD dims (pairs i, i + RD / 2)
     auto norm_rope = [&](float * v, int heads, int stride, const float * w) {
@@ -3092,7 +3100,7 @@ void Engine::qsa(int il, const float * x, float * out, int pos) {
             p[l] = y;
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float theta = (float) pos * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float theta = rope_pos(rp, pos, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(theta), sn = sycl::sin(theta);
                 const float x0 = p[l], x1 = p[l + RD / 2];
                 p[l] = x0 * c - x1 * sn;
@@ -3253,6 +3261,89 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
 
 namespace ink::qwen4 {
 
+void Engine::image_init(int n_embd) {
+    const Hp & h = m_.hp;
+    if (n_embd != h.n_embd)
+        throw std::runtime_error("the image projector's width (" + std::to_string(n_embd) + ") is not the text model's (" + std::to_string(h.n_embd) + ")");
+    if (h.rope_sections[0] != 11 || h.rope_sections[1] != 11 || h.rope_sections[2] != 10 || h.rope_dims != 64)
+        throw std::runtime_error("qwen4: images need rotary sections 11, 11, 10 over 64 dimensions");
+    if (rope_) return;
+    if (!toks_.empty()) throw std::runtime_error("qwen4: image_init must run before the first prompt");
+    int32_t * p = sycl::malloc_device<int32_t>((size_t) n_ctx_ * 3, q_);
+    if (!p) throw std::runtime_error("qwen4: rotary position table: out of device memory");
+    allocs_.push_back(p);
+    img_cap_ = batch_cap();
+    img_rows_ = sycl::malloc_host<float>((size_t) img_cap_ * h.n_embd, q_);
+    img_at_ = sycl::malloc_host<int32_t>(img_cap_, q_);
+    if (img_rows_) allocs_.push_back(img_rows_);
+    if (img_at_) allocs_.push_back(img_at_);
+    if (!img_rows_ || !img_at_) throw std::runtime_error("qwen4: image rows: out of host memory");
+    rope_host_.resize((size_t) n_ctx_ * 3);
+    fgraphs_.clear();  // recorded without the table
+    rope_ = p;
+    rope_from_ = n_ctx_;
+    rope_rest(0, 0);
+    q_.wait();
+}
+
+void Engine::rope_rest(int from, int delta) {
+    if (delta == rope_delta_ && rope_from_ <= from) return;
+    // when only the start moved, the rows past the old start are right already
+    const int to = delta == rope_delta_ ? std::min(rope_from_, n_ctx_) : n_ctx_;
+    for (int i = from; i < to; ++i)
+        for (int a = 0; a < 3; ++a) rope_host_[(size_t) i * 3 + a] = i + delta;
+    int32_t * rp = rope_;
+    if (to > from)
+        q_.parallel_for(sycl::range<1>((size_t) (to - from) * 3), [=](sycl::id<1> i) { rp[(size_t) from * 3 + i[0]] = from + (int) (i[0] / 3) + delta; });
+    rope_from_ = from;
+    rope_delta_ = delta;
+}
+
+const std::vector<float> & Engine::prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) {
+    const int n = (int) toks.size();
+    if (!rope_) throw std::runtime_error("qwen4: images are not enabled");
+    if (pos0 != (int) toks_.size()) throw std::runtime_error("qwen4 engine: prefill must continue at the end of the sequence");
+    if (n == 0 || pos0 + n > n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
+    for (int i = 0; i < im.n; ++i)
+        if (im.at[i] < 0 || im.at[i] >= n || (i && im.at[i] <= im.at[i - 1])) throw std::runtime_error("qwen4: bad image token index");
+    q_.wait();
+    std::copy(im.rope, im.rope + (size_t) n * 3, rope_host_.begin() + (size_t) pos0 * 3);
+    q_.memcpy(rope_ + (size_t) pos0 * 3, im.rope, (size_t) n * 3 * sizeof(int32_t)).wait();
+    rope_from_ = std::max(rope_from_, pos0 + n);  // the rows just written are not position + delta
+    rope_rest(pos0 + n, im.next - (pos0 + n));
+    img_ = &im;
+    img_pos0_ = pos0;
+    struct Guard {
+        Engine * e;
+        ~Guard() { e->img_ = nullptr; }
+    } guard{this};
+    return prefill(toks, pos0);
+}
+
+// the image rows of the tokens [pos0, pos0 + T) into pinned memory (the kernels of the chunk before are done with it)
+void Engine::stage_images(int pos0, int T) {
+    const int D = m_.hp.n_embd;
+    if (T > img_cap_) throw std::runtime_error("qwen4: image chunk too large");
+    q_.wait();
+    const int32_t * b = std::lower_bound(img_->at, img_->at + img_->n, pos0 - img_pos0_);
+    const int32_t * e = std::lower_bound(b, img_->at + img_->n, pos0 - img_pos0_ + T);
+    img_n_ = (int) (e - b);
+    for (int i = 0; i < img_n_; ++i) img_at_[i] = b[i] + img_pos0_;
+    std::memcpy(img_rows_, img_->embd + (size_t) (b - img_->at) * D, (size_t) img_n_ * D * sizeof(float));
+}
+
+void Engine::put_images(float * dst, int streams, int pos0, int T) {
+    const int D = m_.hp.n_embd;
+    const int32_t * b = std::lower_bound(img_at_, img_at_ + img_n_, pos0), * e = std::lower_bound(b, (const int32_t *) img_at_ + img_n_, pos0 + T);
+    if (b == e) return;
+    const float * src = img_rows_ + (size_t) (b - img_at_) * D;
+    q_.parallel_for(sycl::range<2>((size_t) (e - b), (size_t) D), [=](sycl::id<2> i) {
+        const float v = src[i[0] * D + i[1]];
+        float * o = dst + (size_t) (b[i[0]] - pos0) * streams * D + i[1];
+        for (int s = 0; s < streams; ++s) o[(size_t) s * D] = v;
+    });
+}
+
 const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, int pos0, bool all) {
     if (pos0 != (int) toks_.size()) throw std::runtime_error("qwen4 engine: prefill must continue at the end of the sequence");
     const int n = (int) toks.size();
@@ -3279,6 +3370,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         const int T = std::min(TB_, n - i);
         fut.wait();
         ple_pre_ = pb[k % 2].data();
+        if (img_) stage_images(pos0 + i, T);
         if (i + TB_ < n) {
             const int i2 = i + TB_, T2 = std::min(TB_, n - i2);
             std::vector<float> & dst = pb[(k + 1) % 2];
@@ -3343,6 +3435,7 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
         if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
+        if (img_) put_images(b_res_, h.hc, pos0, T);
     }
     tick(0);
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
@@ -3442,6 +3535,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
         const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
         q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, e + (size_t) r * D + e0);
     });
+    if (img_) put_images(e, 1, pos0, R);
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
     rms(q_, hin, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
@@ -3972,6 +4066,9 @@ void Engine::save(int id) {
     }
     q_.wait();
     sn.toks = toks_;
+    sn.rope_delta = rope_delta_;
+    sn.rope_tail.clear();
+    if (rope_) sn.rope_tail.assign(rope_host_.begin() + (size_t) (p - p % P) * 3, rope_host_.begin() + (size_t) p * 3);
 }
 
 int Engine::restore(int id) {
@@ -3999,6 +4096,16 @@ int Engine::restore(int id) {
             for (int t = p - p % P; t < p; ++t)
                 q_.memcpy(kraw_[il] + (size_t) (t % kring_) * ID, sn.ktail.data() + (a * P + (t % P)) * ID, ID * sizeof(float));
         ++a;
+    }
+    if (rope_) {
+        // the incomplete block's rotary positions (its pooled key turns by its first token's), then text from p on
+        if (!sn.rope_tail.empty()) {
+            const size_t o = (size_t) (p - p % P) * 3;
+            std::copy(sn.rope_tail.begin(), sn.rope_tail.end(), rope_host_.begin() + o);
+            q_.memcpy(rope_ + o, sn.rope_tail.data(), sn.rope_tail.size() * sizeof(int32_t));
+            rope_from_ = std::max(rope_from_, p);  // these rows need not be position + delta
+        }
+        rope_rest(p, sn.rope_delta);
     }
     q_.wait();
     toks_ = sn.toks;
@@ -4812,6 +4919,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
         });
     }
     const float eps = h.eps, base = h.rope_base;
+    const int32_t * rp = rope_;
     // blocks completed: 4b + 3 in [pos0, pos0 + T)
     const int b_lo = pos0 / P, b_hi = (pos0 + T - P) >= 0 ? (pos0 + T - P) / P : -1;
     if (update && b_hi >= b_lo) {
@@ -4826,7 +4934,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
             o[l] = v / sycl::sqrt(ss / (float) ID + eps) * kn[l];
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float th = rope_pos(rp, b * P, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
                 o[l] = x0 * c - x1 * sn;
                 o[l + RD / 2] = x0 * sn + x1 * c;
@@ -4872,7 +4980,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
         o[l] = y;
         sycl::group_barrier(it.get_group());
         if (l < RD / 2) {
-            const float th = (float) (pos0 + t) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+            const float th = rope_pos(rp, pos0 + t, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
             const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
             o[l] = x0 * c - x1 * sn;
             o[l + RD / 2] = x0 * sn + x1 * c;
@@ -5062,6 +5170,7 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
     mm(q_, L.wv, x, T, vf, (size_t) NKV * HDm, q8);
     tm.tick(0);
     const float eps = h.eps, base = h.rope_base;
+    const int32_t * rp = rope_;
     auto norm_rope = [&](float * v, int heads, int hstride, int tstride, const float * w) {
         q_.parallel_for(sycl::nd_range<1>((size_t) T * heads * HDm, HDm), [=](sycl::nd_item<1> it) {
             const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0), t = gi / heads, hh = gi % heads;
@@ -5073,7 +5182,7 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
             p[l] = y;
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float theta = (float) (pos0 + t) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float theta = rope_pos(rp, pos0 + t, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(theta), sn = sycl::sin(theta);
                 const float x0 = p[l], x1 = p[l + RD / 2];
                 p[l] = x0 * c - x1 * sn;
@@ -6427,7 +6536,8 @@ namespace {
 // dims at pos + t; k, v into the f16 cache; one more work-group a token copies the raw indexer key into its ring.
 // Every work-item reads its value and its rope partner's before the group reduction, writes after it.
 void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float * kf, const float * vf, const float * qn, const float * kn,
-             uint8_t * kc, uint8_t * vc, int bits, const float * kraw_new, float * kring, int kring_n, float base, int rd, float eps, int NKV) {
+             uint8_t * kc, uint8_t * vc, int bits, const float * kraw_new, float * kring, int kring_n, float base, int rd, float eps, int NKV,
+             const int32_t * rp) {
     constexpr int HD = 256, ID = 128;
     const int NH = NKV * 8;
     const size_t rb = kv_rb(bits);
@@ -6451,7 +6561,7 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
         if (l < rd) {
             const float yp = ap * inv * w[pl];
             const int i = l < rd / 2 ? l : l - rd / 2;
-            const float th = (float) pos * sycl::pow(base, -2.0f * (float) i / (float) rd);
+            const float th = rope_pos(rp, pos, i) * sycl::pow(base, -2.0f * (float) i / (float) rd);
             const float c = sycl::cos(th), sn = sycl::sin(th);
             y = l < rd / 2 ? y * c - yp * sn : yp * sn + y * c;
         }
@@ -6468,7 +6578,7 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
 
 // pooled indexer key of each block a token completes (pos + t = 4b + 3)
 void k_pool(sycl::queue & q, int T, const int * posd, const float * kring, int kring_n, const float * kn, float * kpl, float base, int rd,
-            float eps) {
+            float eps, const int32_t * rp) {
     constexpr int ID = 128, P = 4;
     q.parallel_for(sycl::nd_range<1>((size_t) T * ID, ID), [=](sycl::nd_item<1> it) {
         const int t = (int) it.get_group(0), l = (int) it.get_local_id(0), p = posd[0] + t;
@@ -6486,7 +6596,7 @@ void k_pool(sycl::queue & q, int T, const int * posd, const float * kring, int k
         sycl::group_barrier(it.get_group());
         if (l < rd) {
             const int i = l < rd / 2 ? l : l - rd / 2;
-            const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) i / (float) rd);
+            const float th = rope_pos(rp, b * P, i) * sycl::pow(base, -2.0f * (float) i / (float) rd);
             const float c = sycl::cos(th), sn = sycl::sin(th);
             o[l] = l < rd / 2 ? y * c - yp * sn : yp * sn + y * c;
         }
@@ -8793,9 +8903,9 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             fmvf(q_, L.idx_k.ktype, sk, D, T, f_mixed_, D);
             MK("qsa idxk");
             k_qrope(q_, T, f_pos_, f_qf_, f_kf_, f_vf_, L.q_norm.f32(), L.k_norm.f32(), kc_[il], vc_[il], kv_bits_, f_kr_, kraw_[il], kring_,
-                    h.rope_base, h.rope_dims, eps, h.n_head_kv);
+                    h.rope_base, h.rope_dims, eps, h.n_head_kv, rope_);
             MK("qsa rope");
-            k_pool(q_, T, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, eps);
+            k_pool(q_, T, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, eps, rope_);
             MK("qsa pool");
             // the selection (list mode) once past top_k / pool blocks: host-driven, outside a recorded graph
             if (!rec) index_step(il, T, pos0, f_mixed_, false);

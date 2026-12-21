@@ -11,6 +11,7 @@
 #include "qwen4.h"
 #include "qwen4_tp.h"
 #include "tp_engine.h"
+#include "vision.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -354,6 +355,57 @@ int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits
         const std::vector<int> t(toks, toks + n);
         const auto & l = h->tp ? h->tp->prefill(t, pos0) : h->eng->prefill(t, pos0);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
+        return 0;
+    });
+}
+
+// Images (Qwen4, docs/vision.md). The encoder is a handle of its own, on the CPU: ink_vision_open / _info / _encode /
+// _close. ink_image_init prepares the engine for prompts with images (n_embd: the encoder's row width);
+// ink_prefill_images is ink_prefill for a prompt part with image tokens: rope [n][3] every token's (t, h, w) rotary
+// position, next the one after the part, at [n_img] the image tokens' indices in toks, embd [n_img][n_embd] their rows.
+void * ink_vision_open(const char * path, int threads) {
+    try {
+        return new ink::vision::Encoder(path, threads);
+    } catch (const std::exception & e) {
+        g_error = e.what();
+        return nullptr;
+    }
+}
+
+void ink_vision_close(void * vp) { delete (ink::vision::Encoder *) vp; }
+
+// out: pixels a patch side, patches an image token side, row width
+int ink_vision_info(void * vp, int32_t * out) {
+    const auto * v = (const ink::vision::Encoder *) vp;
+    out[0] = v->patch();
+    out[1] = v->merge();
+    out[2] = v->n_out();
+    return 0;
+}
+
+int ink_vision_encode(void * vp, const uint8_t * rgb, int w, int h, float * out) {
+    return guarded([&] {
+        ((ink::vision::Encoder *) vp)->encode(rgb, w, h, out);
+        return 0;
+    });
+}
+
+int ink_image_init(void * hp, int n_embd) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("images are supported with Qwen4 only");
+        h->q4->image_init(n_embd);
+        return 0;
+    });
+}
+
+int ink_prefill_images(void * hp, const int32_t * toks, int n, int pos0, const int32_t * rope, int next, const int32_t * at,
+                       const float * embd, int n_img, float * logits) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("images are supported with Qwen4 only");
+        const auto & l = h->q4->prefill_images(std::vector<int32_t>(toks, toks + n), pos0, {rope, at, embd, n_img, next});
+        if (logits) std::memcpy(logits, l.data(), (size_t) h->q4->hp().n_vocab * sizeof(float));
         return 0;
     });
 }
