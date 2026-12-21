@@ -156,8 +156,27 @@ def main():
                 e.logits[:] = first
                 return steps()
 
+            def positions(n):  # the engine's own after n tokens, against the layout's: the scores hardly notice a wrong one
+                e.check(e.lib.ink_save(e.h, e.SNAP_PROMPT, n))
+                want = [layout.next - len(toks)]
+                for p in range(n - n % e.layout[4], n):
+                    want += layout.rope[p].tolist() if p < len(toks) else [p + want[0]] * 3
+                return e.state_rope() == want
+
             report("loaded from disk", from_disk())
+            ok = positions(len(toks) + len(gen) - 1)
+            from_disk_only = e.check(e.lib.ink_restore(e.h, e.SNAP_DISK))
+            ok = positions(from_disk_only) and ok
+            for k, t in enumerate(gen[:5]):  # across the end of the unfinished block
+                e.step(t, len(toks) + k)
+                ok = positions(len(toks) + k + 1) and ok
+            print(f"  {'rotary positions after loading':44s} {'exact  ok' if ok else 'FAIL'}", flush=True)
+            failed |= not ok
             report("wrong on purpose: loaded without positions", from_disk(False), control=True)
+            e.check(e.lib.ink_restore(e.h, e.SNAP_DISK))
+            if positions(len(toks)):
+                failed = True
+                print("  FAIL: the position check does not notice missing positions", flush=True)
         for name, lay in (("text positions", naive), ("rows and columns swapped", swapped)):
             read(lay, "ref")
             report(f"wrong on purpose: {name}", steps(), control=True)
