@@ -34,6 +34,12 @@ EOF
   | 640 x 448 | 280 | 0.3 s | 0.3 s | 1.3 s |
   | 768 x 768 | 576 | 0.7 s | 0.5 s | 3.8 s |
   | 1440 x 704 | 990 | 1.5 s | 1.0 s | 7.7 s |
+  | 1984 x 768 | 1488 | 2.9 s | - | - |
+  | 1920 x 1056 | 1980 | 4.5 s | - | - |
+  | 1664 x 1248 | 2028 | 4.8 s | - | - |
+
+  The last three were timed on a server in normal use, with the BF16 projector and `--image-max-tokens 2048`; the others
+  with the Q8_0 one. `-`: not measured. Sizes above 2028 tokens have not been timed.
 - **Accuracy:** answers follow llama.cpp's on the same files, its occasional misreadings included (UD-Q2_K_XL).
 - Without `--mmproj` the server is text-only and handles requests exactly as before.
 
