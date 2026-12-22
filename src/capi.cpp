@@ -13,6 +13,7 @@
 #include "tp_engine.h"
 #include "vision.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -772,6 +773,25 @@ int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * 
         auto * h = (Handle *) hp;
         if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
         h->q4->state_load(id, toks, n, src);
+        return 0;
+    });
+}
+// images: the rotary positions a state blob leaves out (Runner::state_rope). out holds 1 + 3 * pool ints (ink_kv_layout
+// out[4]); returns how many were written. Set them after ink_state_load.
+int ink_state_rope(void * hp, int id, int32_t * out) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        const auto r = h->q4->state_rope(id);
+        std::copy(r.begin(), r.end(), out);
+        return (int) r.size();
+    });
+}
+int ink_state_set_rope(void * hp, int id, const int32_t * r, int n) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_set_rope(id, std::vector<int32_t>(r, r + n));
         return 0;
     });
 }
