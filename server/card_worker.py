@@ -237,6 +237,37 @@ class CardLib:
     def _ink_prefill(self, h, toks, n, pos0, logits):
         return self._tokens("prefill", toks, n, pos0, out=4 * self.nv, get=(_address(logits), 4 * self.nv))
 
+    def _ink_state_rope(self, h, snap, out):
+        n = 4 * (1 + 3 * self.layout[4])
+        return self.call("state_rope", snap, size=n, get=(_address(out), n))
+
+    def _ink_state_set_rope(self, h, snap, r, n):
+        return self.call("state_set_rope", snap, n, size=4 * n, put=[(0, _address(r), 4 * n)])
+
+    # images: this process opens the projector itself (the server's encoder handle means nothing in it)
+    def open_images(self, path, threads, side):
+        self.image_side = side  # pixels a token's side
+        return self.call("open_images", path, threads)
+
+    def _ink_image_init(self, h, n_embd):
+        self.image_embd = n_embd
+        return self.call("image_init", n_embd)
+
+    def _ink_image_encode(self, h, v, rgb, w, hh, out):
+        px = 3 * w * hh
+        n_tok = (w // self.image_side) * (hh // self.image_side)
+        n = n_tok * 4 * self.image_embd
+        return self.call("image_encode", w, hh, size=max(px, n), put=[(0, _address(rgb), px)], get=(_address(out), n),
+                         limit=self.CALL_S + n_tok / self.TOKENS_S)
+
+    def _ink_prefill_images(self, h, toks, n, pos0, rope, nxt, at, embd, n_img, logits):
+        off, put = 4 * self.nv, []  # the arrays after the logits, which come back at the start
+        for p, size in ((toks, 4 * n), (rope, 12 * n), (at, 4 * n_img), (embd, 4 * n_img * self.image_embd)):
+            put.append((off, _address(p), size))
+            off += size
+        return self.call("prefill_images", n, pos0, nxt, n_img, self.image_embd, size=off, put=put,
+                         get=(_address(logits), 4 * self.nv), limit=self.CALL_S + n / self.TOKENS_S)
+
     def _ink_step(self, h, tok, pos, logits):
         return self.call("step", tok, pos, size=4 * self.nv, get=(_address(logits), 4 * self.nv))
 
@@ -314,7 +345,10 @@ def _library(path):
            "verify_argmax": ([vp, vp, i, i, vp], i), "verify_sample": ([vp, vp, i, i, f, ctypes.c_uint64, vp], i),
            "commit": ([vp, i], i), "mtp_draft": ([vp, i, i, i, vp], i), "save": ([vp, i, i], i), "restore": ([vp, i], i),
            "stash": ([vp, i, i], i), "drop": ([vp, i], i), "rows_read": ([vp, i, i, i, i, vp], i),
-           "rows_write": ([vp, i, i, i, i, vp], i), "state_save": ([vp, i, vp], i), "state_load": ([vp, i, vp, i, vp], i)}
+           "image_init": ([vp, i], i),
+           "image_encode": ([vp, vp, vp, i, i, vp], i), "prefill_images": ([vp, vp, i, i, vp, i, vp, vp, i, vp], i),
+           "vision_open": ([ctypes.c_char_p, i], vp), "rows_write": ([vp, i, i, i, i, vp], i), "state_save": ([vp, i, vp], i),
+           "state_rope": ([vp, i, vp], i), "state_set_rope": ([vp, i, vp, i], i), "state_load": ([vp, i, vp, i, vp], i)}
     for name, (args, ret) in sig.items():
         fn = getattr(L, "ink_" + name)
         fn.argtypes, fn.restype = args, ret
@@ -349,6 +383,22 @@ class _Card:
     def prefill(self, n, pos0):
         return self.L.ink_prefill(self.h, self._copy(n), n, pos0, self.arena.addr)
 
+    vision = None
+
+    def open_images(self, path, threads):
+        self.vision = self.L.ink_vision_open(path.encode(), threads)
+        return 1 if self.vision else -1
+
+    def image_encode(self, w, h):
+        rgb = ctypes.create_string_buffer(ctypes.string_at(self.arena.addr, 3 * w * h), 3 * w * h)
+        return self.L.ink_image_encode(self.h, self.vision, rgb, w, h, self.arena.addr)
+
+    def prefill_images(self, n, pos0, nxt, n_img, n_embd):
+        toks = self.arena.addr + 4 * self.L.ink_n_vocab(self.h)
+        rope = toks + 4 * n
+        at = rope + 12 * n
+        return self.L.ink_prefill_images(self.h, toks, n, pos0, rope, nxt, at, at + 4 * n_img, n_img, self.arena.addr)
+
     def step(self, tok, pos):
         return self.L.ink_step(self.h, tok, pos, self.arena.addr)
 
@@ -372,6 +422,12 @@ class _Card:
 
     def state_save(self, snap):
         return self.L.ink_state_save(self.h, snap, self.arena.addr)
+
+    def state_rope(self, snap):
+        return self.L.ink_state_rope(self.h, snap, self.arena.addr)
+
+    def state_set_rope(self, snap, n):
+        return self.L.ink_state_set_rope(self.h, snap, self.arena.addr, n)
 
     def state_load(self, snap, n):
         state = self.sizes()[1][5]

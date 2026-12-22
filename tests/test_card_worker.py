@@ -133,6 +133,48 @@ def test_the_library_calls_cross_the_process_boundary(server):
     assert e.lib.lost is None
 
 
+def test_images_cross_the_process_boundary_and_survive_a_lost_card(server, fault):
+    import images
+
+    s = server()
+    v = images.Encoder.__new__(images.Encoder)
+    v.path, v.threads, v.side, v.n_embd, v.h, v.max_tokens = "mmproj", 0, 32, 5, 1, 1024
+    v.lock, v.cache = threading.Lock(), images.OrderedDict()
+    for e in s.engines:
+        e.image_id = 60
+        e.enable_images(v)
+    rgb = np.full((64, 96, 3), 3, np.uint8)
+    rgb[-1, -1, -1] = 9
+    im = images.Image(rgb, 32)
+    toks = [1, 2, 3] + [im.id] * im.n + [4]
+    lay = images.Layout(len(toks), [(3, im)])
+    model = [1, 2, 3] + [3 + i + 9 for i in range(6)] + [4]  # what the fake engine must have read
+
+    def check(e):
+        assert e.load_prompt(toks, layout=lay) == len(toks)
+        right(model + [int(e.logits.argmax())], len(model))
+
+    for e in s.engines:
+        v.cache.clear()  # each card encodes it
+        check(e)
+    e = s.engines[0]
+    e.layout = e.session_layout()
+    assert e.state_rope() == [-7, -6, -5, -4]
+    e.state_set_rope(e.SNAP_PROMPT, [-9, 1, 2, 3, 4, 5, 6])
+    assert e.state_rope() == [-9, 1, 2, 3, 4, 5, 6]
+    fault("0 lost")
+    ask(s, range(1, 300))  # one of the two cards; make sure card 0 gets one
+    ask(s, range(400, 800))
+    wait_back(s)
+    v.cache.clear()
+    e = next(e for e in s.engines if e.device == 0)
+    e.forget()
+    check(e)  # the new process opened the projector again
+    v.path = "missing"
+    with pytest.raises(RuntimeError, match="no such projector"):
+        v.attach(e)
+
+
 def test_the_second_card_uses_the_experts_the_first_one_loaded(server):
     s = server()
     assert s.experts.filled

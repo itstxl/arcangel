@@ -162,6 +162,7 @@ class Encoder:
         if max_tokens < MIN_TOKENS:
             raise ValueError(f"--image-max-tokens must be at least {MIN_TOKENS}")
         self.max_tokens = max_tokens
+        self.path, self.threads = str(path), threads  # for card processes, which open the projector themselves
         self.cache = OrderedDict()
         self.lock = threading.Lock()  # one encoder for every card (--devices): its worker threads run one image at a time
 
@@ -187,21 +188,36 @@ class Encoder:
         media.images.append(Image(decode(data_url_bytes(url), self.side, self.max_tokens), self.side))
         return {"type": "text", "text": media.marker(len(media.images) - 1)}
 
-    def rows(self, im, engine=None):
-        """The image's embedding rows [n][n_embd]. engine: the handle of the calling engine, whose card encodes if it can."""
-        with self.lock:
-            return self._rows(im, engine)
+    def attach(self, eng):
+        """Prepare an engine (at start, and each time it is opened again) for prompts with images. A card in a process
+        of its own (card_worker.CardLib) opens the projector there: this process's handle means nothing in it."""
+        L = eng.lib
+        if hasattr(L, "open_images") and L.open_images(self.path, self.threads, self.side) < 0:
+            raise RuntimeError("--mmproj: " + L.ink_error().decode())
+        i32p, f32p = ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)
+        L.ink_image_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.ink_image_encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, f32p]
+        L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int, i32p, f32p,
+                                         ctypes.c_int, f32p]
+        eng.check(L.ink_image_init(eng.h, self.n_embd))
 
-    def _rows(self, im, engine):
+    def rows(self, im, eng=None):
+        """The image's embedding rows [n][n_embd]. eng: the engine the prompt is for, whose card encodes if it can
+        (through its own library: a card process encodes in that process)."""
+        with self.lock:
+            return self._rows(im, eng)
+
+    def _rows(self, im, eng):
+        L, h = (self.lib, None) if eng is None else (eng.lib, eng.h)
         x = self.cache.get(im.key)
         if x is None:
             t0 = time.time()
             x = np.empty((im.n, self.n_embd), dtype=np.float32)
             rgb = np.ascontiguousarray(im.rgb)
-            on = self.lib.ink_image_encode(engine, self.h, rgb.ctypes.data_as(ctypes.c_char_p), rgb.shape[1], rgb.shape[0],
+            on = L.ink_image_encode(h, self.h, rgb.ctypes.data_as(ctypes.c_char_p), rgb.shape[1], rgb.shape[0],
                                            x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
             if on < 0:
-                raise RuntimeError("image encoder: " + self.lib.ink_error().decode())
+                raise RuntimeError("image encoder: " + L.ink_error().decode())
             print(f"image: {rgb.shape[1]} x {rgb.shape[0]}, {im.n} tokens, encoded on the {'GPU' if on else 'CPU'} in {time.time() - t0:.2f} s", flush=True)
             self.cache[im.key] = x
             while len(self.cache) > 1 and sum(v.nbytes for v in self.cache.values()) > self.CACHE_BYTES:

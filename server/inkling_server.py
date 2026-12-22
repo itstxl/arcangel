@@ -252,7 +252,7 @@ class Engine:
         self.stash, self.prompt_len, self.prompt_logits, self.stash_logits = None, 0, None, None
         self.stash_replies = None
         self.check(L.ink_save(self.h, self.SNAP_ZERO, 0))  # the empty state (zero convolution history)
-        if self.vision is not None:  # opened again after a sleep: the new handle reads images too
+        if self.vision is not None:  # opened again (after a sleep or a lost card): the new handle reads images too
             self.enable_images(self.vision)
 
     def free_mb(self):
@@ -426,10 +426,7 @@ class Engine:
     def enable_images(self, vision):
         if self.arch != 1:
             raise ValueError("--mmproj: images are supported with Qwen4 only")
-        L, i32p, f32p = self.lib, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)
-        L.ink_image_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int, i32p, f32p, ctypes.c_int, f32p]
-        self.check(L.ink_image_init(self.h, vision.n_embd))
+        vision.attach(self)
         self.vision = vision
 
     def prefill_images(self, toks, pos0, layout):
@@ -439,7 +436,7 @@ class Engine:
         for i, im in layout.after(pos0):
             a = max(i, pos0)
             at.append(np.arange(a - pos0, i + im.n - pos0, dtype=np.int32))
-            rows.append(self.vision.rows(im, self.h)[a - i:])
+            rows.append(self.vision.rows(im, self)[a - i:])
         at, rows = np.concatenate(at), np.ascontiguousarray(np.concatenate(rows))
         ids[at] = self.image_id
         ids = ids.astype(np.int32)

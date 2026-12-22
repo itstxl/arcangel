@@ -63,6 +63,31 @@ int ink_max_check(void *h) { return 8; }
 long long ink_stash_bytes_per_token(void *h) { return 4; }
 int ink_kv_layout(void *h, long long *o) { const long long v[8] = {1, 1, 4, 4, 4, 64, 8, MAXT}; memcpy(o, v, sizeof v); return 0; }
 int ink_prefill(void *h, const int32_t *t, int n, int pos, float *o) { if (fault()) return -1; if (put(t, n, pos)) return -1; logits(live.n, o); return 0; }
+// images: a row is the pixels' first value and the token's index; the model reads round(row[0]) + index as a token
+static int images_on;
+void *ink_vision_open(const char *p, int threads) { return strcmp(p, "mmproj") ? (fail("no such projector"), (void *) 0) : (void *) 1; }
+int ink_image_init(void *h, int n_embd) { images_on = n_embd; return 0; }
+int ink_image_encode(void *h, void *v, const uint8_t *rgb, int w, int hh, float *o) {
+    if (fault() || !v || !images_on) return fail("no projector");
+    for (int i = 0; i < w / 32 * (hh / 32); ++i)
+        for (int k = 0; k < images_on; ++k) o[i * images_on + k] = k == 0 ? rgb[0] : k == 1 ? i : rgb[3 * w * hh - 1];
+    return 1;
+}
+int ink_prefill_images(void *h, const int32_t *t, int n, int pos, const int32_t *rope, int next_, const int32_t *at, const float *e, int m, float *o) {
+    if (fault()) return -1;
+    if (!images_on || rope[0] != pos || next_ <= rope[0]) return fail("image prompt");
+    int32_t *c = malloc(4 * (size_t) n);
+    memcpy(c, t, 4 * (size_t) n);
+    for (int i = 0; i < m; ++i) c[at[i]] = (int32_t) (e[i * images_on] + e[i * images_on + 1] + e[i * images_on + 2]);
+    int r = put(c, n, pos);
+    free(c);
+    if (!r) logits(live.n, o);
+    return r;
+}
+static int32_t ropes[16];
+static int n_ropes = 4;
+int ink_state_rope(void *h, int id, int32_t *o) { if (!snap[id]) return fail("no snapshot"); if (ropes[0] == 0) for (int i = 0; i < 4; ++i) ropes[i] = i - 7; memcpy(o, ropes, 4 * n_ropes); return n_ropes; }
+int ink_state_set_rope(void *h, int id, const int32_t *r, int n) { if (!snap[id] || n > 16) return fail("rope"); memcpy(ropes, r, 4 * n); n_ropes = n; return 0; }
 int ink_step(void *h, int32_t t, int pos, float *o) { return ink_prefill(h, &t, 1, pos, o); }
 int ink_step_argmax(void *h, int32_t t, int pos) { if (fault() || put(&t, 1, pos)) return -1; return next(live.n); }
 int ink_step_sample(void *h, int32_t t, int pos, float temp, uint64_t seed) { return ink_step_argmax(h, t, pos); }

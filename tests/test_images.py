@@ -226,7 +226,7 @@ def test_one_image_is_encoded_at_a_time():
     e = encoder()
     e.h, e.lock, e.lib, e.cache = 1, threading.Lock(), SimpleNamespace(ink_image_encode=ink_image_encode), images.OrderedDict()
     ims = [images.Image(np.asarray(solid((i, 0, 0))), 32) for i in range(2)]
-    ts = [threading.Thread(target=e.rows, args=(im, k)) for k, im in enumerate(ims)]
+    ts = [threading.Thread(target=e.rows, args=(im, SimpleNamespace(lib=e.lib, h=k))) for k, im in enumerate(ims)]
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert worst == [1, 1]
@@ -347,3 +347,20 @@ def test_http_without_mmproj_the_request_goes_on_as_it_came(post):
     body = user(part("http://example.com/x.png"))
     assert post(body)[0] == 200
     assert post.server.seen == [(body, None)]
+
+
+def test_a_card_process_opens_the_projector_itself():
+    """A card in its own process (card_worker.CardLib) gets the projector's path, and encodes through its own library."""
+    calls = []
+    lib = SimpleNamespace(open_images=lambda path, threads, side: calls.append(("open", path, threads, side)) or 1,
+                          ink_image_init=lambda h, n: calls.append(("init", h, n)) or 0,
+                          ink_image_encode=lambda h, v, rgb, w, hh, out: calls.append(("encode", h, w, hh)) or 1,
+                          ink_prefill_images=lambda *a: 0, ink_error=lambda: b"")
+    e = encoder()
+    e.h, e.path, e.threads, e.lock, e.cache = 99, "/m/mmproj.gguf", 4, threading.Lock(), images.OrderedDict()
+    eng = SimpleNamespace(lib=lib, h=7, check=lambda rc: rc)
+    e.attach(eng)
+    assert calls == [("open", "/m/mmproj.gguf", 4, 32), ("init", 7, 4)]
+    e.rows(images.Image(np.asarray(solid("red")), 32), eng)
+    assert calls[-1] == ("encode", 7, 128, 96)
+
