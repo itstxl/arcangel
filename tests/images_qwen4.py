@@ -12,6 +12,7 @@ Checked, each as the KL of the next-token distribution from the reference's:
   - the prompt with the reference's image rows, then its greedy tokens one at a time and as speculative checks
   - the same with this repository's encoder
   - restored from a snapshot taken after the image, once a text prompt has overwritten the cache
+  - saved to a session cache on disk, the card's memory overwritten, and loaded from a fresh scan of the folder
 Then, for comparison and without a verdict, wrong rotary positions for the image (counting up as text does; rows and
 columns swapped). They are further off on average, but not in every run: the encoder's rows carry the layout too, and
 the engine's own noise from run to run is of the same order. tests/test_images.py checks the positions themselves.
@@ -20,6 +21,7 @@ The reference is used up to the end of its answer (<|im_end|>).
 import argparse
 import ctypes
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -29,6 +31,7 @@ import numpy as np  # noqa: E402
 
 import images  # noqa: E402
 import inkling_server as srv  # noqa: E402
+import session_cache as sc  # noqa: E402
 
 PAD, IM_END = 248056, 248046
 
@@ -51,6 +54,8 @@ def main():
     e.image_id = PAD
     e.enable_images(enc)
     own_rows = enc.rows
+    e.layout = e.session_layout()
+    identity = {"layout": e.layout[:7]}
 
     def dist(x):
         x = np.asarray(x, dtype=np.float64)
@@ -132,6 +137,46 @@ def main():
         e.check(e.lib.ink_restore(e.h, 1))
         e.logits[:] = first
         report("restored after another continuation", steps())
+        with tempfile.TemporaryDirectory() as tmp:
+            read(layout, "ref")
+            e.check(e.lib.ink_save(e.h, e.SNAP_PROMPT, len(toks)))
+            first = e.logits.copy()
+            t64 = srv.disk_tokens(toks)
+            sc.SessionCache(tmp, 1 << 40, 1, identity).save(e, t64)
+
+            def from_disk(rope=True):
+                e.check(e.lib.ink_restore(e.h, e.SNAP_ZERO))
+                e.prefill([1000 + 7 * i % 9000 for i in range(len(toks) + 300)], 0)  # other rows, keys and positions
+                cache = sc.SessionCache(tmp, 1 << 40, 1, identity)
+                x = cache.lookup(np.append(t64, 5), 1 << 30)
+                if not rope:
+                    x.rope = None
+                cache.load(x, e, e.SNAP_DISK)
+                assert e.check(e.lib.ink_restore(e.h, e.SNAP_DISK)) == len(toks)
+                e.logits[:] = first
+                return steps()
+
+            def positions(n):  # the engine's own after n tokens, against the layout's: the scores hardly notice a wrong one
+                e.check(e.lib.ink_save(e.h, e.SNAP_PROMPT, n))
+                want = [layout.next - len(toks)]
+                for p in range(n - n % e.layout[4], n):
+                    want += layout.rope[p].tolist() if p < len(toks) else [p + want[0]] * 3
+                return e.state_rope() == want
+
+            report("loaded from disk", from_disk())
+            ok = positions(len(toks) + len(gen) - 1)
+            from_disk_only = e.check(e.lib.ink_restore(e.h, e.SNAP_DISK))
+            ok = positions(from_disk_only) and ok
+            for k, t in enumerate(gen[:5]):  # across the end of the unfinished block
+                e.step(t, len(toks) + k)
+                ok = positions(len(toks) + k + 1) and ok
+            print(f"  {'rotary positions after loading':44s} {'exact  ok' if ok else 'FAIL'}", flush=True)
+            failed |= not ok
+            report("wrong on purpose: loaded without positions", from_disk(False), control=True)
+            e.check(e.lib.ink_restore(e.h, e.SNAP_DISK))
+            if positions(len(toks)):
+                failed = True
+                print("  FAIL: the position check does not notice missing positions", flush=True)
         for name, lay in (("text positions", naive), ("rows and columns swapped", swapped)):
             read(lay, "ref")
             report(f"wrong on purpose: {name}", steps(), control=True)

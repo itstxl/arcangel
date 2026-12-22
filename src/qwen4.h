@@ -70,6 +70,24 @@ struct Layer {
     Wt eh_proj, enorm, hnorm, head_norm, head_down, head_up;
 };
 
+// Host memory for the experts that the caller owns (shared memory mapped into several processes, one a card, so they hold
+// one copy; ink_open_card). The weights lie in it in load order, each from a 4 KiB boundary. filled: an earlier process
+// put them there already, so only their addresses are needed.
+struct HostPool {
+    uint8_t * base = nullptr;
+    size_t bytes = 0, used = 0;
+    bool filled = false;
+    std::vector<std::pair<uint8_t *, size_t>> parts;  // one a weight
+    static size_t padded(size_t n) { return (n + 4095) & ~(size_t) 4095; }
+    uint8_t * take(size_t n) {
+        if (used + padded(n) > bytes) return nullptr;
+        uint8_t * p = base + used;
+        used += padded(n);
+        parts.push_back({p, padded(n)});
+        return p;
+    }
+};
+
 class Model {
 public:
     // path: the first shard; the second (the n-gram table) is found next to it. tp_n > 1: tensor-parallel shard tp_i of
@@ -77,7 +95,10 @@ public:
     // host_from: another (whole) model of the same file in the same SYCL context (one context holding both cards): this
     // one loads only its VRAM weights and reads the experts (pinned host memory) and the n-gram table through it, so
     // two engines on two cards hold one copy of them (ink_open_shared). It must outlive this model.
-    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1, const Model * host_from = nullptr);
+    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1, const Model * host_from = nullptr,
+          HostPool * pool = nullptr);
+    // the pool a whole model needs (0: not a Qwen4 file)
+    static size_t pool_bytes(const std::string & path);
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
@@ -151,6 +172,10 @@ public:
         throw std::runtime_error("qwen4: no session cache here");
     }
     virtual void state_save(int id, void * dst) { (void) id, (void) dst; throw std::runtime_error("qwen4: no session cache here"); }
+    // what a state blob leaves out of a conversation with images: {rope_delta, the (t, h, w) rotary positions of the
+    // incomplete last block's tokens}; state_set_rope puts it into the snapshot state_load made
+    virtual std::vector<int32_t> state_rope(int) const { throw std::runtime_error("qwen4: no session cache here"); }
+    virtual void state_set_rope(int, const std::vector<int32_t> &) { throw std::runtime_error("qwen4: no session cache here"); }
     virtual void state_load(int id, const int32_t * toks, int n, const void * src) {
         (void) id, (void) toks, (void) n, (void) src;
         throw std::runtime_error("qwen4: no session cache here");
@@ -231,6 +256,8 @@ public:
     void rows_write(int p0, int p1, int b0, int b1, const void * src) override;
     void state_save(int id, void * dst) override;
     void state_load(int id, const int32_t * toks, int n, const void * src) override;
+    std::vector<int32_t> state_rope(int id) const override;
+    void state_set_rope(int id, const std::vector<int32_t> & r) override;
     int restore_pos_probe() const override { return (int) toks_.size(); }  // the tokens the engine has processed
 
     // debugging: called with (name-layer, device pointer, floats) at each reference tensor (after a wait)

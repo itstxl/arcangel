@@ -35,6 +35,8 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from card_worker import CardLib, CardLost, Experts  # noqa: E402
 
 # The release: stable releases are tagged vX.Y.Z on main; the nightly branch carries the next version with "-dev".
 __version__ = "1.3.0"
@@ -65,13 +67,19 @@ T_STOP = "<|content_model_end_sampling|>"
 # --------------------------------------------------------------------------------------------------
 # engine
 
+def disk_tokens(toks):
+    """Tokens as the session cache compares them: int64, as an image's ids are large (negative, server/images.py)."""
+    return np.asarray(toks, dtype=np.int64)
+
+
 class Engine:
     SNAP_PROMPT, SNAP_ZERO = 0, 9
 
     def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None,
-                 handle=None, device=None):
-        """handle: an engine ink_open_shared already opened (one of several cards); device: its card, for the logs."""
-        self.lib = ctypes.CDLL(str(lib_path))
+                 handle=None, device=None, lib=None):
+        """handle: an engine ink_open_shared already opened (one of several cards); device: its card, for the logs;
+        lib: a CardLib instead of the library itself (the card's engine runs in a process of its own)."""
+        self.lib = lib if lib is not None else ctypes.CDLL(str(lib_path))
         L = self.lib
         L.ink_open.restype = ctypes.c_void_p
         L.ink_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -105,14 +113,55 @@ class Engine:
         L.ink_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.ink_stash.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         L.ink_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        if dflash2_dir:  # the drafter's needs while the engine plans (265 MiB of weights, 91 MiB of state, ~57 MiB of the
-            os.environ["INK_RESERVE_MB"] = "420"  # engine's tap buffers); the safety margin is the engine's (vram_margin_bytes)
-        self.h = handle or L.ink_open(model.encode(), n_ctx, chunk, kv_bits)
+        L.ink_close.argtypes = [ctypes.c_void_p]
+        L.ink_close.restype = None
+        if hasattr(L, "ink_free_mb"):
+            L.ink_free_mb.argtypes = [ctypes.c_void_p]
+            L.ink_free_mb.restype = ctypes.c_int
+        if hasattr(L, "ink_kv_layout"):  # session cache on disk (server/session_cache.py)
+            vp = ctypes.c_void_p
+            L.ink_kv_layout.argtypes = [vp, ctypes.POINTER(ctypes.c_longlong)]
+            L.ink_rows_read.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp]
+            L.ink_rows_write.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp]
+            L.ink_state_save.argtypes = [vp, ctypes.c_int, vp]
+            L.ink_state_load.argtypes = [vp, ctypes.c_int, i32p, ctypes.c_int, vp]
+            if hasattr(L, "ink_state_rope"):  # conversations with images
+                L.ink_state_rope.argtypes = [vp, ctypes.c_int, i32p]
+                L.ink_state_set_rope.argtypes = [vp, ctypes.c_int, i32p, ctypes.c_int]
+        self.metrics = None  # the server's Metrics (stash counters), set by the Server
+        self.reuse_source = None  # where the last prompt's reused tokens came from: live, stash or disk
+        self.cache = None  # a SessionCache, set by the Server when the session cache is on
+        self.layout = None  # ink_kv_layout, with the cache
+        self.checkpoint_tokens = 0
+        # what reopening needs after a sleep (release / attach)
+        self.model, self.chunk_arg, self.kv_bits_arg, self.stash_ram_gb_arg = model, chunk, kv_bits, stash_ram_gb
+        self.dspark_path, self.dflash2_dir = dspark_path, dflash2_dir
         self.device = device
-        os.environ.pop("INK_RESERVE_MB", None)
-        if not self.h:
-            raise RuntimeError("engine: " + L.ink_error().decode())
         self.n_ctx = n_ctx
+        self.h = None
+        self.attach(handle or self.open_handle())
+
+    def open_handle(self):
+        """A new engine handle with this engine's settings (ink_open); raises with the engine's reason."""
+        L = self.lib
+        if self.dflash2_dir:  # the drafter's needs while the engine plans (265 MiB of weights, 91 MiB of state, ~57 MiB of
+            os.environ["INK_RESERVE_MB"] = "420"  # the engine's tap buffers); the safety margin is the engine's (vram_margin_bytes)
+        try:
+            h = L.ink_open(self.model.encode(), self.n_ctx, self.chunk_arg, self.kv_bits_arg)
+        finally:
+            os.environ.pop("INK_RESERVE_MB", None)
+        if not h:
+            raise RuntimeError("engine: " + L.ink_error().decode())
+        return h
+
+    def attach(self, handle):
+        """Take an open handle (at start, or again after a sleep): its sizes, the drafters, an empty prompt cache."""
+        L = self.lib
+        f32p = ctypes.POINTER(ctypes.c_float)
+        i32p = ctypes.POINTER(ctypes.c_int32)
+        self.h = handle
+        dspark_path, dflash2_dir = self.dspark_path, self.dflash2_dir
+        kv_bits, stash_ram_gb = self.kv_bits_arg, self.stash_ram_gb_arg
         self.n_vocab = L.ink_n_vocab(self.h)
         # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling), 2: Mistral 5 Nano
         self.arch = 0
@@ -192,6 +241,7 @@ class Engine:
             bpt = L.ink_stash_bytes_per_token(self.h)
             if bpt > 0:
                 self.stash_bpt = bpt
+                self.keep_replies = self.arch == 1  # Qwen4 takes snapshots right after generating
             elif self.arch == 2:
                 self.STASH_MIN = 1 << 30  # a library whose Nano engine has no conversation stashes
         elif self.arch in (1, 2):
@@ -199,7 +249,26 @@ class Engine:
         if stash_ram_gb is None:
             stash_ram_gb = self.default_stash_gb(self.arch)
         self.stash_budget = stash_ram_gb * 2**30
+        self.stash, self.prompt_len, self.prompt_logits, self.stash_logits = None, 0, None, None
+        self.stash_replies = None
         self.check(L.ink_save(self.h, self.SNAP_ZERO, 0))  # the empty state (zero convolution history)
+        if self.vision is not None:  # opened again (after a sleep or a lost card): the new handle reads images too
+            self.enable_images(self.vision)
+
+    def free_mb(self):
+        """Free VRAM on this engine's card now (MiB, other processes included); None if unknown or closed."""
+        if self.h is None or not hasattr(self.lib, "ink_free_mb"):
+            return None
+        return self.lib.ink_free_mb(self.h)
+
+    def release(self):
+        """Close the handle (ink_close: the model, K/V cache and drafters leave the card) and forget the prompt cache.
+        attach(open_handle()) brings it back."""
+        if self.h is not None:
+            self.lib.ink_close(self.h)
+            self.h = None
+        self.tokens, self.stash, self.prompt_len, self.prompt_logits, self.stash_logits = [], None, 0, None, None
+        self.stash_replies = None
 
     @staticmethod
     def default_stash_gb(arch, meminfo="/proc/meminfo"):
@@ -212,6 +281,127 @@ class Engine:
         except (OSError, KeyError, ValueError, IndexError):
             return 1.0 if arch == 2 else 4.0
 
+    # ----------------------------------------------------------------------------------------------
+    # session cache on disk (server/session_cache.py)
+    SNAP_DISK = 8  # the snapshot a conversation loaded from disk passes through
+    SPLIT_MIN = 16384  # another version of a saved conversation is saved once it has this many tokens of its own
+    DISK_MIN_GAIN = 4096  # a saved conversation is loaded when it saves reading at least this many more tokens
+
+    def session_layout(self):
+        """The engine's layout for saved conversations (ink_kv_layout), or None where there is none."""
+        if self.h is None or not hasattr(self.lib, "ink_kv_layout"):
+            return None
+        out = (ctypes.c_longlong * 8)()
+        if self.lib.ink_kv_layout(self.h, out) < 0:
+            return None
+        return [int(v) for v in out]
+
+    def rows_read(self, p0, p1, b0, b1):
+        lay = self.layout
+        buf = np.empty((p1 - p0) * lay[2] + (b1 - b0) * lay[3], dtype=np.uint8)
+        self.check(self.lib.ink_rows_read(self.h, p0, p1, b0, b1, buf.ctypes.data_as(ctypes.c_void_p)))
+        return buf
+
+    def rows_write(self, p0, p1, b0, b1, buf):
+        if buf.nbytes != (p1 - p0) * self.layout[2] + (b1 - b0) * self.layout[3]:
+            raise ValueError("saved rows of the wrong size")
+        self.check(self.lib.ink_rows_write(self.h, p0, p1, b0, b1, ctypes.c_void_p(buf.ctypes.data)))
+
+    def state_save(self):
+        buf = np.empty(self.layout[5], dtype=np.uint8)
+        self.check(self.lib.ink_state_save(self.h, self.SNAP_PROMPT, buf.ctypes.data_as(ctypes.c_void_p)))
+        return buf
+
+    def state_load(self, snap_id, toks, buf):
+        toks = np.asarray(toks, dtype=np.int64)
+        if (toks < 0).any():
+            toks = np.where(toks < 0, self.image_id, toks)  # the model has one id for every image
+        t = np.ascontiguousarray(toks, dtype=np.int32)
+        self.check(self.lib.ink_state_load(self.h, snap_id, t.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(t),
+                                           ctypes.c_void_p(buf.ctypes.data)))
+
+    def state_rope(self):
+        """The rotary positions that belong to state_save's blob when the conversation has images, as a list."""
+        out = (ctypes.c_int32 * (1 + 3 * self.layout[4]))()
+        return out[:self.check(self.lib.ink_state_rope(self.h, self.SNAP_PROMPT, out))]
+
+    def state_set_rope(self, snap_id, rope):
+        self.check(self.lib.ink_state_set_rope(self.h, snap_id, (ctypes.c_int32 * len(rope))(*rope), len(rope)))
+
+    def save_to_disk(self, why, split_min=0, restoring=None):
+        """Save the live conversation (its prompt, up to the prompt snapshot) to the session cache. Never raises: a
+        failed save is logged and the conversation is simply not saved. split_min: not while it is another version of
+        a saved or stashed conversation with fewer than this many tokens of its own (see _split). restoring: the
+        prompt of a stash about to be brought back, already out of the list."""
+        if self.cache is None or self.h is None or self.prompt_len < self.cache.min_tokens:
+            return
+        try:
+            toks = disk_tokens(self.tokens[:self.prompt_len])
+            if (toks < 0).any() and not hasattr(self.lib, "ink_state_rope"):
+                return  # it has images, and an older library cannot save those
+            if split_min and self._split(toks, split_min, restoring):
+                return
+            self.cache.save(self, toks, why, self._card())
+        except Exception as e:
+            print(f"cache: {self._card()}saving a conversation to disk failed: {e}", flush=True)
+            if self.cache.metrics is not None:
+                self.cache.metrics.inc("session_cache_errors_total", op="save")
+
+    def _split(self, toks, split_min, restoring=None):
+        """True when the live conversation (toks) left another version of itself fewer than split_min tokens ago, and
+        nothing on disk is its own yet. Agents fork a long conversation for one reply (a summary, say) and go on with
+        the original: saving the fork would write all of it again (~2 GB at 160k tokens), or add it to the original's
+        files, so that the original is the one written again."""
+        saved = self.cache.committed(toks)
+        if not saved:
+            s = self.cache.shared(toks)
+            if s >= self.cache.min_tokens and len(toks) - s < split_min:
+                return True
+        for p in [p for _, p in self.stash or []] + ([restoring] if restoring else []):
+            s = self.lcp(p, self.tokens[:len(toks)])
+            if s < min(len(p), len(toks)) and s >= max(saved, self.cache.min_tokens) and len(toks) - s < split_min:
+                return True
+        return False
+
+    def checkpoint(self):
+        """After a request: save the live conversation if it grew by checkpoint_tokens since its last save (a crash
+        then loses at most that much)."""
+        if self.cache is None or self.checkpoint_tokens <= 0 or self.prompt_len < self.cache.min_tokens:
+            return
+        if self.prompt_len - self.cache.committed(disk_tokens(self.tokens[:self.prompt_len])) >= self.checkpoint_tokens:
+            self.save_to_disk("checkpoint", self.SPLIT_MIN)
+
+    def _load_from_disk(self, e):
+        """Make saved conversation e live (rows, state, prompt snapshot). True on success; on failure the entry is
+        dropped and the engine is back at the empty state (the prompt is then read in full)."""
+        try:
+            self.cache.load(e, self, self.SNAP_DISK, self._card())
+            pos = self.check(self.lib.ink_restore(self.h, self.SNAP_DISK))
+            self.lib.ink_drop(self.h, self.SNAP_DISK)
+            if pos != e.p:
+                raise RuntimeError(f"restored {pos} tokens, expected {e.p}")
+            self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
+            self.tokens, self.prompt_len = e.tokens.tolist(), pos
+            self.prompt_logits = None
+            return True
+        except CardLost:  # nothing wrong with the saved conversation
+            raise
+        except Exception as ex:
+            print(f"cache: {self._card()}loading a saved conversation failed: {ex}", flush=True)
+            if self.cache.metrics is not None:
+                self.cache.metrics.inc("session_cache_errors_total", op="load")
+            self.cache.drop(e, f"could not be loaded ({ex})")
+            self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
+            self.tokens, self.prompt_len = [], 0
+            self.prompt_logits = None
+            return False
+
+    def card_gone(self):
+        """The card was lost, with everything it and its process held (no library call: the process is gone)."""
+        self.h = None
+        self.tokens, self.stash, self.prompt_len = [], None, 0
+        self.stash_replies = self.prompt_logits = self.stash_logits = None
+
     def check(self, rc):
         if rc < 0:
             raise RuntimeError("engine: " + self.lib.ink_error().decode())
@@ -220,7 +410,7 @@ class Engine:
     def broken(self):
         """True once the engine reports it is permanently broken ("tensor parallel: a shard failed earlier;
         restart the engine" -- no retry heals it). Libraries without ink_alive are never "broken" (old behavior)."""
-        if not self.has_alive:
+        if not self.has_alive or self.h is None:
             return False
         try:
             return self.lib.ink_alive(self.h) <= 0
@@ -236,10 +426,7 @@ class Engine:
     def enable_images(self, vision):
         if self.arch != 1:
             raise ValueError("--mmproj: images are supported with Qwen4 only")
-        L, i32p, f32p = self.lib, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)
-        L.ink_image_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int, i32p, f32p, ctypes.c_int, f32p]
-        self.check(L.ink_image_init(self.h, vision.n_embd))
+        vision.attach(self)
         self.vision = vision
 
     def prefill_images(self, toks, pos0, layout):
@@ -249,7 +436,7 @@ class Engine:
         for i, im in layout.after(pos0):
             a = max(i, pos0)
             at.append(np.arange(a - pos0, i + im.n - pos0, dtype=np.int32))
-            rows.append(self.vision.rows(im, self.h)[a - i:])
+            rows.append(self.vision.rows(im, self)[a - i:])
         at, rows = np.concatenate(at), np.ascontiguousarray(np.concatenate(rows))
         ids[at] = self.image_id
         ids = ids.astype(np.int32)
@@ -329,13 +516,23 @@ class Engine:
     # Whole conversations stashed in host RAM (full KV up to their prompt end), so a short unrelated request
     # (opencode's titles and summaries) does not cost the main conversation a full re-read.
     STASH_MIN = 1024  # only conversations with prompts at least this long are worth stashing
-    STASH_MAX = 3  # a long prompt, its follow-up and an edit stay cached between short requests (RAM budget permitting)
+    STASH_MAX = 6  # three conversations with the previous copy of each (see _outdated), RAM budget permitting
     stash: list | None = None  # [(id, prompt tokens)], made on first stash (see _stash_active)
+    # A stash also keeps the reply written after its prompt, when it is worth it: the next turn then goes on from the
+    # reply's end, and from the prompt's end when the reply comes back changed (a client that rewrites tool calls).
+    # stash id -> (snapshot of the state at the prompt's end, prompt + reply tokens); stash `id` is at the reply's end.
+    stash_replies: dict | None = None
+    keep_replies = False  # the engine takes snapshots right after generating (Qwen4)
+    REPLY_MIN = 128  # tokens; a shorter reply is read again faster than its second state is worth (~65 MB of RAM)
+    SNAP_END = 7  # the snapshot a reply's end passes through on its way to a stash
     prompt_len = 0
     # The snapshots hold the engine state at a prompt's end but not the logits there, which the first sampled token
     # needs: a copy is kept beside each, so a request that is exactly a snapshotted prompt reads nothing again.
     prompt_logits = None  # beside SNAP_PROMPT
     stash_logits: dict | None = None  # stash id -> logits
+    device = None  # the card, in log lines, when there are several
+    reread = 0  # tokens the last load_prompt read again although the card or a stash held them
+    cache = None  # the session cache on disk (SessionCache), when --session-cache is on
 
     @staticmethod
     def lcp(a, b):
@@ -345,48 +542,125 @@ class Engine:
             i += 1
         return i
 
-    def _stash_active(self):
+    def _stash_active(self, save=True, restoring=None):
+        if save:
+            # on disk too, before it leaves the card
+            self.save_to_disk("switching conversations", self.SPLIT_MIN, restoring)
         if self.stash is None:
             self.stash, self.next_id = [], 10
         if self.prompt_len < self.STASH_MIN:
             return
         ptoks = self.tokens[:self.prompt_len]
-        if any(p == ptoks for _, p in self.stash):
-            return
-        if len(ptoks) * self.stash_bpt > self.stash_budget:  # _trim_stash would drop it at once
+        reply = self.keep_replies and len(self.tokens) - self.prompt_len >= self.REPLY_MIN
+        same = next((i for i, (_, p) in enumerate(self.stash) if p == ptoks), None)
+        if same is not None:
+            if not reply or self._stash_tokens(*self.stash[same]) == self.tokens:
+                return
+            self._drop_stash(same)  # the same prompt with another reply (or none): the new one is what goes on
+        if len(self.tokens if reply else ptoks) * self.stash_bpt > self.stash_budget:  # _trim_stash would drop it at once
             return
         sid = self.next_id
         self.next_id += 1
         t0 = time.time()
-        if self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid) < 0:  # no RAM for it, say: only a later re-read is at stake
-            print(f"cache: conversation not stashed ({self.lib.ink_error().decode()})", flush=True)
-            return
+        full = self._stash_reply(sid, ptoks) if reply else None
+        if full is None:
+            full = ptoks
+            if self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid) < 0:  # no RAM for it, say: only a later re-read is at stake
+                print(f"cache: {self._card()}conversation not stashed ({self.lib.ink_error().decode()})", flush=True)
+                return
         self.stash.append((sid, ptoks))
         if self.stash_logits is None:
             self.stash_logits = {}
         if self.prompt_logits is not None:
             self.stash_logits[sid] = self.prompt_logits
-        print(f"cache: stashed a conversation in RAM ({len(ptoks)} tokens, "
-              f"{len(ptoks) * self.stash_bpt / 2**30:.2f} GiB, {time.time() - t0:.2f} s); {self._stash_note()}", flush=True)
+        self._count("stashes_total")
+        note = f", {len(full) - len(ptoks)} of them its last reply" if len(full) > len(ptoks) else ""
+        print(f"cache: {self._card()}stashed a conversation in RAM ({len(full)} tokens{note}, "
+              f"{self._stash_size(sid, ptoks) / 2**30:.2f} GiB, {time.time() - t0:.2f} s); {self._stash_note()}", flush=True)
         self._trim_stash()
 
+    def _stash_reply(self, sid, ptoks):
+        """Stash the live conversation up to the end of its reply as sid, with the state at its prompt's end beside it.
+        Leaves the card at the prompt's end. Returns the tokens stashed, or None when the engine is not at the reply's
+        end (a generation that failed): the caller then stashes the prompt alone."""
+        full = list(self.tokens)
+        if self.lib.ink_save(self.h, self.SNAP_END, len(full)) < 0:
+            return None
+        psid = self.next_id
+        self.next_id += 1
+        self.check(self.lib.ink_stash(self.h, self.SNAP_END, sid))
+        self.lib.ink_drop(self.h, self.SNAP_END)
+        # there is no call that copies a snapshot: make it live (its K/V rows are still in place) and save it again
+        self.check(self.lib.ink_restore(self.h, self.SNAP_PROMPT))
+        self.tokens = list(ptoks)
+        self.check(self.lib.ink_save(self.h, psid, len(ptoks)))
+        if self.stash_replies is None:
+            self.stash_replies = {}
+        self.stash_replies[sid] = (psid, full)
+        return full
+
+    def _stash_tokens(self, sid, ptoks):
+        """All the tokens a stash holds: its prompt and, when kept, the reply after it."""
+        kept = (self.stash_replies or {}).get(sid)
+        return kept[1] if kept is not None else ptoks
+
+    def _stash_size(self, sid, ptoks):
+        """Host RAM of one stash: its K/V rows, and the second state a kept reply costs."""
+        kept = (self.stash_replies or {}).get(sid)
+        if kept is None:
+            return len(ptoks) * self.stash_bpt
+        layout = getattr(self, "layout", None)
+        return len(kept[1]) * self.stash_bpt + (layout[5] if layout else 0)
+
+    def _drop_stash(self, i):
+        """Forget stash i and free its RAM. Returns its prompt tokens."""
+        sid, p = self.stash.pop(i)
+        self.lib.ink_drop(self.h, sid)
+        kept = (self.stash_replies or {}).pop(sid, None)
+        if kept is not None:
+            self.lib.ink_drop(self.h, kept[0])
+        if self.stash_logits:
+            self.stash_logits.pop(sid, None)
+        return p
+
+    def _card(self):
+        return f"device {self.device}: " if self.device is not None else ""
+
+    def _count(self, name, value=1, **labels):
+        """A stash counter or histogram for this card (no-op without the server's metrics)."""
+        m = getattr(self, "metrics", None)
+        if m is None:
+            return
+        dev = device_label(self)
+        if dev is not None:
+            labels["device"] = dev
+        if name.endswith("_seconds"):
+            m.observe(name, value, **labels)
+        else:
+            m.inc(name, value, **labels)
+
+    def stash_bytes(self):
+        """Host RAM the stashed conversations take now (the budget's measure)."""
+        return sum(self._stash_size(sid, p) for sid, p in self.stash or [])
+
     def _stash_note(self):
-        used = sum(len(p) for _, p in self.stash or []) * self.stash_bpt
-        return f"{len(self.stash or [])} stashed, {used / 2**30:.2f} of {self.stash_budget / 2**30:.1f} GiB"
+        return f"{len(self.stash or [])} stashed, {self.stash_bytes() / 2**30:.2f} of {self.stash_budget / 2**30:.1f} GiB"
 
     def _trim_stash(self, keep=0):
-        """Keep at most STASH_MAX stashes and within the host RAM budget (oldest go first); never drops the
-        newest `keep` entries."""
+        """Keep at most STASH_MAX stashes and within the host RAM budget; never drops the newest `keep` entries.
+        Outdated copies go first, so they do not push another conversation out; then the oldest."""
         if not self.stash:
             return
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
-                              sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
-            old, p = self.stash.pop(0)
-            self.lib.ink_drop(self.h, old)
-            if self.stash_logits:
-                self.stash_logits.pop(old, None)
-            why = "more than " + str(self.STASH_MAX) if len(self.stash) >= self.STASH_MAX else "over the RAM budget"
-            print(f"cache: dropped the oldest stashed conversation ({len(p)} tokens, {why}); "
+                              self.stash_bytes() > self.stash_budget):
+            i = next((i for i in range(len(self.stash) - keep) if self._outdated(i)), None)
+            outdated = i is not None
+            p = self._drop_stash(i if outdated else 0)
+            over_count = len(self.stash) >= self.STASH_MAX
+            why = "more than " + str(self.STASH_MAX) if over_count else "over the RAM budget"
+            self._count("stash_drops_total", reason="outdated" if outdated else "count" if over_count else "budget")
+            what = "an outdated copy of a" if outdated else "the oldest"
+            print(f"cache: {self._card()}dropped {what} stashed conversation ({len(p)} tokens, {why}); "
                   f"{self._stash_note()}", flush=True)
 
     def forget(self):
@@ -395,37 +669,82 @@ class Engine:
         self.lib.ink_drop(self.h, self.SNAP_PROMPT)
         self.tokens, self.prompt_len, self.prompt_logits = [], 0, None
 
+    def _outdated(self, i):
+        """True when stash i is an older copy of a conversation that is also stashed at two later points. The latest copy
+        before the newest is not outdated: when the newest one's last tokens change (a request the client gave up on
+        and sent again a little different, say), only that one can still be resumed."""
+        def later(p):
+            return [q for _, q in self.stash if len(q) > len(p) and q[:len(p)] == p]
+        return any(later(q) for q in later(self.stash[i][1]))
+
+    @staticmethod
+    def _resume(shared, plen, n, logits):
+        """Where a prompt of n tokens can go on from the state at a prompt's end (plen tokens, of which it shares the
+        first `shared`): plen or, when that end is not inside the new prompt, 0. The recurrent state cannot be rewound,
+        so sharing all but the last few tokens is worth nothing. At the very end only with the logits kept there."""
+        return plen if 0 < plen <= shared and (plen < n or (plen == n and logits)) else 0
+
     def load_prompt(self, toks, layout=None):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed.
         layout: where the prompt's images are (images.Layout); None without images."""
         if len(toks) >= self.n_ctx:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
         lcp = self.lcp(self.tokens, toks)
-        best, best_l = None, 0
+        # What each state saves is where reading can go on from it, not how much it shares (see _resume): the live
+        # conversation goes on from its last token, or from its prompt snapshot; a stash from the end of the
+        # reply it keeps, or from its prompt's end.
+        if lcp == len(self.tokens) and lcp < len(toks):
+            live = lcp
+        else:
+            live = self._resume(lcp, self.prompt_len, len(toks), self.prompt_logits is not None)
+        best, best_at, best_reply, shared = None, 0, False, lcp
         for i, (sid, ptoks) in enumerate(self.stash or []):
-            l = self.lcp(ptoks, toks)
-            if l > best_l:
-                best, best_l = i, l
-        # A stashed conversation is worth restoring when it shares more than the live state. It is also worth it when
-        # the request is a strict prefix of the live tokens (the 86k prompt after its 86k+22 follow-up, say): the live
-        # prompt snapshot lies past the request's end and cannot be rewound, so only the exact stashed prompt can avoid
-        # reading the whole prefix again. Without this the longer live conversation shadows its own stashed prefix.
-        exact = (best is not None and len(self.stash[best][1]) == best_l
-                 and self.stash[best][0] in (self.stash_logits or {}))
-        switch = best_l > lcp or (best_l == lcp == len(toks) and exact and lcp < len(self.tokens))
-        if switch and self.stash is not None and best_l >= self.STASH_MIN:
+            full = self._stash_tokens(sid, ptoks)
+            l = self.lcp(full, toks)
+            shared = max(shared, l)
+            reply = len(full) > len(ptoks) and l == len(full) < len(toks)
+            at = l if reply else self._resume(min(l, len(ptoks)), len(ptoks), len(toks), sid in (self.stash_logits or {}))
+            if at > best_at:
+                best, best_at, best_reply = i, at, reply
+        switch = best_at > live
+        held = max(live, best_at)
+        disk = None
+        source = "live"
+        if self.cache is not None and len(toks) > self.cache.min_tokens:
+            e = self.cache.lookup(disk_tokens(toks), self.n_ctx)
+            if e is not None and e.p >= held + self.DISK_MIN_GAIN:
+                disk = e
+            elif len(toks) - held >= self.DISK_MIN_GAIN and self.cache.metrics is not None:
+                # a long prompt mostly read again: neither the card, RAM nor disk held it
+                self.cache.metrics.inc("session_cache_misses_total")
+        if disk is not None:
+            # a saved conversation holds much more of this prompt: the live one goes to RAM (and disk), that one loads.
+            # Not to disk when it continues the saved one itself (the new prompt left it near its end): that save would
+            # move the saved state past the point to load.
+            self._stash_active(save=self.lcp(self.tokens[:self.prompt_len], disk.tokens.tolist()) < disk.p)
+            self._trim_stash()
+            lcp = disk.p if self._load_from_disk(disk) else 0
+            source = "disk"
+        elif switch and best_at >= self.STASH_MIN:
             # an earlier conversation fits better: stash the live one, bring that one back
             sid, ptoks = self.stash.pop(best)  # take it out first so stashing cannot evict it
-            self._stash_active()
+            self._stash_active(restoring=ptoks)
             self.stash.append((sid, ptoks))  # most recently used last
             self._trim_stash(keep=1)  # it is restored next
             t_sw = time.time()
             pos = self.check(self.lib.ink_restore(self.h, sid))
+            have = self._stash_tokens(sid, ptoks)
+            if len(have) > len(ptoks) and not best_reply:
+                # its reply came back changed: the rows are in place now, the state goes back to the prompt's end
+                pos, have = self.check(self.lib.ink_restore(self.h, self.stash_replies[sid][0])), ptoks
             self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
-            self.tokens, self.prompt_len = list(ptoks), pos
-            self.prompt_logits = (self.stash_logits or {}).get(sid)
+            self.tokens, self.prompt_len = list(have), pos
+            self.prompt_logits = None if best_reply else (self.stash_logits or {}).get(sid)
             lcp = self.lcp(self.tokens, toks)
-            print(f"cache: switched to a stashed conversation ({pos} tokens, restored in "
+            source = "stash"
+            self._count("stash_restores_total")
+            self._count("stash_restore_seconds", time.time() - t_sw)
+            print(f"cache: {self._card()}switched to a stashed conversation ({pos} tokens, restored in "
                   f"{time.time() - t_sw:.2f} s)", flush=True)
         elif self.prompt_len >= self.STASH_MIN and self.prompt_len - lcp >= self.STASH_MIN:
             # about to overwrite a long conversation (also when the two share a long start, e.g. an agent's system
@@ -445,6 +764,8 @@ class Engine:
             else:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
+        self.reuse_source = source if start > 0 else None
+        self.reread = max(0, shared - start)  # held on the card or in RAM, but with no state to go on from
         if start < len(toks):
             try:
                 if layout is not None and layout.after(start):
@@ -1079,6 +1400,29 @@ class Metrics:
         "spec_drafted_tokens_total": ("counter", "Speculative decoding: tokens drafted.", None),
         "spec_accepted_tokens_total": ("counter", "Speculative decoding: drafted tokens kept.", None),
         "http_requests_total": ("counter", "HTTP responses, by method, path and status code.", None),
+        "sleeps_total": ("counter", "Times the engines were closed after --sleep-idle-seconds without requests.", None),
+        "wakes_total": ("counter", "Times a request opened the engines again after a sleep.", None),
+        "prompt_reused_tokens_total": ("counter", "Prompt tokens not read again, by where their state came from: live (the card "
+                                       "held it), stash (a conversation stashed in RAM), disk (the session cache).", None),
+        "prompt_reread_tokens_total": ("counter", "Prompt tokens read again although the card or a RAM stash held them: the "
+                                       "prompt changed before the point their state was kept at.", None),
+        "card_losses_total": ("counter", "Times the driver lost a card (a hang or a fault) and its process was replaced.", None),
+        "card_reopens_total": ("counter", "Times a lost card was opened again.", None),
+        "stashes_total": ("counter", "Conversations stashed in RAM when the card switched away from them.", None),
+        "stash_restores_total": ("counter", "Switches back to a conversation stashed in RAM.", None),
+        "stash_drops_total": ("counter", "Stashed conversations dropped: an outdated copy of one stashed again twice "
+                              "since (outdated), over the RAM budget (--stash-ram-gb) or over the count (six a card).", None),
+        "stash_restore_seconds": ("histogram", "Time to bring a stashed conversation back from RAM.", SECONDS),
+        "session_cache_misses_total": ("counter", "Long prompts (session cache minimum) with 4,096+ tokens to read that "
+                                       "neither the card, a RAM stash nor the session cache could save.", None),
+        "session_cache_evictions_total": ("counter", "Saved conversations deleted to stay within the session cache budget.", None),
+        "session_cache_errors_total": ("counter", "Session cache saves or loads that failed (logged; the server serves on).", None),
+        "session_cache_save_seconds": ("histogram", "Time to save a conversation (or its new part) to the session cache.", SECONDS),
+        "session_cache_saves_total": ("counter", "Conversations (or their new part) saved to the session cache on disk.", None),
+        "session_cache_written_bytes_total": ("counter", "Bytes written to the session cache (SSD wear).", None),
+        "session_cache_hits_total": ("counter", "Conversations loaded from the session cache instead of read again.", None),
+        "session_cache_load_seconds": ("histogram", "Time to load a conversation from the session cache.", SECONDS),
+        "wake_seconds": ("histogram", "Time to open the engines again after a sleep (part of that request's time to first token).", SECONDS),
         "queue_wait_seconds": ("histogram", "Time a chat completion waited for an engine (for a free card with several).", SECONDS),
         "time_to_first_token_seconds": ("histogram", "From the request's arrival to its first generated token: queue wait plus prefill.", SECONDS),
         "prompt_seconds": ("histogram", "Prefill time per request.", SECONDS),
@@ -1090,6 +1434,7 @@ class Metrics:
     }
 
     # the families request_done writes, so the ones it labels by device (queue_wait_seconds is shared by the cards)
+    REUSE_SOURCES = ("live", "stash", "disk")
     PER_REQUEST = ("requests_total", "prompt_tokens_total", "prompt_tokens_processed_total", "completion_tokens_total",
                    "prompt_seconds_total", "generation_seconds_total", "spec_checks_total", "spec_drafted_tokens_total",
                    "spec_accepted_tokens_total", "time_to_first_token_seconds", "prompt_seconds", "request_duration_seconds",
@@ -1114,6 +1459,16 @@ class Metrics:
                     self._counters[(name, lb)] = 0
                 else:
                     self._hists[(name, lb)] = [[0] * len(buckets), 0.0, 0]
+            for src in self.REUSE_SOURCES:
+                self._counters[("prompt_reused_tokens_total", tuple(sorted(lb + (("source", src),))))] = 0
+            for name in ("prompt_reread_tokens_total", "stashes_total", "stash_restores_total", "card_losses_total",
+                         "card_reopens_total"):
+                self._counters[(name, lb)] = 0
+            for why in ("budget", "count", "outdated"):
+                self._counters[("stash_drops_total", tuple(sorted(lb + (("reason", why),))))] = 0
+            self._hists[("stash_restore_seconds", lb)] = [[0] * len(self.SECONDS), 0.0, 0]
+        for op in ("save", "load"):
+            self._counters[("session_cache_errors_total", (("op", op),))] = 0
 
     def inc(self, name, value=1, **labels):
         key = (name, tuple(sorted(labels.items())))
@@ -1220,14 +1575,14 @@ class Metrics:
 def prompt_reuse(eng, toks):
     """Prompt tokens of toks an engine would not have to read: what it holds, or a stashed conversation, shares."""
     best = Engine.lcp(eng.tokens, toks)
-    for _, p in getattr(eng, "stash", None) or []:
-        best = max(best, Engine.lcp(p, toks))
+    replies = getattr(eng, "stash_replies", None) or {}
+    for sid, p in getattr(eng, "stash", None) or []:
+        best = max(best, Engine.lcp(replies[sid][1] if sid in replies else p, toks))
     return best
 
 
-def open_shared_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_ram_gb):
-    """Qwen4 on several cards in one process (ink_open_shared): one Engine a card, all reading one pinned host copy of
-    the experts and one mapping of the n-gram table. devices: ARCANGEL_DEVICE numbers; n_ctxs, kv_bits: one each."""
+def open_shared_handles(lib_path, model, devices, n_ctxs, chunk, kv_bits):
+    """ink_open_shared: one engine handle a card (devices: ARCANGEL_DEVICE numbers; n_ctxs, kv_bits: one each)."""
     L = ctypes.CDLL(str(lib_path))
     if not hasattr(L, "ink_open_shared"):
         raise RuntimeError(f"{lib_path} has no ink_open_shared: rebuild libinkling.so for --devices")
@@ -1240,12 +1595,61 @@ def open_shared_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_
     L.ink_error.restype = ctypes.c_char_p
     if L.ink_open_shared(str(model).encode(), n, ints(devices), ints(n_ctxs), chunk, ints(kv_bits), out) < 0:
         raise RuntimeError("engine: " + L.ink_error().decode())
-    return [Engine(lib_path, model, n_ctxs[i], chunk, kv_bits[i], stash_ram_gb, handle=out[i], device=devices[i])
-            for i in range(n)]
+    return [out[i] for i in range(n)]
+
+
+def open_shared_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_ram_gb):
+    """Qwen4 on several cards in one process (ink_open_shared): one Engine a card, all reading one pinned host copy of
+    the experts and one mapping of the n-gram table. devices: ARCANGEL_DEVICE numbers; n_ctxs, kv_bits: one each."""
+    hs = open_shared_handles(lib_path, model, devices, n_ctxs, chunk, kv_bits)
+    return [Engine(lib_path, model, n_ctxs[i], chunk, kv_bits[i], stash_ram_gb, handle=hs[i], device=devices[i])
+            for i in range(len(devices))]
+
+
+def reopen_shared_engines(lib_path, engines):
+    """After a sleep: open the cards again together (they share the lead model's host copies) and attach each new
+    handle to its Engine. On a failure every handle is closed again and the error raised."""
+    e0 = engines[0]
+    hs = open_shared_handles(lib_path, e0.model, [e.device for e in engines], [e.n_ctx for e in engines], e0.chunk_arg,
+                             [e.kv_bits_arg for e in engines])
+    try:
+        for e, h in zip(engines, hs):
+            e.attach(h)
+    except Exception:
+        for e, h in zip(engines, hs):
+            e.h = h
+            e.release()
+        raise
+
+
+def open_card_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_ram_gb):
+    """As open_shared_engines, with each card's engine in a process of its own (card_worker.py), so that losing a card
+    ends that process and not this one. Returns the engines and the memory they share."""
+    experts, engines = Experts(), []
+    try:
+        for i, dev in enumerate(devices):
+            lib = CardLib(lib_path, dev)
+            h = lib.start(model, n_ctxs[i], chunk, kv_bits[i], experts)
+            engines.append(Engine(lib_path, model, n_ctxs[i], chunk, kv_bits[i], stash_ram_gb, handle=h, device=dev, lib=lib))
+    except Exception:
+        for e in engines:
+            e.lib.kill()
+        experts.close()
+        raise
+    return engines, experts
+
+
+def card_processes(lib_path):
+    """Whether several cards run in a process each: yes, unless ARCANGEL_CARD_PROCESSES=0 or the library is older."""
+    return os.environ.get("ARCANGEL_CARD_PROCESSES", "1") != "0" and hasattr(ctypes.CDLL(str(lib_path)), "ink_open_card")
 
 
 # --------------------------------------------------------------------------------------------------
 # HTTP
+
+class EngineAsleep(RuntimeError):
+    """The engines slept and could not be opened again (e.g. another program took the card's memory meanwhile)."""
+
 
 class Server:
     qwen4 = False  # tests also construct a Server without __init__
@@ -1254,6 +1658,7 @@ class Server:
     # Several cards (--devices a,b): one engine a card, requests run side by side, each on one card. pool is the
     # condition guarding busy / used; None with one engine (requests then take turns under self.lock).
     pool = None
+    down, losses = {}, []  # (several cards) see card_lost
     GONE_POLL = 0.5  # seconds between checks that a request waiting for a card still has its client
     MIN_REUSE = 64  # prompt tokens a card must already hold to win the request over an empty / idle one
     _tl = threading.local()  # the request thread's engine (and its prompt's thinking flag)
@@ -1298,6 +1703,7 @@ class Server:
             self.ids = {s: self.tok.token_to_id(s) for s in (T_MODEL, T_THINK, T_TEXT, T_TOOL, T_END, T_STOP)}
         self.eos_id = self.tok.token_to_id("</s>" if self.mistral5 else "<|endoftext|>")
         lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
+        self.lib_path = lib
         dspark_path = getattr(args, "spec_dspark", None)
         dflash2_dir = None if getattr(args, "no_spec_dflash2", False) else getattr(args, "spec_dflash2", None)
         if dspark_path and bool(getattr(args, "spec_copy", False)):
@@ -1344,8 +1750,13 @@ class Server:
                     stash = kb / 2**20 / 4 / len(devices)
                 except (OSError, StopIteration, ValueError):
                     stash = 4.0 / len(devices)
-            self.engines = open_shared_engines(lib, args.model, devices, args.n_ctxs, args.chunk, args.kv_bits_list, stash)
+            if card_processes(lib):
+                self.engines, self.experts = open_card_engines(lib, args.model, devices, args.n_ctxs, args.chunk,
+                                                               args.kv_bits_list, stash)
+            else:
+                self.engines = open_shared_engines(lib, args.model, devices, args.n_ctxs, args.chunk, args.kv_bits_list, stash)
             self.pool = threading.Condition()
+            self.down, self.losses = {}, []  # card -> when it was lost; (time, card) of the last hour's losses
             self.busy = [False] * len(devices)
             self.used = [0.0] * len(devices)  # when each card last finished a request (the least recently used goes first)
             cards = ", ".join(f"device {e.device}: context {e.n_ctx}, {b}-bit KV cache, prompt chunk {e.chunk}"
@@ -1382,6 +1793,257 @@ class Server:
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
         self.metrics = Metrics(devices=[device_label(e) for e in self.engines])
+        for e in self.engines:
+            e.metrics = self.metrics
+        self.cache = self.open_session_cache(args, lib)
+        self.residency = threading.Condition()
+        self.last_active = time.time()
+
+    # --sleep-idle-seconds: after that long with no chat completion the engines close (ink_close: the card's VRAM, and
+    # pinned host RAM, go back to the system); the next chat completion opens them again first. /health, /metrics,
+    # /stats, /v1/models and /tokenize neither wake the server nor count as activity.
+    asleep = False
+    active = 0  # chat completions inside resident() (queued ones included): the server never sleeps under them
+    residency = None  # the condition guarding asleep / active / last_active (None: tests building a bare Server)
+
+    @contextlib.contextmanager
+    def resident(self):
+        """The scope a chat completion needs the engines in: wakes them first if asleep (one load for every request
+        arriving meanwhile). Raises EngineAsleep if they cannot be opened again (the server stays asleep)."""
+        cond = self.residency
+        if cond is None:
+            yield
+            return
+        with cond:
+            self.active += 1
+            self.last_active = time.time()
+            if self.asleep:
+                try:
+                    self._wake()
+                except Exception as e:
+                    self.active -= 1
+                    raise EngineAsleep(f"the model could not be loaded again after sleeping: {e}") from e
+        try:
+            yield
+        finally:
+            with cond:
+                self.active -= 1
+                self.last_active = time.time()
+
+    def maybe_sleep(self, idle_s, now=None):
+        """Close the engines if no chat completion has run or waited for idle_s seconds. True if it slept now."""
+        cond = self.residency
+        if cond is None or idle_s <= 0:
+            return False
+        with cond:
+            now = time.time() if now is None else now
+            if self.asleep or self.active or now - self.last_active < idle_s:
+                return False
+            self._sleep(now - self.last_active)
+            return True
+
+    def _sleep(self, idle):
+        """Under residency: close every engine."""
+        before = self.engines[0].free_mb()
+        self.save_all("going to sleep")
+        for e in self.engines:
+            e.release()
+        if self.experts is not None:
+            self.experts.close()
+        self.asleep = True
+        if self.metrics is not None:
+            self.metrics.inc("sleeps_total")
+        note = ""
+        if before is not None:
+            note = f" (card had {before} MiB free)"
+        print(f"sleep: idle {idle:.0f} s, engines closed{note}", flush=True)
+
+    def _wake(self):
+        """Under residency: open every engine again, as at start (the prompt cache starts empty)."""
+        t0 = time.time()
+        if len(self.engines) > 1:
+            if self.experts is not None:
+                self._open_cards()
+            else:
+                reopen_shared_engines(self.lib_path, self.engines)
+            if self.pool is not None:
+                with self.pool:
+                    self.down.clear()
+                    self.busy = [False] * len(self.engines)
+                    self.used = [0.0] * len(self.engines)
+        else:
+            e = self.engines[0]
+            h = e.open_handle()
+            try:
+                e.attach(h)
+            except Exception:
+                e.h = h
+                e.release()
+                raise
+        self.asleep = False
+        dt = time.time() - t0
+        if self.metrics is not None:
+            self.metrics.inc("wakes_total")
+            self.metrics.observe("wake_seconds", dt)
+        free = self.engines[0].free_mb()
+        note = f", {free} MiB free on the card" if free is not None else ""
+        print(f"wake: engines ready in {dt:.1f} s{note}", flush=True)
+
+    # Several cards, each in its own process (experts is the memory they share; None otherwise). A card its driver loses
+    # is taken out of the pool, its process ended, and opened again in a new one in the background (reopen_card).
+    experts = None
+    closing = False
+    DOWN_WAIT = 120.0  # seconds a request waits for a lost card to come back when no other card fits it
+    REOPEN_DELAYS = (0.0, 30.0, 120.0, 600.0)  # before opening a card again: longer each time it was lost within the hour
+
+    def _open_cards(self):
+        """Under residency: a new process for every card (after a sleep)."""
+        self.experts = Experts()
+        try:
+            for e in self.engines:
+                e.attach(e.lib.start(e.model, e.n_ctx, e.chunk_arg, e.kv_bits, self.experts))
+        except Exception:
+            for e in self.engines:
+                e.lib.kill()
+                e.card_gone()
+            self.experts.close()
+            raise
+
+    def card_lost(self, i):
+        """Card i was lost while the caller held it: end its process and open it again in the background."""
+        e = self.engines[i]
+        with self.pool:
+            if i in self.down:
+                return
+            now = time.time()
+            self.losses = [(t, c) for t, c in self.losses if now - t < 3600] + [(now, i)]
+            n = sum(c == i for _, c in self.losses)
+            self.down[i] = now
+            self.pool.notify_all()
+        delay = self.REOPEN_DELAYS[min(n, len(self.REOPEN_DELAYS)) - 1]
+        print(f"card: device {e.device} was lost ({e.lib.lost}); the other cards serve on"
+              f"{f', opening it again in {delay:.0f} s (lost {n} times within the hour)' if delay else ', opening it again'}",
+              flush=True)
+        if self.metrics is not None:
+            self.metrics.inc("card_losses_total", device=device_label(e))
+        e.lib.kill()
+        e.card_gone()
+        threading.Thread(target=self.reopen_card, args=(i, delay), name=f"reopen-{e.device}", daemon=True).start()
+
+    def reopen_card(self, i, delay):
+        e = self.engines[i]
+        mark = self.down.get(i)
+        while True:
+            time.sleep(delay)
+            with self.residency:
+                # asleep: the next wake opens every card; another mark: that already happened
+                if self.asleep or self.closing or mark is None or self.down.get(i) != mark:
+                    return
+                self.active += 1  # no sleep while it opens
+            t0 = time.time()
+            try:
+                e.attach(e.lib.start(e.model, e.n_ctx, e.chunk_arg, e.kv_bits, self.experts))
+                with self.pool:
+                    self.down.pop(i, None)
+                    self.busy[i], self.used[i] = False, 0.0
+                    self.pool.notify_all()
+                print(f"card: device {e.device} is back ({time.time() - t0:.1f} s)", flush=True)
+                if self.metrics is not None:
+                    self.metrics.inc("card_reopens_total", device=device_label(e))
+                return
+            except Exception as ex:
+                e.lib.kill()
+                e.card_gone()
+                delay = max(30.0, min(600.0, 2 * delay))
+                print(f"card: device {e.device} could not be opened again ({ex}); next try in {delay:.0f} s", flush=True)
+            finally:
+                with self.residency:
+                    self.active -= 1
+
+    def sleep_watchdog(self, idle_s):
+        """A daemon thread closing the engines after idle_s seconds without chat completions."""
+        tick = max(0.5, min(5.0, idle_s / 2))
+
+        def run():
+            while True:
+                time.sleep(tick)
+                try:
+                    self.maybe_sleep(idle_s)
+                except Exception as e:  # never let the thread die: the server keeps serving awake
+                    print(f"sleep: failed ({e}); staying awake", flush=True)
+                    with self.residency:
+                        self.last_active = time.time()
+
+        t = threading.Thread(target=run, name="sleep-watchdog", daemon=True)
+        t.start()
+        return t
+
+    def open_session_cache(self, args, lib):
+        """--session-cache: the SessionCache the engines share (None when off or not possible here)."""
+        root = getattr(args, "session_cache", None)
+        if not root:
+            return None
+        if os.environ.get("ARCANGEL_TP", "") not in ("", "0", "1"):
+            print("cache: session cache: off with tensor parallel (ARCANGEL_TP)", flush=True)
+            return None
+        lay = self.engines[0].session_layout()
+        if lay is None:
+            print("cache: session cache: not available for this model (Qwen4 only for now)", flush=True)
+            return None
+        from session_cache import CacheNotWritable, SessionCache, file_sha256, model_identity
+        t0 = time.time()
+        identity = {"layout": lay[:7], "model": model_identity(args.model), "library": file_sha256(lib)}
+        # conversations saved by these builds of the library too: their engine computes the same (see docs/usage.md)
+        try:
+            cache = SessionCache(root, float(args.session_cache_gb) * 2**30, args.session_cache_min_tokens, identity,
+                                 metrics=self.metrics,
+                                 projector=model_identity(args.mmproj) if self.vision is not None else None)
+        except (CacheNotWritable, PermissionError) as e:
+            print(f"cache: session cache: OFF: {e}", flush=True)
+            if self.metrics is not None:
+                self.metrics.inc("session_cache_errors_total", op="save")
+            return None
+        for e in self.engines:
+            el = e.session_layout()
+            if el is not None and el[:7] == lay[:7]:
+                e.cache, e.layout, e.checkpoint_tokens = cache, el, int(args.session_checkpoint_tokens)
+            else:
+                print(f"cache: {e._card()}session cache: off for this card (another K/V layout)", flush=True)
+        print(f"cache: session cache ready in {time.time() - t0:.1f} s (saving conversations of "
+              f"{args.session_cache_min_tokens}+ tokens; a checkpoint every {args.session_checkpoint_tokens} new tokens)",
+              flush=True)
+        return cache
+
+    def save_all(self, why):
+        """Save every card's live conversation to the session cache (the caller holds every engine)."""
+        if getattr(self, "cache", None) is None:
+            return
+        for e in self.engines:
+            e.save_to_disk(why)
+
+    def shutdown(self, wait_s=45.0):
+        """SIGTERM: take every engine (letting the running requests finish, up to wait_s), save the live
+        conversations to the session cache, and exit. Requests arriving meanwhile get 503."""
+        self.closing = True
+        deadline = time.time() + wait_s
+        got = False
+        try:
+            if self.pool is not None:
+                with self.pool:
+                    while any(self.busy) and time.time() < deadline:
+                        self.pool.wait(0.5)
+                    if not any(self.busy):
+                        self.busy = [True] * len(self.engines)
+                        got = True
+            else:
+                got = self.lock.acquire(timeout=max(0.0, deadline - time.time()))
+            if got and not self.asleep:
+                self.save_all("shutting down")
+            elif not got:
+                print("shutdown: a request still running; conversations not saved", flush=True)
+        finally:
+            print("shutdown: exiting", flush=True)
+            os._exit(0)
 
     def exit_if_broken(self):
         """The engine declares itself permanently broken ("tensor parallel: a shard failed earlier; restart
@@ -1414,22 +2076,54 @@ class Server:
             mx.queue_leave(time.time() - arrived)
             yield
 
+    def disk_reuse(self, toks, cards):
+        """Prompt tokens a saved conversation (session cache) would bring back on each of these cards: {card: tokens}.
+        The cache is shared, but each card only loads what fits its context."""
+        out, t = {}, None
+        for i in cards:
+            c = getattr(self.engines[i], "cache", None)
+            if c is None or len(toks) <= c.min_tokens:
+                continue
+            if t is None:
+                t = disk_tokens(toks)
+            e = c.lookup(t, self.engines[i].n_ctx)
+            if e is not None:
+                out[i] = e.p
+        return out
+
     def acquire_card(self, toks, gone=None):
         """A free card for a prompt (waits while every card that fits it is busy): the one holding most of it (live or
         stashed, at least MIN_REUSE tokens), else an empty one, else the least recently used. The cards listed first
         go first on ties (list the main card first). None when the client left during the wait (gone()): no card is
-        taken, as the whole prompt would be read before generation notices."""
+        taken, as the whole prompt would be read before generation notices.
+
+        A conversation the session cache holds much more of than any free card (Engine.DISK_MIN_GAIN) loads from disk
+        on whichever card takes it, so it goes where it displaces least: an empty card, else one whose live
+        conversation this prompt simply continues, else the least recently used. Without this, a card holding another
+        conversation that only shares the start (an agent's system prompt and tools) would win on reuse and have its
+        conversation pushed out while the other card sat idle."""
         n = len(self.engines)
         fits = [i for i in range(n) if len(toks) < self.engines[i].n_ctx] or list(range(n))
+        disk = self.disk_reuse(toks, fits)  # outside the pool lock: lookups compare token arrays
         with self.pool:
-            while all(self.busy[i] for i in fits):
-                self.pool.wait(None if gone is None else self.GONE_POLL)
+            while all(self.busy[i] or i in self.down for i in fits):
+                if all(i in self.down and time.time() - self.down[i] > self.DOWN_WAIT for i in fits):
+                    raise RuntimeError("the card this prompt fits was lost and has not come back yet; try again later")
+                self.pool.wait(self.GONE_POLL if gone is not None or self.down else None)
                 if gone is not None and gone():
                     return None
-            free = [i for i in fits if not self.busy[i]]
+            free = [i for i in fits if not self.busy[i] and i not in self.down]
             reuse = {i: prompt_reuse(self.engines[i], toks) for i in free}
             best = max(free, key=lambda i: (reuse[i], -i))
-            if reuse[best] < self.MIN_REUSE:
+            from_disk = [i for i in free if disk.get(i, 0) >= reuse[best] + Engine.DISK_MIN_GAIN]
+            if from_disk:
+                e = self.engines
+                empty = [i for i in from_disk if not e[i].tokens and not getattr(e[i], "stash", None)]
+                # its live prompt is all inside this one (an older turn of the same conversation): nothing is lost
+                continued = [i for i in from_disk if getattr(e[i], "prompt_len", 0) and
+                             Engine.lcp(e[i].tokens[:e[i].prompt_len], toks) == e[i].prompt_len]
+                best = (empty or continued or [min(from_disk, key=lambda i: (self.used[i], i))])[0]
+            elif reuse[best] < self.MIN_REUSE:
                 empty = [i for i in free if not self.engines[i].tokens and not getattr(self.engines[i], "stash", None)]
                 best = empty[0] if empty else min(free, key=lambda i: (self.used[i], i))
             self.busy[best] = True
@@ -1492,24 +2186,40 @@ class Server:
                                           self.tok.token_to_id("<|vision_start|>"), self.tok.token_to_id("<|vision_end|>"))
         if self.pool is None:
             return self._generate(body, emit, gone, arrived, toks, thinking, layout)
+        sent = False
+
+        def out(kind, val):
+            nonlocal sent
+            sent = True
+            emit(kind, val)
+
         mx = self.metrics
-        if mx is not None:
-            mx.queue_enter()
-        try:
-            card = self.acquire_card(toks, gone)
-        finally:
+        waiting_since = arrived
+        while True:
             if mx is not None:
-                mx.queue_leave(time.time() - arrived)
-        if card is None:  # nothing ran: only the cancelled request is counted
-            if mx is not None:
-                mx.inc("requests_total", finish="cancelled")
-            return {"finish": "cancelled", "tool_calls": [], "timing": None}
-        self._tl.eng = self.engines[card]
-        try:
-            return self._generate(body, emit, gone, arrived, toks, thinking, layout)
-        finally:
-            self._tl.eng = None
-            self.release_card(card)
+                mx.queue_enter()
+            try:
+                card = self.acquire_card(toks, gone)
+            finally:
+                if mx is not None:
+                    mx.queue_leave(time.time() - waiting_since)
+            if card is None:  # nothing ran: only the cancelled request is counted
+                if mx is not None:
+                    mx.inc("requests_total", finish="cancelled")
+                return {"finish": "cancelled", "tool_calls": [], "timing": None}
+            e = self._tl.eng = self.engines[card]
+            try:
+                return self._generate(body, out, gone, arrived, toks, thinking, layout)
+            except CardLost:
+                if sent:  # the client has part of an answer: it cannot be taken back
+                    raise
+                print(f"card: device {e.device}: its request starts over (nothing was sent yet)", flush=True)
+                waiting_since = time.time()
+            finally:
+                self._tl.eng = None
+                if getattr(getattr(e, "lib", None), "lost", None):  # also when a save after the reply found out
+                    self.card_lost(card)
+                self.release_card(card)
 
     def _generate(self, body, emit, gone, arrived, toks, thinking, layout):
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
@@ -1529,6 +2239,15 @@ class Server:
             parser = OutputParser(self.tok, self.ids)
         t0 = time.time()
         processed = self.eng.load_prompt(toks) if layout is None else self.eng.load_prompt(toks, layout)
+        source = getattr(self.eng, "reuse_source", None)
+        if source and self.metrics is not None and len(toks) > processed:
+            dev = device_label(self.eng)
+            self.metrics.inc("prompt_reused_tokens_total", len(toks) - processed, source=source,
+                             **({} if dev is None else {"device": dev}))
+        reread = getattr(self.eng, "reread", 0)
+        if reread and self.metrics is not None:
+            dev = device_label(self.eng)
+            self.metrics.inc("prompt_reread_tokens_total", reread, **({} if dev is None else {"device": dev}))
         t1 = time.time()
         pos = len(toks)
         stop_id = self.ids[T_STOP]
@@ -1731,6 +2450,9 @@ class Server:
             st["last_at"] = int(t2)
         if self.metrics is not None:
             self.metrics.request_done(timing, finish, arrived, t_first, t2, device=device_label(self.eng))
+        checkpoint = getattr(self.eng, "checkpoint", None)
+        if checkpoint is not None:
+            checkpoint()
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
 
 
@@ -1753,12 +2475,25 @@ def make_handler(server, metrics_only=False):
                 {"version": server.version, "model": server.args.name})]
         out += [(g + "requests_running", "Chat completions generating now (at most one a card).", r, lb) for lb, _, r, _ in cards]
         out.append((g + "requests_waiting", "Chat completions waiting for an engine (for a free card with several).", mx.waiting, {}))
+        down = getattr(server, "down", None) or {}
+        out += [(g + "card_up", "1 while the card serves; 0 after it was lost, until it is opened again.", int(i not in down), lb)
+                for i, (lb, _, _, _) in enumerate(cards)]
         out += [(g + "context_size_tokens", "Each card's context length.", e.n_ctx, lb) for lb, e, _, _ in cards]
         out += [(g + "context_used_tokens", "Tokens of context each card holds (its last conversation).", len(e.tokens), lb)
                 for lb, e, _, _ in cards]
         out += [(g + "kv_cache_bits", "Each card's K/V cache precision.", b, lb) for lb, _, _, b in cards]
+        out += [(g + "stash_bytes", "Host RAM each card's stashed conversations take.",
+                 e.stash_bytes() if hasattr(e, "stash_bytes") else 0, lb) for lb, e, _, _ in cards]
+        out += [(g + "stash_budget_bytes", "Each card's RAM budget for stashed conversations (--stash-ram-gb).",
+                 getattr(e, "stash_budget", 0), lb) for lb, e, _, _ in cards]
         out += [(g + "stashed_conversations", "Conversations each card has stashed in host RAM for a later switch back.",
                  len(getattr(e, "stash", None) or []), lb) for lb, e, _, _ in cards]
+        out.append((g + "sleeping", "1 while the engines are closed after --sleep-idle-seconds idle (the next chat completion "
+                    "opens them again), else 0.", int(bool(getattr(server, "asleep", False))), {}))
+        cache = getattr(server, "cache", None)
+        if cache is not None:
+            out.append((g + "session_cache_bytes", "Bytes of conversations saved in the session cache.", cache.total_bytes(), {}))
+            out.append((g + "session_cache_entries", "Conversations saved in the session cache.", len(cache.entries), {}))
         out += [(g + "last_request_timestamp_seconds", "When the last chat completion finished (0: none yet).", mx.last_request_at or 0, {}),
                 ("process_start_time_seconds", "Start time of the process since the Unix epoch.", float(server.stats["started"]), {})]
         return out
@@ -1817,7 +2552,8 @@ def make_handler(server, metrics_only=False):
                 st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
                 st["gen_s"] = round(st["gen_s"], 3)
                 st.update(busy=server.n_busy() > 0, n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
-                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version)
+                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version,
+                          sleeping=bool(getattr(server, "asleep", False)))
                 if server.pool is not None:  # one entry a card
                     st["cards"] = [{"device": e.device, "busy": b, "n_ctx": e.n_ctx, "ctx_used": len(e.tokens), "kv_bits": kb}
                                    for e, b, kb in zip(server.engines, server.busy, server.args.kv_bits_list)]
@@ -1845,6 +2581,8 @@ def make_handler(server, metrics_only=False):
                     return self._json(400, {"error": {"message": "prompt must be a string"}})
                 ids = server.tok.encode(text, add_special_tokens=False).ids
                 return self._json(200, {"tokens": ids, "count": len(ids)})
+            if getattr(server, "closing", False):
+                return self._json(503, {"error": {"message": "the server is shutting down"}})
             try:
                 body, media = server.take_images(body)
             except ValueError as e:  # images.ImageError
@@ -1854,6 +2592,15 @@ def make_handler(server, metrics_only=False):
             created = int(time.time())
             stream = bool(body.get("stream"))
             arrived = time.time()
+            try:
+                with server.resident():  # wakes the engines first after a sleep
+                    self._chat(body, cid, created, stream, arrived, media)
+            except EngineAsleep as e:  # only resident() raises it, before anything was sent
+                print(f"wake: failed: {e}", flush=True)
+                mx.inc("requests_total", finish="error")
+                self._json(503, {"error": {"message": str(e), "type": "engine_asleep"}})
+
+        def _chat(self, body, cid, created, stream, arrived, media=None):
             res = None  # set once generate returns (it records its own metrics)
             with server.admit(mx, arrived):
                 if stream:
@@ -2046,8 +2793,26 @@ def main():
     ap.add_argument("--no-spec-dflash2", action="store_true", help="do not use the DFlash2 drafter (overrides --spec-dflash2)")
     ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
+    ap.add_argument("--sleep-idle-seconds", type=float,
+                    default=float(os.environ.get("ARCANGEL_SLEEP_IDLE_SECONDS", "0") or 0),
+                    help="close the engines after this many seconds without chat completions, giving the card's VRAM "
+                         "(and pinned host RAM) back; the next chat completion loads the model again first. "
+                         "0: never (default: ARCANGEL_SLEEP_IDLE_SECONDS)")
+    ap.add_argument("--session-cache", default=os.environ.get("ARCANGEL_SESSION_CACHE") or None,
+                    help="directory to save conversations' engine state in, so they continue without being read again "
+                         "after a restart, a sleep, or when more are in use than fit in RAM (Qwen4; off when unset; "
+                         "default: ARCANGEL_SESSION_CACHE). The files hold the conversations: keep it private")
+    ap.add_argument("--session-cache-gb", type=float, default=float(os.environ.get("ARCANGEL_SESSION_CACHE_GB", "50") or 50),
+                    help="disk budget of the session cache; least recently used conversations go first (default 50)")
+    ap.add_argument("--session-cache-min-tokens", type=int,
+                    default=int(os.environ.get("ARCANGEL_SESSION_CACHE_MIN_TOKENS", "20000") or 20000),
+                    help="save only conversations at least this long (default 20000)")
+    ap.add_argument("--session-checkpoint-tokens", type=int,
+                    default=int(os.environ.get("ARCANGEL_SESSION_CHECKPOINT_TOKENS", "16384") or 16384),
+                    help="also save the live conversation after it grows this much (a crash loses at most that); "
+                         "0: only when switching, sleeping or stopping (default 16384)")
     args = ap.parse_args()
-    exit_on_sigterm()
+    release_sigterm = exit_on_sigterm()
     parse_card_args(ap, args)
     server = Server(args)
     class Quiet(ThreadingHTTPServer):
@@ -2063,6 +2828,17 @@ def main():
         mhttpd = Quiet((mhost, args.metrics_port), make_handler(server, metrics_only=True))
         threading.Thread(target=mhttpd.serve_forever, name="metrics", daemon=True).start()
         print(f"metrics on http://{mhost}:{args.metrics_port}/metrics", flush=True)
+
+    def on_term(signum, frame):  # docker stop / systemctl stop: save the live conversations first (session cache)
+        print("shutdown: SIGTERM", flush=True)
+        threading.Thread(target=server.shutdown, name="shutdown", daemon=True).start()
+
+    if server.cache is not None:  # without it, SIGTERM goes on ending the server at once
+        signal.signal(signal.SIGTERM, on_term)
+        release_sigterm()
+    if args.sleep_idle_seconds > 0:
+        server.sleep_watchdog(args.sleep_idle_seconds)
+        print(f"sleep: the engines close after {args.sleep_idle_seconds:g} s without requests", flush=True)
     httpd.serve_forever()
 
 
