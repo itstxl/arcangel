@@ -151,8 +151,9 @@ def image_engine():
     e = _bare_engine()
     e.image_calls = []
 
-    def prefill_images(toks, start, layout):
-        e.read = e.read[:start] + list(toks[start:])
+    def prefill_images(toks, start, layout, end=None):
+        end = len(toks) if end is None else end
+        e.read = e.read[:start] + list(toks[start:end])
         e.logits[:] = _logits_after(e.read)
         e.image_calls.append((start, [i for i, _ in layout.after(start)]))
 
@@ -190,7 +191,7 @@ def test_a_failed_image_prompt_leaves_nothing_behind():
     e.load_prompt(ok, lay)
     good = e.prefill_images
 
-    def fail(toks, start, layout):
+    def fail(toks, start, layout, end=None):
         e.read = e.read[:start] + list(toks[start:start + 3])
         raise RuntimeError("encoder")
 
@@ -252,6 +253,34 @@ def test_what_the_engine_gets():
     assert got["rows"] == list(range(16)) and got["rope"] == lay.rope[1:].ravel().tolist() and got["next"] == lay.next
     e.prefill_images(toks, 5, lay)  # from inside the image: its remaining rows
     assert got["rows"] == list(range((5 - 3) * 4, 16)) and got["at"] == [0, 1]
+    e.prefill_images(toks, 0, lay, 6)  # up to a pause inside the image
+    assert got["ids"] == [1, 2, START, PAD, PAD, PAD]
+    assert got["rope"] == lay.rope[:6].ravel().tolist() and got["next"] == lay.rope[6, 0]
+    assert got["rows"] == list(range(12)) and got["at"] == [3, 4, 5]
+
+
+def test_a_conversation_with_images_goes_to_disk_when_the_library_can():
+    im = images.Image(np.asarray(solid("red")), 32)
+    t = srv.disk_tokens([5, im.id, 7])
+    assert t.dtype == np.int64 and t.tolist() == [5, im.id, 7]
+    e = srv.Engine.__new__(srv.Engine)
+    e.h, e.tokens, e.prompt_len, e.device = 1, [5, im.id, 7], 3, None
+    saved = []
+    e.cache = SimpleNamespace(min_tokens=1, metrics=None, save=lambda eng, toks, why, card: saved.append(toks.tolist()))
+    e.lib = SimpleNamespace()  # an older library: no ink_state_rope
+    e.save_to_disk("test")
+    assert saved == []
+    e.lib.ink_state_rope = None
+    e.save_to_disk("test")
+    assert saved == [[5, im.id, 7]]
+
+
+def test_a_saved_image_is_the_pad_token_to_the_engine():
+    e = srv.Engine.__new__(srv.Engine)
+    e.h, e.image_id, e.check, got = 1, PAD, lambda rc: rc, []
+    e.lib = SimpleNamespace(ink_state_load=lambda h, snap, t, n, src: got.append(t[:n]) or 0)
+    e.state_load(8, np.array([5, -(2**61), -(2**61), 7]), np.zeros(8, np.uint8))
+    assert got == [[5, PAD, PAD, 7]]
 
 
 def test_copy_drafts_stop_at_an_image():
@@ -323,3 +352,22 @@ def test_http_without_mmproj_the_request_goes_on_as_it_came(post):
     body = user(part("http://example.com/x.png"))
     assert post(body)[0] == 200
     assert post.server.seen == [(body, None)]
+
+
+def test_a_long_prompt_reads_its_images_piece_by_piece():
+    """Prompt pauses read a prompt in pieces (_read): each image token is read once, with its own row."""
+    e = srv.Engine.__new__(srv.Engine)
+    e.chunk, e.paused_prompts, e.lib, e.h = 64, [], SimpleNamespace(), 1
+    got = []
+    e.prefill = lambda t, pos: got.append(("text", pos, len(t)))
+    e.prefill_images = lambda t, pos, lay, end: got.append(("image", pos, end - pos))
+    im = images.Image(np.asarray(solid("red", (320, 320))), 32)
+    toks, lay = layout_of(im, before=200, after=300)
+    e._read(toks, 0, lambda: False, lay)
+    assert sum(n for _, _, n in got) == len(toks)
+    assert [p for _, p, _ in got] == [sum(n for _, _, n in got[:i]) for i in range(len(got))]
+    i = lay.spans[0][0]
+    for kind, pos, n in got:
+        assert (kind == "image") == (pos < i + im.n and pos + n > i)
+    assert {k for k, _, _ in got} == {"text", "image"}
+

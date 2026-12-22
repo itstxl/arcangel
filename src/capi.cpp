@@ -13,6 +13,7 @@
 #include "tp_engine.h"
 #include "vision.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -231,6 +232,14 @@ int ink_chunk(void * hp) {
     Handle * h = (Handle *) hp;
     if (h->mistral5) return h->mistral5->chunk();
     return h->q4 ? h->q4->batch_cap() : h->eng->prefill_chunk();
+}
+// a prompt read in several ink_prefill calls: on = 1 skips the work done once per prompt after each call (Qwen4: the
+// ~250 ms expert-cache refresh) until a call made with on = 0. Returns 1 when the engine has such work, else 0.
+int ink_defer_refresh(void * hp, int on) {
+    Handle * h = (Handle *) hp;
+    if (!h->q4) return 0;
+    h->q4->defer_refresh(on != 0);
+    return 1;
 }
 // 0: Inkling 2 Mini, 1: Qwen4, 2: Mistral 5 Nano
 int ink_arch(void * hp) {
@@ -772,6 +781,25 @@ int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * 
         auto * h = (Handle *) hp;
         if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
         h->q4->state_load(id, toks, n, src);
+        return 0;
+    });
+}
+// images: the rotary positions a state blob leaves out (Runner::state_rope). out holds 1 + 3 * pool ints (ink_kv_layout
+// out[4]); returns how many were written. Set them after ink_state_load.
+int ink_state_rope(void * hp, int id, int32_t * out) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        const auto r = h->q4->state_rope(id);
+        std::copy(r.begin(), r.end(), out);
+        return (int) r.size();
+    });
+}
+int ink_state_set_rope(void * hp, int id, const int32_t * r, int n) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_set_rope(id, std::vector<int32_t>(r, r + n));
         return 0;
     });
 }

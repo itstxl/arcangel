@@ -585,7 +585,6 @@ def test_metrics_endpoint_over_http():
     assert m['arcangel_http_requests_total{code="404",method="GET",path="other"}'] == 1
 
 
-
 def test_metrics_device_labels():
     """Several cards: every per-request family has one series a card from the start, and a request counts on its card."""
     m = srv.Metrics(devices=["1", "0"])
@@ -783,30 +782,49 @@ def test_metrics_integration_counts_error_before_dead_engine_exit(stream):
 # prompt-cache snapshots (Engine.load_prompt): no GPU/.so required, the ctypes calls are stubbed
 
 class _StashLib:
-    """The snapshot calls load_prompt makes: named snapshots and stashed conversations, by id, as the sequence the
-    stub engine held (restoring one puts that sequence back)."""
+    """The snapshot calls load_prompt makes, by id, as the sequence the stub engine held. Restoring a stash puts its K/V
+    rows back too; a plain snapshot holds the state alone, so the rows below it must still be that sequence's."""
 
     def __init__(self, eng):
         self.eng = eng
         self.seq = {srv.Engine.SNAP_ZERO: []}
+        self.full = set()  # the ids that hold their rows
+        self.rows = []  # the card's K/V rows, as tokens
+
+    def sync(self):
+        """The rows of what the engine read or generated since the last call."""
+        self.rows[:len(self.eng.read)] = self.eng.read
 
     def ink_save(self, h, snap, pos):
-        assert pos == len(self.eng.read)
+        self.sync()
+        if pos != len(self.eng.read):
+            return -1  # snapshots are taken at the end of the sequence
         self.seq[snap] = list(self.eng.read)
+        self.full.discard(snap)
         return 0
 
     def ink_restore(self, h, snap):
+        self.sync()
         if snap not in self.seq:
             return -1
-        self.eng.read = list(self.seq[snap])
-        return len(self.eng.read)
+        seq = self.seq[snap]
+        if snap in self.full:
+            self.rows[:len(seq)] = seq
+        assert self.rows[:len(seq)] == seq, "a state restored over another conversation's rows"
+        self.eng.read = list(seq)
+        return len(seq)
 
     def ink_stash(self, h, snap, sid):
-        self.seq[sid] = self.seq[snap]
+        self.sync()
+        seq = self.seq[snap]
+        assert snap in self.full or self.rows[:len(seq)] == seq, "stashed another conversation's rows"
+        self.seq[sid] = seq
+        self.full.add(sid)
         return 0
 
     def ink_drop(self, h, sid):
         self.seq.pop(sid, None)
+        self.full.discard(sid)
         return 0
 
 
@@ -829,10 +847,18 @@ def _bare_engine():
     e.logits = np.zeros(16, dtype=np.float32)
     e.read = []  # the engine's sequence, as prefill and restore leave it
     e.processed = []
-    e.check = lambda rc: rc
+    e.keep_replies = True  # as Qwen4
+
+    def check(rc):
+        assert rc >= 0
+        return rc
+
+    e.check = check
 
     def prefill(toks, start):
         assert toks, "a prefill of no tokens leaves the logits stale"
+        assert start == len(e.read), "read from somewhere else than where the state is"
+        e.lib.sync()
         e.read = e.read[:start] + list(toks)
         e.logits[:] = _logits_after(e.read)
         e.processed.append(len(toks))
@@ -974,6 +1000,291 @@ def test_sigterm_ends_the_server_at_once(loading):
         assert p.returncode == 0 and "shutdown: SIGTERM" in out  # 0, not killed by the signal's default action
     finally:
         p.kill()
+
+
+def _generate(e, n=5):
+    e.tokens = e.tokens + [42] * n
+    e.read = list(e.tokens)
+
+
+def test_a_prompt_changed_near_its_end_goes_on_from_an_older_stash():
+    # the live conversation shares more of the prompt, but its state is kept past the change and cannot be rewound
+    e = _bare_engine()
+    old = list(range(1000, 4000))
+    assert _load(e, old) == len(old)
+    assert _load(e, [5, 6, 7]) == 3  # stashes old
+    live = old + list(range(5000, 5500))
+    assert _load(e, live) == 500
+    _generate(e)
+    assert _load(e, live[:-10] + [9] * 20) == 510  # from old's stash, not all 3,510
+    assert e.reuse_source == "stash" and e.reread == 490
+
+
+def test_a_stash_that_cannot_be_resumed_is_not_brought_back():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    assert _load(e, a) == len(a)
+    assert _load(e, [5, 6, 7]) == 3  # stashes a
+    changed = a[:-10] + [9] * 20
+    assert _load(e, changed) == len(changed)
+    assert e.reuse_source is None and e.reread == len(a) - 10
+    assert [p for _, p in e.stash] == [a]  # still there for a itself
+    _generate(e)
+    assert _load(e, a + [1]) == 1
+
+
+def _held_ids(e):
+    """The snapshots the engine should hold: the prompt's, the empty one, each stash and the prompt state beside it."""
+    return {e.SNAP_PROMPT, e.SNAP_ZERO} | {sid for sid, _ in e.stash} | {p for p, _ in (e.stash_replies or {}).values()}
+
+
+def test_a_stash_keeps_the_reply_after_its_prompt():
+    # 2026-12-17: two agents took turns on a card; after replies of 9,236 and 7,565 tokens the next turn read them again
+    e = _bare_engine()
+    a, b = list(range(1000, 4000)), list(range(10000, 13000))
+    _load(e, a)
+    _generate(e, 900)
+    a = a + [42] * 900
+    assert _load(e, b) == len(b)  # stashes a with its reply
+    _generate(e, 700)
+    b = b + [42] * 700
+    for turn in range(4):
+        a = a + [turn] * 30
+        assert _load(e, a) == 30  # only what is new
+        assert e.reuse_source == "stash" and e.reread == 0
+        _generate(e, 300)
+        a = a + [42] * 300
+        b = b + [turn] * 20
+        assert _load(e, b) == 20
+        _generate(e, 300)
+        b = b + [42] * 300
+    assert set(e.lib.seq) == _held_ids(e)  # nothing left behind
+
+
+def test_a_reply_that_comes_back_changed_goes_on_from_the_prompt():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    _load(e, a)
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert _load(e, a + [42] * 600 + [9] * 50) == 650  # the state cannot be rewound into the reply
+    assert e.reuse_source == "stash" and e.reread == 600
+    _load(e, [5, 6, 7])
+    assert _load(e, a) == 0  # the same request once more: its prompt's end, with the logits there
+    assert _load(e, a + [42] * 900 + [1]) == 1  # and the reply is still there
+
+
+def test_the_same_prompt_answered_again_keeps_the_new_reply():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    _load(e, a)
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert _load(e, a) == 0
+    e.tokens = a + [43] * 500
+    e.read = list(e.tokens)
+    _load(e, [5, 6, 7])
+    assert len(e.stash) == 1
+    assert _load(e, a + [43] * 500 + [1]) == 1
+    assert set(e.lib.seq) == _held_ids(e)
+
+
+def test_a_reply_is_left_out_when_short_failed_or_not_supported():
+    a = list(range(1000, 4000))
+    for n, broken, keep in ((srv.Engine.REPLY_MIN - 1, False, True), (900, True, True), (900, False, False)):
+        e = _bare_engine()
+        e.keep_replies = keep
+        _load(e, a)
+        _generate(e, n)
+        if broken:  # a step that failed: the engine is not where the token list says
+            e.read = e.read + [1]
+        _load(e, [5, 6, 7])
+        assert not e.stash_replies
+        assert _load(e, a + [42] * n + [1]) == n + 1
+        assert e.reuse_source == "stash"
+
+
+def test_the_stash_budget_counts_replies_and_their_second_state():
+    e = _bare_engine()
+    e.metrics = srv.Metrics()
+    e.layout = [1, 2, 4, 4, 4, 500, 8]
+    _load(e, list(range(1000, 4000)))
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert e.stash_bytes() == 3900 + 500
+    e.stash_budget = 4399
+    e._trim_stash()
+    assert e.stash == [] and e.stash_bytes() == 0 and not e.stash_replies
+    assert set(e.lib.seq) == _held_ids(e)
+
+
+def test_a_card_is_chosen_by_the_reply_a_stash_keeps():
+    e = _bare_engine()
+    a = list(range(1000, 4000))
+    _load(e, a)
+    _generate(e, 900)
+    _load(e, [5, 6, 7])
+    assert srv.prompt_reuse(e, a + [42] * 900 + [1]) == 3900
+
+
+def test_outdated_stashes_go_before_other_conversations():
+    e = _bare_engine()
+    e.metrics = srv.Metrics()
+    idle = list(range(50000, 52000))
+    a, b = list(range(1000, 3000)), list(range(10000, 12000))
+    for p in (idle, a, b):
+        assert _load(e, p) == len(p)
+    for turn in range(6):  # two conversations take turns and grow; the idle one is the least recently used throughout
+        a, b = a + [turn] * 30, b + [turn] * 30
+        assert _load(e, a) == 30
+        assert _load(e, b) == 30
+    assert _load(e, idle + [1]) == 1
+    m = parse_metrics(e.metrics.render())
+    assert m['arcangel_stash_drops_total{reason="outdated"}'] > 0
+    assert m['arcangel_stash_drops_total{reason="count"}'] == 0
+
+
+def _disk_engine(tmp_path):
+    """_bare_engine with a real session cache; saving and loading its rows and state are stubbed."""
+    import session_cache as sc
+    e = _bare_engine()
+    e.layout = [1, 2, 4, 4, 4, 8, 8]
+    e.rows_read = lambda p0, p1, b0, b1: np.zeros((p1 - p0) * 4 + (b1 - b0) * 4, np.uint8)
+    e.rows_write = lambda p0, p1, b0, b1, buf: None
+    e.state_save = lambda: np.zeros(8, np.uint8)
+
+    def state_load(snap, toks, buf):
+        e.lib.seq[snap] = [int(t) for t in toks]
+        e.lib.full.add(snap)  # its rows were written just before
+
+    e.state_load = state_load
+    e.metrics = srv.Metrics()
+    e.cache = sc.SessionCache(tmp_path / "cache", 1 << 30, 5000, {"layout": e.layout}, metrics=e.metrics,
+                              log=lambda s: None)
+    return e
+
+
+def test_a_prompt_changed_near_its_end_goes_on_from_disk(tmp_path):
+    # 2026-12-16: a 160k conversation whose last tokens changed was read in full (~165 s) beside a saved copy 5k tokens
+    # shorter, because the live one shared more tokens, although its state could not be rewound
+    e = _disk_engine(tmp_path)
+    saved = list(range(1000, 11000))
+    assert _load(e, saved) == len(saved)
+    e.save_to_disk("checkpoint")
+    live = saved + list(range(20000, 20600))
+    assert _load(e, live) == 600
+    _generate(e)
+    changed = live[:-10] + [9] * 20
+    # stashing the live one must not move the saved state past the point to load
+    assert _load(e, changed) == len(changed) - len(saved)
+    assert e.reuse_source == "disk" and e.reread == 590
+    m = parse_metrics(e.metrics.render())
+    assert m["arcangel_session_cache_hits_total"] == 1
+    assert m['arcangel_session_cache_errors_total{op="load"}'] == 0
+    _generate(e)
+    assert _load(e, live) == 0  # and the one it replaced is still in RAM
+
+
+def _given_up_and_sent_again(e):
+    """2026-12-16 19:27: two conversations take turns beside an idle third; the client gives up on a request of one (its
+    prompt is read and stashed), and after a turn of the other sends it again with the last tokens changed. Returns the
+    tokens read then."""
+    a, b = list(range(1000, 11000)), list(range(20000, 30000))
+    for p in (list(range(40000, 50000)), a, b):
+        _load(e, p)
+    for turn in range(5):
+        a, b = a + [turn + 1] * 300, b + [turn + 1] * 300
+        for p in (a, b):
+            assert _load(e, p) == 300
+            _generate(e)
+    given_up = a + list(range(500, 800))
+    assert _load(e, given_up) == 300
+    assert _load(e, b + [9] * 300) == 300
+    return _load(e, given_up[:-20] + [7] * 100)
+
+
+def test_a_prompt_given_up_on_and_sent_again_is_not_read_in_full():
+    e = _bare_engine()
+    assert _given_up_and_sent_again(e) == 380  # from the copy before the one given up on
+    assert e.reuse_source == "stash"
+
+
+def test_a_prompt_given_up_on_and_sent_again_comes_from_disk_without_stashes(tmp_path):
+    e = _disk_engine(tmp_path)
+    e.stash_budget = 0
+    e.DISK_MIN_GAIN = 1
+    assert _given_up_and_sent_again(e) == 380
+    assert e.reuse_source == "disk"
+
+
+def _saved(e):
+    return sorted(x.p for x in e.cache.entries.values())
+
+
+def test_a_fork_for_one_reply_is_not_saved_again(tmp_path):
+    # 2026-12-16 20:21: a fork of a saved conversation, one long reply, then the original goes on
+    e = _disk_engine(tmp_path)
+    e.checkpoint_tokens = e.SPLIT_MIN = 2000
+    main = list(range(1000, 11000))
+    for p in (main, main + [1] * 2500):
+        _load(e, p)
+        e.checkpoint()
+    main = main + [1] * 2500
+    fork = main[:-3] + [7] * 700
+    _load(e, fork)
+    _generate(e, 400)
+    e.checkpoint()
+    assert _saved(e) == [len(main)]
+    main = main + [2] * 900
+    _load(e, main)  # switches away from the fork
+    _load(e, [5, 6, 7])
+    assert _saved(e) == [len(main)]  # the original's new part is added to its own files
+    assert _load(e, fork + [8]) == 1  # the fork is still in RAM
+    grown = fork + [8] * 1500
+    _load(e, grown)
+    e.checkpoint()
+    assert _saved(e) == sorted([len(main), len(grown)])  # a conversation of its own by now
+
+
+def test_a_fork_does_not_take_over_the_original_s_files(tmp_path):
+    # 2026-12-16 21:42: the original had grown since its last save, so the fork continued the saved copy too
+    e = _disk_engine(tmp_path)
+    e.checkpoint_tokens = e.SPLIT_MIN = 2000
+    saved = list(range(1000, 11000))
+    _load(e, saved)
+    e.checkpoint()
+    main = saved + [1] * 800
+    _load(e, main)
+    _generate(e)
+    _load(e, main[:-3] + [7] * 700)  # from disk
+    e.checkpoint()
+    main = main + [2] * 300
+    _load(e, main)  # back to the original, from RAM
+    assert _saved(e) == [len(saved)]
+    main = main + [3] * 2000
+    _load(e, main)
+    e.checkpoint()
+    assert _saved(e) == [len(main)]
+
+
+def test_a_fork_is_saved_before_a_sleep(tmp_path):
+    e = _disk_engine(tmp_path)
+    main = list(range(1000, 11000))
+    _load(e, main)
+    e.save_to_disk("checkpoint")
+    _load(e, main[:-3] + [7] * 20)
+    e.save_to_disk("going to sleep")  # its RAM copy is about to go, and it is the one in use
+    assert len(_saved(e)) == 2
+
+
+def test_a_full_read_of_a_held_prompt_counts_as_a_miss(tmp_path):
+    e = _disk_engine(tmp_path)
+    p = list(range(1000, 11000))
+    assert _load(e, p) == len(p)
+    changed = p[:-10] + [9] * 20
+    assert _load(e, changed) == len(changed)  # nothing saved, no stash: no state to go on from
+    assert e.reread == len(p) - 10
+    assert parse_metrics(e.metrics.render())["arcangel_session_cache_misses_total"] == 2
 
 
 # several cards in one process (--devices): one engine a card, requests side by side
@@ -1189,3 +1500,518 @@ def test_run_sh_passes_the_cards(tmp_path):
     env.update(ARCANGEL_CONFIG=str(conf), ONEAPI_ROOT=str(tmp_path))
     out = subprocess.run(["bash", str(tmp_path / "run.sh")], env=env, capture_output=True, text=True, check=True).stdout
     assert "--devices 1,0" in out and "--n-ctx 262144,98304" in out
+# --------------------------------------------------------------------------------------------------
+# --sleep-idle-seconds: the engines close when idle and open again on the next chat completion
+
+def make_sleepy(eng, fail_open=None, delay=0.0):
+    """Give a MockEngine Engine's sleep surface: release / open_handle / attach / free_mb, counting calls.
+    fail_open: a list; while it holds True, open_handle raises (another program took the card)."""
+    eng.h = "h0"
+    eng.counts = {"release": 0, "open": 0, "attach": 0}
+
+    def release():
+        eng.counts["release"] += 1
+        eng.h = None
+        eng.tokens, eng.stash, eng.prompt_len = [], None, 0
+
+    def open_handle():
+        eng.counts["open"] += 1
+        time.sleep(delay)
+        if fail_open and fail_open[0]:
+            raise RuntimeError("engine: out of device memory")
+        return f"h{eng.counts['open']}"
+
+    def attach(h):
+        eng.counts["attach"] += 1
+        eng.h = h
+
+    eng.release, eng.open_handle, eng.attach = release, open_handle, attach
+    eng.free_mb = lambda: None
+    return eng
+
+
+def make_sleepy_server(eng):
+    import threading
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(eng, tok)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=[1, 3, 10])
+    s.args.name, s.args.kv_bits = "test-model", 8
+    s.version, s.lock, s.stats_lock, s.metrics = "9.9.9", threading.Lock(), threading.Lock(), srv.Metrics()
+    s.residency = threading.Condition()
+    s.last_active = 100.0
+    s.model_info = {"id": "test-model", "object": "model"}
+    return s
+
+
+def test_sleep_after_idle_and_not_while_a_request_runs():
+    eng = make_sleepy(MockEngine(400, 512, lambda seq: 6))
+    s = make_sleepy_server(eng)
+    eng.tokens = [1, 2, 3]
+    assert not s.maybe_sleep(30, now=120.0)  # 20 s idle: too soon
+    with s.resident():  # a request running (or queued) holds the engines however long it takes
+        assert not s.maybe_sleep(30, now=1e9)
+    s.last_active = 100.0
+    assert s.maybe_sleep(30, now=131.0)
+    assert s.asleep and eng.counts["release"] == 1 and eng.h is None and eng.tokens == []
+    assert not s.maybe_sleep(30, now=1e9)  # already asleep: nothing more to close
+    assert eng.counts["release"] == 1
+    assert parse_metrics(s.metrics.render())["arcangel_sleeps_total"] == 1
+
+
+def test_wake_once_for_concurrent_requests():
+    import threading
+    eng = make_sleepy(MockEngine(400, 512, lambda seq: 6), delay=0.2)
+    s = make_sleepy_server(eng)
+    s.maybe_sleep(1, now=1e9)
+    seen = []
+
+    def req():
+        with s.resident():
+            seen.append(eng.h)
+
+    ts = [threading.Thread(target=req) for _ in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(5)
+    assert eng.counts["open"] == eng.counts["attach"] == 1
+    assert seen == ["h1"] * 3 and not s.asleep and s.active == 0
+    m = parse_metrics(s.metrics.render())
+    assert m["arcangel_wakes_total"] == 1 and m["arcangel_wake_seconds_count"] == 1
+
+
+def test_sleep_and_wake_over_http():
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    fail = [False]
+    eng = make_sleepy(MockEngine(400, 512, lambda seq: 6), fail_open=fail)
+    s = make_sleepy_server(eng)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    chat = lambda: urllib.request.urlopen(urllib.request.Request(
+        base + "/v1/chat/completions", data=json.dumps({"messages": [], "temperature": 0}).encode()), timeout=5)
+    try:
+        assert s.maybe_sleep(1, now=1e9)
+        last = s.last_active
+        # these do not wake the server, nor count as activity
+        assert urllib.request.urlopen(base + "/health").status == 200
+        assert json.load(urllib.request.urlopen(base + "/stats"))["sleeping"] is True
+        assert parse_metrics(urllib.request.urlopen(base + "/metrics").read().decode())["arcangel_sleeping"] == 1
+        assert urllib.request.urlopen(base + "/v1/models").status == 200
+        assert json.load(urllib.request.urlopen(urllib.request.Request(
+            base + "/tokenize", data=json.dumps({"prompt": "hi"}).encode())))["count"] == 3
+        assert eng.counts["open"] == 0 and s.asleep and s.last_active == last
+        # the card is taken meanwhile: 503, still asleep, and the next request tries again
+        fail[0] = True
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            chat()
+        with exc.value as r:
+            assert r.code == 503 and b"could not be loaded again" in r.read()
+        assert s.asleep and s.active == 0
+        fail[0] = False
+        assert chat().status == 200
+        assert not s.asleep and eng.counts["attach"] == 1
+        m = parse_metrics(urllib.request.urlopen(base + "/metrics").read().decode())
+    finally:
+        httpd.shutdown()
+    assert m["arcangel_sleeping"] == 0
+    assert m['arcangel_requests_total{finish="error"}'] == 1
+    assert m['arcangel_requests_total{finish="stop"}'] == 1
+
+
+def test_engine_release_and_reopen():
+    """Engine.release closes the handle (ink_close) and forgets the prompt cache; broken() is False while closed."""
+    closed = []
+    eng = srv.Engine.__new__(srv.Engine)
+    eng.lib = SimpleNamespace(ink_close=closed.append, ink_alive=lambda h: 0)
+    eng.has_alive = True
+    eng.h, eng.tokens, eng.stash, eng.prompt_len = "h0", [1, 2], [(10, [1, 2])], 2
+    assert eng.broken()
+    eng.release()
+    assert closed == ["h0"] and eng.h is None
+    assert (eng.tokens, eng.stash, eng.prompt_len, eng.prompt_logits) == ([], None, 0, None)
+    assert not eng.broken() and eng.free_mb() is None
+    eng.release()  # closing twice does nothing
+    assert closed == ["h0"]
+
+
+def test_cards_wake_together(monkeypatch):
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = (make_sleepy(MockEngine(400, 512, lambda seq: 6)) for _ in range(2))
+    s = make_pool_server([e0, e1], tok)
+    s.residency, s.last_active, s.lib_path = srv.threading.Condition(), 0.0, "lib.so"
+    reopened = []
+    monkeypatch.setattr(srv, "reopen_shared_engines", lambda lib, engines: reopened.append((lib, engines)) or
+                        [e.attach(f"s{i}") for i, e in enumerate(engines)])
+    assert s.maybe_sleep(1, now=10.0)
+    assert e0.h is None and e1.h is None
+    s.busy = [True, False]  # stale state must not survive a wake
+    with s.resident():
+        assert (e0.h, e1.h) == ("s0", "s1")
+        assert s.busy == [False, False]
+    assert reopened == [("lib.so", [e0, e1])]
+    assert e0.counts["open"] == 0  # the cards open together (ink_open_shared), never one by one
+
+
+# --------------------------------------------------------------------------------------------------
+# cache metrics: RAM stashes and where reused prompt tokens came from
+
+def make_stash_engine(device=None, budget=1 << 40):
+    """A real Engine's stash logic over a stub library (stash / drop / save succeed)."""
+    e = srv.Engine.__new__(srv.Engine)
+    e.lib = SimpleNamespace(ink_stash=lambda h, a, b: 0, ink_drop=lambda h, a: 0, ink_save=lambda h, a, b: 0)
+    e.h, e.device, e.cache = 1, device, None
+    e.stash, e.prompt_len, e.tokens = None, 0, []
+    e.stash_bpt, e.stash_budget = 100, budget
+    e.metrics = srv.Metrics(devices=[None if device is None else str(device)])
+    return e
+
+
+def test_metrics_cache_series_exist_from_the_start():
+    s = parse_metrics(srv.Metrics(devices=["1", "0"]).render())
+    for dev in ("0", "1"):
+        for src in ("live", "stash", "disk"):
+            assert s[f'arcangel_prompt_reused_tokens_total{{device="{dev}",source="{src}"}}'] == 0
+        assert s[f'arcangel_prompt_reread_tokens_total{{device="{dev}"}}'] == 0
+        assert s[f'arcangel_stashes_total{{device="{dev}"}}'] == 0
+        for why in ("budget", "count", "outdated"):
+            assert s[f'arcangel_stash_drops_total{{device="{dev}",reason="{why}"}}'] == 0
+        assert s[f'arcangel_stash_restore_seconds_count{{device="{dev}"}}'] == 0
+    assert s['arcangel_session_cache_errors_total{op="save"}'] == 0
+    assert s["arcangel_session_cache_misses_total"] == 0
+
+
+def test_metrics_stash_counts_and_drop_reasons():
+    n = srv.Engine.STASH_MAX
+    e = make_stash_engine(device=0, budget=100 * (2000 * n + 1000))  # room for n stashes of 2,000 tokens
+    for k in range(n + 1):
+        e.tokens = [k + 10] * 2000
+        e.prompt_len = 2000
+        e._stash_active()
+    m = parse_metrics(e.metrics.render())
+    assert m['arcangel_stashes_total{device="0"}'] == n + 1
+    # the last stash is over both the count and the budget; the count wins the reason
+    assert m['arcangel_stash_drops_total{device="0",reason="count"}'] == 1
+    assert len(e.stash) == n and e.stash_bytes() == 100 * 2000 * n
+    e.stash_budget = 100 * (2000 * (n - 1) + 1000)
+    e._trim_stash()
+    m = parse_metrics(e.metrics.render())
+    assert m['arcangel_stash_drops_total{device="0",reason="budget"}'] == 1
+
+
+def test_metrics_reused_tokens_by_source():
+    prompt = [1, 3, 10, 11, 12]
+    tok = StubTokenizer({}, make_specials())
+    eng = MockEngine(400, 512, lambda seq: 6)
+    s = make_server(eng, tok)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
+    s.metrics = srv.Metrics()
+
+    real = eng.load_prompt
+
+    def load(toks):  # report 3 of the 5 tokens as brought back from a RAM stash
+        real(toks)
+        eng.reuse_source = "stash"
+        eng.reread = 2
+        return 2
+    eng.load_prompt = load
+    s.generate({"messages": [], "temperature": 0.0}, lambda k, v: None)
+    m = parse_metrics(s.metrics.render())
+    assert m['arcangel_prompt_reused_tokens_total{source="stash"}'] == 3
+    assert m['arcangel_prompt_reread_tokens_total'] == 2
+    assert m['arcangel_prompt_reused_tokens_total{source="disk"}'] == 0
+
+
+def test_metrics_stash_gauges_over_http():
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    e = make_stash_engine(device=None, budget=4 * 2**30)
+    e.tokens, e.prompt_len = [7] * 3000, 3000
+    e._stash_active()
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(MockEngine(400, 512, lambda seq: 6), tok)
+    s.engines = [e]
+    e.n_ctx = 512
+    s.args.name, s.args.kv_bits = "test-model", 8
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), e.metrics
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s, metrics_only=True))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        m = parse_metrics(urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/metrics").read().decode())
+    finally:
+        httpd.shutdown()
+    assert m["arcangel_stash_bytes"] == 300000
+    assert m["arcangel_stash_budget_bytes"] == 4 * 2**30
+    assert m["arcangel_stashed_conversations"] == 1
+
+
+# --------------------------------------------------------------------------------------------------
+# several cards with the session cache: a resumed session goes where it displaces least
+
+class FakeDiskCache:
+    """lookup() answers with a saved conversation of `p` tokens when it is a prefix of the prompt and fits n_ctx."""
+
+    def __init__(self, saved, min_tokens=1000):
+        self.saved, self.min_tokens = list(saved), min_tokens
+
+    def lookup(self, toks, n_ctx):
+        p = len(self.saved)
+        if p < len(toks) and p < n_ctx and list(toks[:p]) == self.saved:
+            return SimpleNamespace(p=p)
+        return None
+
+
+def test_resumed_session_goes_to_the_idle_card_not_over_a_live_one():
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 100000, lambda seq: 6), MockEngine(400, 100000, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    system = list(range(10, 5010))                     # 5,000 tokens every session starts with
+    old = system + list(range(20000, 45000))           # the session to resume: 30,000 tokens, saved on disk
+    other = system + list(range(60000, 70000))         # card 0 holds another session with the same start
+    e0.tokens, e0.prompt_len = list(other), len(other)
+    cache = FakeDiskCache(old)
+    e0.cache = e1.cache = cache
+    prompt = old + [5, 6, 7]
+    # without the session cache card 0 wins on the shared start (5,000 tokens) and would be overwritten
+    e0.cache = e1.cache = None
+    assert s.acquire_card(prompt) == 0
+    s.release_card(0)
+    # with it: the empty card loads the session from disk; card 0 keeps its conversation
+    e0.cache = e1.cache = cache
+    assert s.acquire_card(prompt) == 1
+    s.release_card(1)
+
+
+def test_resumed_session_prefers_the_card_it_continues_then_the_least_recently_used():
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 100000, lambda seq: 6), MockEngine(400, 100000, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    old = list(range(10, 40010))                       # 40,000 tokens saved on disk
+    e0.tokens, e0.prompt_len = list(range(90000, 92000)), 2000   # an unrelated conversation
+    e1.tokens, e1.prompt_len = old[:3000], 3000                   # an older turn of this very session
+    e0.cache = e1.cache = FakeDiskCache(old)
+    assert s.acquire_card(old + [1]) == 1  # nothing to lose on card 1
+    s.release_card(1)
+    e1.tokens, e1.prompt_len = list(range(95000, 96000)), 1000   # now both hold other conversations
+    s.used = [5.0, 9.0]
+    assert s.acquire_card(old + [1]) == 0  # the least recently used
+    s.release_card(0)
+
+
+def test_resumed_session_only_on_a_card_whose_context_fits_it():
+    tok = StubTokenizer({}, make_specials())
+    small, big = MockEngine(400, 32768, lambda seq: 6), MockEngine(400, 262144, lambda seq: 6)
+    s = make_pool_server([small, big], tok)
+    old = list(range(10, 30010))                        # 30,000 tokens: fits both contexts
+    small.cache = big.cache = FakeDiskCache(old)
+    assert s.acquire_card(old + [1]) == 0              # both empty, both fit: the first listed
+    s.release_card(0)
+    longer = list(range(10, 40010))                     # 40,000 tokens: only the big card's context holds it
+    small.cache = big.cache = FakeDiskCache(longer)
+    assert s.acquire_card(longer + [1]) == 1
+    s.release_card(1)
+
+
+def test_disk_does_not_override_a_card_that_already_holds_the_prompt():
+    tok = StubTokenizer({}, make_specials())
+    e0, e1 = MockEngine(400, 100000, lambda seq: 6), MockEngine(400, 100000, lambda seq: 6)
+    s = make_pool_server([e0, e1], tok)
+    conv = list(range(10, 30010))
+    e1.tokens, e1.prompt_len = list(conv), len(conv)    # card 1 holds it live
+    e0.cache = e1.cache = FakeDiskCache(conv[:29000])   # disk has a little less: no gain
+    assert s.acquire_card(conv + [1, 2]) == 1
+    s.release_card(1)
+
+
+# --------------------------------------------------------------------------------------------------
+# long prompts pausing for waiting requests (Engine.load_prompt's pause, Server.load_prompt / hand_over)
+
+def _pausing_engine(chunk=256):
+    e = _bare_engine()
+    e.chunk = chunk
+    e.PAUSE_AFTER = 0.0
+    return e
+
+
+def test_a_long_prompt_pauses_between_chunks_and_resumes_from_its_stash():
+    e = _pausing_engine()
+    a, b = list(range(1, 4000)), list(range(10000, 10300))
+    with pytest.raises(srv.PromptPaused) as ex:
+        e.load_prompt(a, pause=lambda: True)
+    at = ex.value.at
+    assert srv.Engine.STASH_MIN <= at < len(a) and at % e.chunk == 0  # at a chunk boundary
+    assert ex.value.processed == at and sum(e.processed) == at
+    assert e.tokens == a[:at] and e.prompt_len == at
+    assert [p for _, p in e.stash] == [a[:at]]  # stashed at once: whatever runs next cannot lose it
+    e.processed.clear()
+    assert _load(e, b) == len(b)  # the waiting request runs
+    e.processed.clear()
+    assert e.load_prompt(a, pause=lambda: False) == len(a) - at  # only the rest is read
+    assert e.read == a and np.array_equal(e.logits, _logits_after(a))
+    assert sum(e.processed) == len(a) - at
+    e.resumed(a[:at])
+    assert e.paused_prompts == [] and all(p != a[:at] for _, p in e.stash)  # the partial copy is not kept
+
+
+def test_a_short_or_unwaited_prompt_reads_in_one_call():
+    e = _pausing_engine()
+    a = list(range(1, 4000))
+    e.load_prompt(list(range(1, 700)), pause=lambda: True)  # under three chunks: never sliced
+    assert e.processed == [699]
+    e.processed.clear()
+    e.load_prompt(a, pause=lambda: False)  # sliced, nobody waits: read through
+    assert sum(e.processed) == len(a) - 699 and len(e.processed) > 1
+    assert e.read == a and np.array_equal(e.logits, _logits_after(a))
+
+
+def test_a_paused_prompts_stash_is_dropped_last():
+    e = _pausing_engine()
+    a = list(range(1, 4000))
+    with pytest.raises(srv.PromptPaused) as ex:
+        e.load_prompt(a, pause=lambda: True)
+    at = ex.value.at
+    for k in range(srv.Engine.STASH_MAX + 2):  # more conversations than the stash holds
+        _load(e, list(range(20000 + 3000 * k, 21200 + 3000 * k)))
+        _generate(e)
+    assert any(p == a[:at] for _, p in e.stash)
+    e.processed.clear()
+    assert e.load_prompt(a) == len(a) - at
+
+
+def test_a_paused_prompt_is_not_saved_to_disk():
+    e = _pausing_engine()
+    saved = []
+    e.cache = SimpleNamespace(min_tokens=0, metrics=None, lookup=lambda t, n: None, committed=lambda t: True,
+                              shared=lambda t: 0, save=lambda eng, toks, why, card: saved.append(list(toks)))
+    a = list(range(1, 4000))
+    with pytest.raises(srv.PromptPaused) as ex:
+        e.load_prompt(a, pause=lambda: True)
+    _load(e, list(range(10000, 11500)))  # displaces the paused prompt from the card
+    assert a[:ex.value.at] not in saved
+    e.load_prompt(a)
+    e.resumed(a[:ex.value.at])
+    _load(e, list(range(30000, 31500)))  # the full prompt, displaced in turn, is saved as usual
+    assert a in saved
+
+
+def _pause_server(engines):
+    import threading
+    s = srv.Server.__new__(srv.Server)
+    s.args = SimpleNamespace(prompt_pause_seconds=0.001)
+    s.engines = list(engines)
+    s.lock = threading.Lock()
+    s.metrics = srv.Metrics()
+    return s
+
+
+def _slow(e, dt=0.01):
+    inner = e.prefill
+
+    def prefill(toks, start):
+        time.sleep(dt)
+        inner(toks, start)
+
+    e.prefill = prefill
+    return e
+
+
+def test_a_request_arriving_during_a_long_prompt_runs_before_it_ends():
+    import threading
+    e = _slow(_pausing_engine())
+    s = _pause_server([e])
+    a, b = list(range(1, 8000)), list(range(10000, 10300))
+    done, started = [], threading.Event()
+    got = {}
+
+    def run(name, toks):
+        with s.admit(s.metrics, time.time()):
+            if name == "a":
+                started.set()
+            got[name] = s.load_prompt(toks)
+            assert e.read == toks and np.array_equal(e.logits, _logits_after(toks))
+            done.append(name)
+
+    ta = threading.Thread(target=run, args=("a", a))
+    ta.start()
+    started.wait()
+    time.sleep(0.03)  # a is reading
+    tb = threading.Thread(target=run, args=("b", b))
+    tb.start()
+    ta.join(10)
+    tb.join(10)
+    assert done == ["b", "a"]
+    assert got["a"][0] == len(a) and got["a"][1] > 0  # read once in all, with the time b had the card left out
+    assert got["b"] == (len(b), 0.0)
+    assert e.paused_prompts == [] and all(len(p) == len(a) or p == b for _, p in e.stash)
+
+
+def test_a_paused_prompt_waits_for_its_own_card():
+    import threading
+    e0, e1 = _slow(_pausing_engine()), _pausing_engine()
+    for i, e in enumerate((e0, e1)):
+        e.device = i
+    s = _pause_server([e0, e1])
+    s.pool, s.busy, s.used = threading.Condition(), [False, True], [0.0, 0.0]  # card 1 busy throughout
+    a, b = list(range(1, 8000)), list(range(10000, 10300))
+    done, started = [], threading.Event()
+
+    def run(name, toks):
+        card = s.acquire_card(toks)
+        s._tl.eng = s.engines[card]
+        try:
+            if name == "a":
+                started.set()
+            s.load_prompt(toks)
+            done.append((name, card))
+        finally:
+            s._tl.eng = None
+            s.release_card(card)
+
+    ta = threading.Thread(target=run, args=("a", a))
+    ta.start()
+    started.wait()
+    time.sleep(0.03)
+    tb = threading.Thread(target=run, args=("b", b))
+    tb.start()
+    ta.join(10)
+    tb.join(10)
+    assert done == [("b", 0), ("a", 0)]
+    assert e0.read == a and np.array_equal(e0.logits, _logits_after(a))
+    assert s.fresh_waiting == 0
+
+
+def test_a_wait_is_logged_and_counted_by_what_it_waited_behind(capsys):
+    import threading
+    eng = MockEngine(400, 512, lambda seq: 6)
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(eng, tok, max_tokens=4)
+    s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=[1, 3, 10])
+    s.lock, s.stats_lock, s.metrics = threading.Lock(), threading.Lock(), srv.Metrics()
+    holding, release = threading.Event(), threading.Event()
+
+    def first():  # a request writing a reply holds the engine
+        with s.admit(s.metrics, time.time()):
+            eng.phase = "generate"
+            holding.set()
+            release.wait(10)
+
+    t = threading.Thread(target=first)
+    t.start()
+    holding.wait(10)
+    threading.Timer(1.2, release.set).start()
+    arrived = time.time()
+    with s.admit(s.metrics, arrived):
+        s.generate({"messages": [{"role": "user", "content": "hi"}]}, lambda k, v: None, arrived=arrived)
+    t.join(10)
+    out = capsys.readouterr().out
+    assert "waited 1." in out and "behind a reply" in out and "s on the card" in out
+    m = parse_metrics(s.metrics.render())
+    assert m['arcangel_queue_waits_total{behind="generate"}'] == 1
+    assert m['arcangel_card_seconds_count{waited="yes"}'] == 1

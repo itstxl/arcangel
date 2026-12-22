@@ -62,6 +62,10 @@ its first token's position) and the MTP block. Snapshots carry what is needed to
 The prompt cache compares token ids, and every image has the same pads, so the server uses a negative number made
 from the image's hash in their place: a different image in the same spot is read again.
 
+The session cache (`--session-cache`) keeps conversations with images as it does text: `meta.json` has each image's number and
+place, the position offset after the images and the positions of the last unfinished block, and the projector's name,
+size and hash. With another projector, or without `--mmproj`, those conversations stay on disk unused.
+
 ## Checks
 
 `tests/test_vision_cpu.cpp` (the encoder against a plain double-precision version) and `tests/test_images.py` (requests, layout,
