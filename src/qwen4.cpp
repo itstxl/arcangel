@@ -4215,7 +4215,27 @@ void Engine::state_load(int id, const int32_t * toks, int n, const void * src) {
         s += v->size();
     }
     sn.toks.assign(toks, toks + n);
+    if (rope_)  // as text: a token's rotary position is its cache position (a blob carries no image positions)
+        for (int t = n - n % h.idx_pool; t < n; ++t) sn.rope_tail.insert(sn.rope_tail.end(), 3, t);
     snaps_[id] = std::move(sn);
+}
+
+std::vector<int32_t> Engine::state_rope(int id) const {
+    auto it = snaps_.find(id);
+    if (it == snaps_.end()) throw std::runtime_error("qwen4: state_rope: no snapshot " + std::to_string(id));
+    if (!rope_) throw std::runtime_error("qwen4: images are not enabled");
+    std::vector<int32_t> r{it->second.rope_delta};
+    r.insert(r.end(), it->second.rope_tail.begin(), it->second.rope_tail.end());
+    return r;
+}
+
+void Engine::state_set_rope(int id, const std::vector<int32_t> & r) {
+    auto it = snaps_.find(id);
+    if (it == snaps_.end()) throw std::runtime_error("qwen4: state_set_rope: no snapshot " + std::to_string(id));
+    if (!rope_) throw std::runtime_error("qwen4: images are not enabled");
+    if (r.size() != 1 + 3 * (it->second.toks.size() % m_.hp.idx_pool)) throw std::runtime_error("qwen4: state_set_rope: positions of another length");
+    it->second.rope_delta = r[0];
+    it->second.rope_tail.assign(r.begin() + 1, r.end());
 }
 
 void Engine::stash(int src, int dst) {
