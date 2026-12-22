@@ -239,6 +239,12 @@ int ink_has_mtp(void * hp) {
     const auto * h = (Handle *) hp;
     return h->mistral5 ? h->mistral5->has_mtp() : h->q4 && h->q4->has_mtp();
 }
+// Qwen4: the path the hot-expert cache's misses take: 1 computed on the CPU, 0 read by the GPU over PCIe, 2 still
+// timing the two (auto mode), -1 none or unknown (Inkling, Mistral 5 Nano, no device-managed cache, tensor parallel)
+int ink_miss_path(void * hp) {
+    const auto * h = (Handle *) hp;
+    return h && h->q4 ? h->q4->miss_path() : -1;
+}
 // 1 while the engine can still serve; 0 once it has failed for good ("tensor parallel: a shard failed
 // earlier; restart the engine": every later call throws). Lets a server exit non-zero, so its supervisor restarts it.
 int ink_alive(void * hp) {
