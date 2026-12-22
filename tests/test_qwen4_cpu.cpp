@@ -8,11 +8,13 @@
 // the file's blocks decoded with the reference decoders (quant.h decode32). The reference rounds x and the SiLU
 // output to int8 per block of 32 (amax / 127) as the CPU does (and takes the Q4_K / Q5_K min terms against the float
 // sums, as the CPU does), so only the summation order differs and a wrong decode or a wrong plane offset shows
-// plainly (limit 1e-3 relative).
+// plainly (limit 1e-3 relative). Every check runs for each kernel instruction set the CPU has (AVX2, and AVX-512 VNNI
+// where present) and for the one Q4_CPU_ISA forces; each result line names its ISA.
 #include "gguf_file.h"
 #include "qwen4_cpu.h"
 #include "quant.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -132,10 +134,38 @@ int main(int argc, char ** argv) {
         if (layers.empty())
             for (int i = 0; i < n_layer; ++i) layers.push_back(i);
 
-        qwen4::CpuMoe cpu(4);
-        setenv("Q4_CPU_OLD", "1", 1);
-        qwen4::CpuMoe cpu_old(4);
-        unsetenv("Q4_CPU_OLD");
+        // the ISAs: each the CPU has (AVX2, AVX-VNNI, AVX-VNNI-INT8, AVX-512 VNNI) and the one Q4_CPU_ISA forces (on a CPU
+        // without it, CpuMoe takes the best ISA below it: said, and not tested twice); a two-row and a one-row
+        // (Q4_CPU_OLD) CpuMoe each
+        std::vector<std::string> isas;
+        for (int i = 0; i < CPU_ISA_COUNT; ++i)
+            if (cpu_has((CpuIsa) i)) isas.push_back(cpu_isa_key((CpuIsa) i));
+        const char * forced = getenv("Q4_CPU_ISA");
+        if (forced && *forced && std::find(isas.begin(), isas.end(), std::string(forced)) == isas.end()) isas.push_back(forced);
+        struct Isa {
+            std::string name;
+            std::unique_ptr<qwen4::CpuMoe> rows2, row1;
+            int failed = 0;
+        };
+        std::vector<Isa> runs;
+        for (const std::string & isa : isas) {
+            setenv("Q4_CPU_ISA", isa.c_str(), 1);
+            auto a = std::make_unique<qwen4::CpuMoe>(4);
+            setenv("Q4_CPU_OLD", "1", 1);
+            auto b = std::make_unique<qwen4::CpuMoe>(4);
+            unsetenv("Q4_CPU_OLD");
+            const std::string nm = a->isa();
+            if (isa != cpu_isa_key(a->isa_kind())) std::printf("Q4_CPU_ISA=%s runs [%s]\n", isa.c_str(), nm.c_str());
+            bool dup = false;
+            for (auto & r : runs) dup |= r.name == nm;
+            if (dup) continue;
+            runs.push_back({nm, std::move(a), std::move(b)});
+        }
+        if (forced) setenv("Q4_CPU_ISA", forced, 1);
+        else unsetenv("Q4_CPU_ISA");
+        std::printf("testing ISA:");
+        for (auto & r : runs) std::printf(" [%s]", r.name.c_str());
+        std::printf("\n");
 
         std::mt19937 rng(7);
         std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -177,7 +207,7 @@ int main(int argc, char ** argv) {
                 }
                 for (int r = 0; r < D; ++r) rd[j * D + r] = row_f32(*td, ex[j], r), md[j * D + r] = row_mins(*td, ex[j], r);
             }
-            double worst = 0;
+            std::vector<double> worst(runs.size(), 0.0);
             for (int T : {1, 4}) {
                 // w[j * T + t]: token t uses expert j (each token 4-8 experts of the NX; some shared)
                 std::vector<float> x((size_t) T * D), w((size_t) NX * T, 0.0f);
@@ -202,17 +232,25 @@ int main(int argc, char ** argv) {
                         for (int r = 0; r < D; ++r) ref[(size_t) t * D + r] += (float) (dot(rd[j * D + r], md[j * D + r], ar.data(), act.data(), FF) * w[j * T + t]);
                     }
                 }
-                for (qwen4::CpuMoe * m : {&cpu, &cpu_old}) {
-                    std::vector<float> y((size_t) T * D);
-                    m->run(L, NX, slot.data(), w.data(), T, T, x.data(), y.data());
-                    worst = std::max(worst, rel_err(y.data(), ref.data(), y.size()));
-                }
+                for (size_t i = 0; i < runs.size(); ++i)
+                    for (qwen4::CpuMoe * m : {runs[i].rows2.get(), runs[i].row1.get()}) {
+                        std::vector<float> y((size_t) T * D);
+                        m->run(L, NX, slot.data(), w.data(), T, T, x.data(), y.data());
+                        worst[i] = std::max(worst[i], rel_err(y.data(), ref.data(), y.size()));
+                    }
             }
             ++tested;
-            const bool ok = worst < 1e-3;
-            failed += !ok;
-            std::printf("%s layer %2d: gate-up %-7s down %-7s experts %3d..: rel err %.2e\n", ok ? "ok   " : "FAIL ", il, gn, dn, ex[0], worst);
+            bool all_ok = true;
+            for (size_t i = 0; i < runs.size(); ++i) {
+                const bool ok = worst[i] < 1e-3;
+                all_ok &= ok;
+                runs[i].failed += !ok;
+                std::printf("%s layer %2d [%s]: gate-up %-7s down %-7s experts %3d..: rel err %.2e\n", ok ? "ok   " : "FAIL ", il, runs[i].name.c_str(), gn,
+                            dn, ex[0], worst[i]);
+            }
+            failed += !all_ok;
         }
+        for (auto & r : runs) std::printf("[%s] %d layers, %d failed\n", r.name.c_str(), tested, r.failed);
         std::printf("%d layers, %d failed\n", tested, failed);
         return failed || !tested ? 1 : 0;
     } catch (const std::exception & e) {

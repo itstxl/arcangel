@@ -96,6 +96,28 @@ rate(arcangel_prompt_seconds_total[5m]) + rate(arcangel_generation_seconds_total
   `_Old` one does not work). It helps on Lunar Lake and is slower than copy drafting on discrete cards.
   With offloading, copy drafting and DFlash2 work too (DSpark does not).
 
+## CPU experts (offloading)
+
+With `ARCANGEL_OFFLOAD` (`INK_OFFLOAD`), the CPU computes the chosen experts of the offloaded layers (those missing
+from the VRAM cache) from system RAM, with int8 dot products. The log names the thread count and the instruction set:
+`offload: 12 layers' experts on the CPU (12 threads, AVX2), hot-expert cache ...`. Qwen4 does the same for its
+cache's misses (see [qwen4.md](qwen4.md#cpu-experts-the-hot-expert-caches-misses)).
+
+The kernels come in one build per instruction set, and the best the CPU has is used: AVX-512 VNNI (AMD Zen 4 / Zen 5,
+Intel Ice Lake and later Xeons; Inkling's kernels use it with 256-bit vectors), AVX-VNNI-INT8 (Intel Arrow Lake,
+Lunar Lake and later: signed x signed dot products, no sign trick), AVX-VNNI (Intel Alder Lake and later, Zen 5), and
+AVX2 elsewhere (a scalar fallback without AVX2 / FMA). `INK_CPU_ISA=avx2|avxvnni|avxvnniint8|avx512` (Inkling) and
+`Q4_CPU_ISA=...` (Qwen4) force one: in `arcangel.env` as `export INK_CPU_ISA=avx2`. An ISA the CPU lacks falls
+back to the best it has below that one, with a log line. `ARCANGEL_CPU_THREADS` sets the thread count (default: the
+physical cores).
+
+**Experimental: testers wanted.** The AVX-VNNI, AVX-VNNI-INT8 and AVX-512 kernels were checked under Intel SDE
+(emulated Alder Lake, Arrow Lake and Sapphire Rapids: every layer matches the AVX2 results), but their speed has not
+been measured on real hardware: the machine they were written on (Zen 2) has none of these. If your CPU has one, please open an issue with the log line above, the output of
+`build/test-cpu-experts MODEL.gguf` (it checks every layer with each ISA the CPU has; it opens the GPU for pinned
+memory only), and decode tok/s with `INK_CPU_ISA=avx2` against the default (same prompt and settings; your CPU, card
+and quant).
+
 ## Two cards (experimental)
 
 `ARCANGEL_TP=2` runs one model across two Xe2 cards (tensor parallel): each card holds half of every layer's
