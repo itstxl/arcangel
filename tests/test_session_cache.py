@@ -52,15 +52,26 @@ class MockEngine:
         self.loaded = (snap, np.asarray(toks).copy())
 
 
+    # images: Engine.state_rope / state_set_rope
+    rope = None
+
+    def state_rope(self):
+        return list(self.rope)
+
+    def state_set_rope(self, snap, rope):
+        assert self.loaded[0] == snap  # after the state
+        self.rope = rope
+
+
 def identity(**kw):
     d = {"layout": LAYOUT, "model": {"name": "m.gguf", "size": 1, "head_sha256": "x"}, "library": "lib"}
     d.update(kw)
     return d
 
 
-def make(tmp_path, budget=1 << 30, min_tokens=100, **kw):
+def make(tmp_path, budget=1 << 30, min_tokens=100, projector=None, **kw):
     logs = []
-    c = sc.SessionCache(tmp_path / "cache", budget, min_tokens, identity(**kw), log=logs.append)
+    c = sc.SessionCache(tmp_path / "cache", budget, min_tokens, identity(**kw), log=logs.append, projector=projector)
     c.CHUNK = 1000  # several segments a save
     return c, logs
 
@@ -308,3 +319,103 @@ def test_an_unwritable_folder_fails_at_start_with_the_fix(tmp_path, monkeypatch)
     finally:
         monkeypatch.undo()
         os.chmod(root, 0o700)
+
+
+# --- conversations with images
+
+RED, BLUE = -(2**61) - 5, -(2**61) - 6  # images' ids: 62 bits, close together
+PROJ = {"name": "mmproj.gguf", "size": 9, "head_sha256": "p"}
+
+
+def with_image(id_, n=400, at=150, size=64):
+    t = toks_of(n).astype(np.int64)
+    t[at:at + size] = id_
+    return t
+
+
+def saved_images(tmp_path, **kw):
+    """Text, then an image, then a second image right after another: one conversation of three saves."""
+    c, _ = make(tmp_path, projector=PROJ, **kw)
+    a, t = MockEngine(), with_image(RED)
+    t[300:310], t[310:320] = RED, BLUE
+    for n, rope in ((120, [0]), (250, [-56, 1, 2, 3, 4, 5, 6]), (399, [-70, 7, 7, 7, 8, 8, 8, 9, 9, 9])):
+        a.fill(t[:n] % 1000, 1)
+        a.rope = rope
+        assert c.save(a, t[:n]) > 0
+    return c, a, t
+
+
+def test_images_round_trip_across_a_restart(tmp_path):
+    c, a, t = saved_images(tmp_path)
+    prompt = np.append(t, [5, 6])
+    for cache in (c, make(tmp_path, projector=PROJ)[0]):
+        assert len(cache.entries) == 1
+        e = cache.lookup(prompt, 1 << 16)
+        assert e.p == 399 and np.array_equal(e.tokens, t[:399])
+        b = MockEngine()
+        cache.load(e, b, 8)
+        assert b.rope == [-70, 7, 7, 7, 8, 8, 8, 9, 9, 9] and np.array_equal(b.loaded[1], t[:399])
+        assert np.array_equal(b.rows[:399], a.rows[:399])
+        # the save before it, with its own positions
+        changed = np.append(t[:290], [1, 2, 3])
+        e = cache.lookup(changed, 1 << 16)
+        assert e.p == 250
+        b = MockEngine()
+        cache.load(e, b, 8)
+        assert b.rope == [-56, 1, 2, 3, 4, 5, 6]
+
+
+def test_another_image_in_the_same_place_is_not_the_saved_one(tmp_path):
+    saved_images(tmp_path)
+    c, _ = make(tmp_path, projector=PROJ)
+    other = np.where(np.append(t := with_image(BLUE), [5]) == RED, BLUE, np.append(t, [5]))
+    assert c.lookup(other, 1 << 16) is None and c.committed(other) == 0 and c.shared(other) == 150
+    pad = np.where(other < 0, sc.IMAGE, other)
+    assert c.lookup(pad, 1 << 16) is None  # what tokens.bin holds is no image's id
+
+
+def test_images_are_used_only_with_the_projector_that_read_them(tmp_path):
+    _, _, t = saved_images(tmp_path)
+    prompt = np.append(t, [5])
+    for projector in (None, dict(PROJ, head_sha256="q")):
+        c, _ = make(tmp_path, projector=projector)
+        assert len(c.entries) == 1  # kept, for when that projector is back
+        assert c.lookup(prompt, 1 << 16) is None and c.committed(prompt) == 0 and c.shared(prompt) == 0
+    assert make(tmp_path, projector=PROJ)[0].lookup(prompt, 1 << 16).p == 399
+
+
+def test_text_files_are_the_same_with_a_projector(tmp_path):
+    """Conversations saved before images were kept stay valid, and text ones are written as before."""
+    c, _ = make(tmp_path)
+    a, t = MockEngine(), toks_of(500)
+    a.fill(t, 1)
+    c.save(a, t)
+    e = next(iter(c.entries.values()))
+    meta = json.loads((e.dir / "meta.json").read_text())
+    assert not {"images", "rope", "prev_rope", "projector"} & set(meta)
+    assert (e.dir / "tokens.bin").read_bytes() == t.tobytes()
+    c2, _ = make(tmp_path, projector=PROJ)
+    e = c2.lookup(np.append(t, [5]), 1 << 16)
+    b = MockEngine()
+    c2.load(e, b, 8)
+    assert e.p == 500 and b.rope is None
+    t2 = np.append(t, [BLUE] * 9 + [4])  # an image joins the text conversation
+    a.fill(t2 % 1000, 1)
+    a.rope = [-6, 1, 1, 1, 2, 2, 2]
+    c2.save(a, t2)
+    c3, _ = make(tmp_path, projector=PROJ)
+    assert c3.lookup(np.append(t2, [5]), 1 << 16).rope == a.rope
+    b = c3.lookup(np.append(t, [5]), 1 << 16)
+    assert b.p == 500 and b.rope is None and b.projector is None  # the text save before it, usable without images
+    assert make(tmp_path)[0].lookup(np.append(t, [5]), 1 << 16).p == 500
+
+
+@pytest.mark.parametrize("break_", [lambda m: m.pop("images"), lambda m: m.pop("rope"), lambda m: m["images"][0].__setitem__(0, 3),
+                                    lambda m: m["images"][0].__setitem__(1, 10**6)])
+def test_damaged_image_records_are_dropped(tmp_path, break_):
+    c, _, _ = saved_images(tmp_path)
+    f = next(iter(c.entries.values())).dir / "meta.json"
+    m = json.loads(f.read_text())
+    break_(m)
+    f.write_text(json.dumps(m))
+    assert not make(tmp_path, projector=PROJ)[0].entries

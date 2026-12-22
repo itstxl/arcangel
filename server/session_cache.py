@@ -3,15 +3,17 @@ comes back in about a second after a restart, a sleep, or when more conversation
 
 One directory per conversation under the cache root (named by a 32-hex uuid; nothing else there is touched):
   meta.json       the committed state: identity, p (tokens), segments of rows.bin, the state file; replaced atomically
-  tokens.bin      int32 tokens [0, p), appended
+  tokens.bin      int32 tokens [0, p), appended; an image's tokens are IMAGE there, and meta.json has the image's id
   rows.bin        K/V rows and pooled indexer blocks, appended in segments [p0, p1) x [b0, b1) (engine blob layout)
   state-<p>.bin   the recurrent state at p, and the one of the commit before it (rows and tokens below that p are the
                   same files): when the last tokens of a prompt change, the conversation goes on from there
+With images, meta.json also has: images ([first token, tokens, id]), rope and prev_rope (the rotary positions that go with
+the state files, Engine.state_rope) and projector (the image encoder's identity: its rows are in the K/V).
 A save appends only what the conversation gained since its last save (rows never change once written), writes the
 new state file, then meta.json last: a crash leaves the previous commit, and the next scan cuts what is beyond it.
 
 The engine side (Engine in inkling_server.py) provides: layout (ink_kv_layout), rows_read / rows_write, state_save /
-state_load. Thread-safe: one lock for the index and the files (several cards share one cache).
+state_load, and with images state_rope / state_set_rope. Thread-safe: one lock for the index and the files (several cards share one cache).
 """
 import hashlib
 import json
@@ -26,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 FILE_FORMAT = 1  # this module's files (meta.json keys, file names); the engine's blobs have their own (layout[0])
+IMAGE = -2**31  # in tokens.bin: a token of an image
 _ID = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -55,13 +58,41 @@ class CacheNotWritable(OSError):
     """The cache folder cannot be written by this process."""
 
 
-class Entry:
-    __slots__ = ("id", "dir", "tokens", "p", "segments", "state_file", "nbytes", "last_used", "created", "prev")
+def image_runs(toks):
+    """The images in toks (int64, an image's tokens all its negative id): [[first token, tokens, id], ...]."""
+    at = np.flatnonzero(toks < 0)
+    if not len(at):
+        return []
+    cut = np.flatnonzero((np.diff(at) != 1) | (np.diff(toks[at]) != 0)) + 1
+    return [[int(r[0]), len(r), int(toks[r[0]])] for r in np.split(at, cut)]
 
-    def __init__(self, id_, dir_, tokens, p, segments, state_file, nbytes, last_used, created, prev=None):
+
+def _with_images(toks, runs):
+    """tokens.bin's tokens as the server has them: int64, the images' ids in place."""
+    toks = toks.astype(np.int64)
+    for i, n, id_ in runs:
+        if not (0 <= i and 0 < n and i + n <= len(toks) and id_ < 0 and (toks[i:i + n] == IMAGE).all()):
+            raise ValueError("images that do not match the tokens")
+        toks[i:i + n] = id_
+    if (toks == IMAGE).any():
+        raise ValueError("an image without its id")
+    return toks
+
+
+def _rope(r):
+    return None if r is None else [int(v) for v in r]
+
+
+class Entry:
+    __slots__ = ("id", "dir", "tokens", "p", "segments", "state_file", "nbytes", "last_used", "created", "prev",
+                 "rope", "prev_rope", "projector")
+
+    def __init__(self, id_, dir_, tokens, p, segments, state_file, nbytes, last_used, created, prev=None, rope=None,
+                 prev_rope=None, projector=None):
         self.id, self.dir, self.tokens, self.p = id_, dir_, tokens, p
         self.segments, self.state_file, self.nbytes = segments, state_file, nbytes
         self.last_used, self.created = last_used, created
+        self.rope, self.prev_rope, self.projector = rope, prev_rope, projector  # with images; None for text
         self.prev = prev  # (p, state file) of the commit before this one, or None
 
     def before(self):
@@ -71,7 +102,8 @@ class Entry:
         p, sf = self.prev
         segs = [s for s in self.segments if s[1] <= p]  # a save's segments start where the one before it ended
         nbytes = self.nbytes - 4 * (self.p - p) - sum(s[5] for s in self.segments[len(segs):])
-        return Entry(self.id, self.dir, self.tokens[:p], p, segs, sf, nbytes, self.last_used, self.created)
+        return Entry(self.id, self.dir, self.tokens[:p], p, segs, sf, nbytes, self.last_used, self.created, rope=self.prev_rope,
+                     projector=self.projector if (self.tokens[:p] < 0).any() else None)
 
 
 def _fsync_dir(d):
@@ -116,13 +148,16 @@ def _age(seconds):
 class SessionCache:
     CHUNK = 8192  # tokens a rows segment: bounds the host buffer a save needs
 
-    def __init__(self, root, budget_bytes, min_tokens, identity, metrics=None, log=None):
+    def __init__(self, root, budget_bytes, min_tokens, identity, metrics=None, log=None, projector=None):
         """identity: everything a saved conversation must match to be used (the engine's layout without n_ctx,
-        model_identity, the engine library's sha256), JSON types only. Entries that do not match are deleted."""
+        model_identity, the engine library's sha256), JSON types only. Entries that do not match are deleted.
+        projector: model_identity of the image projector; conversations with images are used only with the one they were
+        read with."""
         self.root = Path(root)
         self.budget = int(budget_bytes)
         self.min_tokens = int(min_tokens)
         self.identity = json.loads(json.dumps(identity))  # as it reads back from meta.json
+        self.projector = json.loads(json.dumps(projector))
         self.pool = int(identity["layout"][4])
         self.state_bytes = int(identity["layout"][5])
         self.metrics = metrics
@@ -176,15 +211,22 @@ class SessionCache:
                     f = d / prev[1]
                     if not (0 < prev[0] < p and f.is_file() and f.stat().st_size == self.state_bytes):
                         prev = None  # the last commit is whole without it
+                runs = meta.get("images") or []
+                toks = _with_images(np.fromfile(d / "tokens.bin", dtype=np.int32, count=p), runs)
+                rope, prev_rope = _rope(meta.get("rope")), _rope(meta.get("prev_rope"))
+                if runs and rope is None:
+                    raise ValueError("images without their positions")
+                if prev is not None and prev_rope is None and (toks[:prev[0]] < 0).any():
+                    prev = None
                 _truncate(d / "tokens.bin", 4 * p)  # anything past the commit is a save that never finished
                 _truncate(d / "rows.bin", rows_len)
                 for f in d.iterdir():
                     if f.name not in ("meta.json", "tokens.bin", "rows.bin", sf, prev and prev[1]):
                         f.unlink()
-                toks = np.fromfile(d / "tokens.bin", dtype=np.int32, count=p)
                 self.entries[d.name] = Entry(d.name, d, toks, p, segs, sf,
                                              rows_len + 4 * p + self.state_bytes * (1 if prev is None else 2),
-                                             float(meta.get("last_used", 0)), float(meta.get("created", 0)), prev)
+                                             float(meta.get("last_used", 0)), float(meta.get("created", 0)), prev,
+                                             rope, prev_rope, meta.get("projector"))
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
                 dropped.append(f"{d.name[:8]} ({e})")
                 shutil.rmtree(d, ignore_errors=True)
@@ -197,12 +239,16 @@ class SessionCache:
         with self.lock:
             return sum(e.nbytes for e in self.entries.values())
 
+    def _usable(self, e):
+        return e.projector is None or e.projector == self.projector
+
     def lookup(self, toks, n_ctx):
         """The saved conversation to continue `toks` from: the longest whose tokens are all a prefix of toks (and
         shorter than it, so something is left to read), within n_ctx; as its last commit or the one before left it
-        (Entry.before). toks: int32 array."""
+        (Entry.before). toks: int64 array (an image's tokens: its negative id)."""
         with self.lock:
-            points = [e for x in self.entries.values() for e in (x, x.before()) if e is not None]
+            points = [e for x in self.entries.values() for e in (x, x.before())
+                      if e is not None and self._usable(e)]
             for e in sorted(points, key=lambda e: -e.p):
                 if e.p < len(toks) and e.p < n_ctx and np.array_equal(e.tokens, toks[:e.p]):
                     return e
@@ -219,7 +265,7 @@ class SessionCache:
         with self.lock:
             for e in self.entries.values():
                 n = min(e.p, len(toks))
-                if n > best:
+                if n > best and self._usable(e):
                     d = np.flatnonzero(e.tokens[:n] != toks[:n])
                     best = max(best, int(d[0]) if len(d) else n)
         return best
@@ -227,7 +273,7 @@ class SessionCache:
     def _base(self, toks):
         with self.lock:
             for e in sorted(self.entries.values(), key=lambda e: -e.p):
-                if e.p <= len(toks) and np.array_equal(e.tokens, toks[:e.p]):
+                if e.p <= len(toks) and self._usable(e) and np.array_equal(e.tokens, toks[:e.p]):
                     return e
             return None
 
@@ -235,9 +281,10 @@ class SessionCache:
     # save / load
 
     def save(self, eng, toks, why="", card=""):
-        """Save a live conversation: toks (int32) are its prompt tokens, eng holds their K/V rows below len(toks)
+        """Save a live conversation: toks (int64) are its prompt tokens, eng holds their K/V rows below len(toks)
         and their recurrent state in its prompt snapshot. Appends to the entry it continues, else makes a new one.
         Returns the bytes written (0: nothing new or too short)."""
+        toks = np.asarray(toks, dtype=np.int64)
         plen = len(toks)
         if plen < self.min_tokens:
             return 0
@@ -272,18 +319,24 @@ class SessionCache:
                     f.flush()
                     os.fsync(f.fileno())
                 with open(d / "tokens.bin", "ab") as f:
-                    f.write(np.ascontiguousarray(toks[p0:plen], dtype=np.int32).tobytes())
+                    f.write(np.where(toks[p0:plen] < 0, IMAGE, toks[p0:plen]).astype(np.int32).tobytes())
                     f.flush()
                     os.fsync(f.fileno())
                 state = eng.state_save()
                 if state.nbytes != self.state_bytes:
                     raise ValueError(f"engine state of {state.nbytes} bytes, expected {self.state_bytes}")
+                runs = image_runs(toks)
+                rope = _rope(eng.state_rope()) if runs else None
+                prev_rope = None if new else base.rope
+                projector = self.projector if runs else None
                 sf = f"state-{plen}.bin"
                 _write_atomic(d / sf, memoryview(state))
                 written += self.state_bytes + 4 * (plen - p0)
                 now = time.time()
                 meta = {"file_format": FILE_FORMAT, "identity": self.identity, "p": plen, "segments": segs,
                         "state_file": sf, "prev": prev, "created": created, "last_used": now}
+                if runs:
+                    meta.update(images=runs, rope=rope, prev_rope=prev_rope, projector=projector)
                 _write_atomic(d / "meta.json", json.dumps(meta).encode())
                 _fsync_dir(d)
                 for path in (d / "rows.bin", d / "tokens.bin"):
@@ -301,8 +354,9 @@ class SessionCache:
                 raise
             if not new and base.prev is not None:
                 (d / base.prev[1]).unlink(missing_ok=True)
-            self.entries[id_] = Entry(id_, d, np.ascontiguousarray(toks, dtype=np.int32).copy(), plen, segs, sf,
-                                      off + 4 * plen + self.state_bytes * (1 if new else 2), now, created, prev)
+            self.entries[id_] = Entry(id_, d, toks.copy(), plen, segs, sf,
+                                      off + 4 * plen + self.state_bytes * (1 if new else 2), now, created, prev,
+                                      rope, prev_rope, projector)
             dt = time.time() - t0
             what = f"+{plen - p0} tokens, now {plen}" if not new else f"{plen} tokens, new"
             self.log(f"cache: {card}saved a conversation to disk ({what}; {written / 2**20:.0f} MB, {dt:.2f} s"
@@ -329,6 +383,8 @@ class SessionCache:
             if state.nbytes != self.state_bytes:
                 raise ValueError("state file of the wrong size")
             eng.state_load(snap_id, e.tokens, state)
+            if e.rope is not None:
+                eng.state_set_rope(snap_id, e.rope)
             dt = time.time() - t0
             e.last_used = time.time()
             if e.id in self.entries:

@@ -151,6 +151,10 @@ public:
         throw std::runtime_error("qwen4: no session cache here");
     }
     virtual void state_save(int id, void * dst) { (void) id, (void) dst; throw std::runtime_error("qwen4: no session cache here"); }
+    // what a state blob leaves out of a conversation with images: {rope_delta, the (t, h, w) rotary positions of the
+    // incomplete last block's tokens}; state_set_rope puts it into the snapshot state_load made
+    virtual std::vector<int32_t> state_rope(int) const { throw std::runtime_error("qwen4: no session cache here"); }
+    virtual void state_set_rope(int, const std::vector<int32_t> &) { throw std::runtime_error("qwen4: no session cache here"); }
     virtual void state_load(int id, const int32_t * toks, int n, const void * src) {
         (void) id, (void) toks, (void) n, (void) src;
         throw std::runtime_error("qwen4: no session cache here");
@@ -231,6 +235,8 @@ public:
     void rows_write(int p0, int p1, int b0, int b1, const void * src) override;
     void state_save(int id, void * dst) override;
     void state_load(int id, const int32_t * toks, int n, const void * src) override;
+    std::vector<int32_t> state_rope(int id) const override;
+    void state_set_rope(int id, const std::vector<int32_t> & r) override;
     int restore_pos_probe() const override { return (int) toks_.size(); }  // the tokens the engine has processed
 
     // debugging: called with (name-layer, device pointer, floats) at each reference tensor (after a wait)

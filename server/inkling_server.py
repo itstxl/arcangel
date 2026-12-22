@@ -65,6 +65,11 @@ T_STOP = "<|content_model_end_sampling|>"
 # --------------------------------------------------------------------------------------------------
 # engine
 
+def disk_tokens(toks):
+    """Tokens as the session cache compares them: int64, as an image's ids are large (negative, server/images.py)."""
+    return np.asarray(toks, dtype=np.int64)
+
+
 class Engine:
     SNAP_PROMPT, SNAP_ZERO = 0, 9
 
@@ -117,6 +122,9 @@ class Engine:
             L.ink_rows_write.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp]
             L.ink_state_save.argtypes = [vp, ctypes.c_int, vp]
             L.ink_state_load.argtypes = [vp, ctypes.c_int, i32p, ctypes.c_int, vp]
+            if hasattr(L, "ink_state_rope"):  # conversations with images
+                L.ink_state_rope.argtypes = [vp, ctypes.c_int, i32p]
+                L.ink_state_set_rope.argtypes = [vp, ctypes.c_int, i32p, ctypes.c_int]
         self.metrics = None  # the server's Metrics (stash counters), set by the Server
         self.reuse_source = None  # where the last prompt's reused tokens came from: live, stash or disk
         self.cache = None  # a SessionCache, set by the Server when the session cache is on
@@ -302,9 +310,20 @@ class Engine:
         return buf
 
     def state_load(self, snap_id, toks, buf):
+        toks = np.asarray(toks, dtype=np.int64)
+        if (toks < 0).any():
+            toks = np.where(toks < 0, self.image_id, toks)  # the model has one id for every image
         t = np.ascontiguousarray(toks, dtype=np.int32)
         self.check(self.lib.ink_state_load(self.h, snap_id, t.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(t),
                                            ctypes.c_void_p(buf.ctypes.data)))
+
+    def state_rope(self):
+        """The rotary positions that belong to state_save's blob when the conversation has images, as a list."""
+        out = (ctypes.c_int32 * (1 + 3 * self.layout[4]))()
+        return out[:self.check(self.lib.ink_state_rope(self.h, self.SNAP_PROMPT, out))]
+
+    def state_set_rope(self, snap_id, rope):
+        self.check(self.lib.ink_state_set_rope(self.h, snap_id, (ctypes.c_int32 * len(rope))(*rope), len(rope)))
 
     def save_to_disk(self, why, split_min=0, restoring=None):
         """Save the live conversation (its prompt, up to the prompt snapshot) to the session cache. Never raises: a
@@ -314,7 +333,9 @@ class Engine:
         if self.cache is None or self.h is None or self.prompt_len < self.cache.min_tokens:
             return
         try:
-            toks = np.asarray(self.tokens[:self.prompt_len], dtype=np.int32)
+            toks = disk_tokens(self.tokens[:self.prompt_len])
+            if (toks < 0).any() and not hasattr(self.lib, "ink_state_rope"):
+                return  # it has images, and an older library cannot save those
             if split_min and self._split(toks, split_min, restoring):
                 return
             self.cache.save(self, toks, why, self._card())
@@ -344,7 +365,7 @@ class Engine:
         then loses at most that much)."""
         if self.cache is None or self.checkpoint_tokens <= 0 or self.prompt_len < self.cache.min_tokens:
             return
-        if self.prompt_len - self.cache.committed(np.asarray(self.tokens[:self.prompt_len], dtype=np.int32)) >= self.checkpoint_tokens:
+        if self.prompt_len - self.cache.committed(disk_tokens(self.tokens[:self.prompt_len])) >= self.checkpoint_tokens:
             self.save_to_disk("checkpoint", self.SPLIT_MIN)
 
     def _load_from_disk(self, e):
@@ -682,7 +703,7 @@ class Engine:
         disk = None
         source = "live"
         if self.cache is not None and len(toks) > self.cache.min_tokens:
-            e = self.cache.lookup(np.asarray(toks, dtype=np.int32), self.n_ctx)
+            e = self.cache.lookup(disk_tokens(toks), self.n_ctx)
             if e is not None and e.p >= held + self.DISK_MIN_GAIN:
                 disk = e
             elif len(toks) - held >= self.DISK_MIN_GAIN and self.cache.metrics is not None:
@@ -1858,7 +1879,8 @@ class Server:
         identity = {"layout": lay[:7], "model": model_identity(args.model), "library": file_sha256(lib)}
         try:
             cache = SessionCache(root, float(args.session_cache_gb) * 2**30, args.session_cache_min_tokens, identity,
-                                 metrics=self.metrics)
+                                 metrics=self.metrics,
+                                 projector=model_identity(args.mmproj) if self.vision is not None else None)
         except (CacheNotWritable, PermissionError) as e:
             print(f"cache: session cache: OFF: {e}", flush=True)
             if self.metrics is not None:
@@ -1946,7 +1968,7 @@ class Server:
             if c is None or len(toks) <= c.min_tokens:
                 continue
             if t is None:
-                t = np.asarray(toks, dtype=np.int32)
+                t = disk_tokens(toks)
             e = c.lookup(t, self.engines[i].n_ctx)
             if e is not None:
                 out[i] = e.p

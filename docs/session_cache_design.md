@@ -95,6 +95,10 @@ On startup the server scans `DIR`. It deletes entries whose `format`, `layout`, 
 entries left half-written (no `meta.json`). It loads each remaining entry's tokens into an in-memory index of
 `{id: (tokens, p, bytes, last_used)}`: 40 long conversations are ~30 MB.
 
+With images (Qwen4, `--mmproj`), `tokens.bin` holds -2^31 for an image's tokens and `meta.json` adds `images` (first token,
+tokens, id), `rope` and `prev_rope` (the rotary positions that go with the two state files: `ink_state_rope`, set again with
+`ink_state_set_rope` after `ink_state_load`) and `projector`. Text conversations have none of these.
+
 ### When to save (write-back, not write-through)
 
 Saving on every request would rewrite the 65 MB state each time: ~190 GB a day at one request every 30 s. Instead the
