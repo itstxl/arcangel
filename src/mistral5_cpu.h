@@ -26,7 +26,7 @@ void cpu_expert(const uint8_t * up, uint32_t up_type, const uint8_t * down, uint
 namespace ink::mistral5 {
 
 // The routed experts the GPU's cache misses, computed on the CPU from their pinned RAM copies (the CPU reads RAM
-// ~3x faster than the GPU over PCIe). IQ2_XXS or MXFP4 up and down, int8 activations per 32 values as the GPU's DP4A kernels
+// ~3x faster than the GPU over PCIe). IQ2_XXS, Q2_K or MXFP4, int8 activations per 32 values as the GPU's DP4A kernels
 // (quantize_blocks), AVX2. Spinning worker threads: a decode layer's job comes every ~0.5 ms.
 class CpuExperts {
 public:
@@ -44,18 +44,20 @@ public:
         float weight[max_tokens];
         uint32_t up_type = 16, down_type = 16;  // GGML IQ2_XXS by default
     };
-    // y[t][latent] = sum over the jobs' (token t, weight w) of w * down(act(up(x[t]))); x [T][latent]. y is zeroed.
-    void run(const Job * jobs, int n, int T, const float * x, float * y, int latent, int hidden);
+    // y[t][latent] = sum over the jobs' (token t, weight w) of w * down(act(up(x[t]))); x [T][latent]. y is zeroed first,
+    // unless `add`.
+    void run(const Job * jobs, int n, int T, const float * x, float * y, int latent, int hidden, bool add = false);
     int threads() const { return (int) workers_.size() + 1; }
 
 private:
     void parallel(int n, const std::function<void(int, int)> & fn);
     void worker();
+    void work();
 
     std::vector<std::thread> workers_;
     std::function<void(int, int)> job_;
-    int job_n_ = 0;
-    std::atomic<int> next_{0}, done_{0};
+    std::atomic<uint64_t> ticket_{0};  // the job's item count (high half) and the next item: claimed together
+    std::atomic<int> done_{0};         // finished items
     std::atomic<uint32_t> gen_{0};
     std::atomic<bool> stop_{false};
     std::vector<int8_t> xq_, hq_;

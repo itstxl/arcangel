@@ -40,6 +40,29 @@ int main() {
             return 1;
         }
     }
+    // The compact key list: any length over k, also past the mask's limit.
+    for (const auto [stride, keys] : {std::pair{2051, 2048}, std::pair{4110, 4096}, std::pair{9001, 4096}, std::pair{70003, 4096}}) {
+        const int seen = stride - 2;
+        auto * device = sycl::malloc_shared<float>((size_t) 3 * stride, queue);
+        auto * out = sycl::malloc_shared<int32_t>((size_t) 3 * keys, queue);
+        for (int i = 0; i < 3 * stride; ++i)
+            device[i] = i % stride >= seen + i / stride ? 1e6f : i < stride ? (float) ((int) (rng() % 9) - 7)
+                        : i < 2 * stride ? (rng() % 4 ? 0.0f : -0.0f) : std::uniform_real_distribution<float>(-1, 10)(rng);
+        ink::mistral5::select_attention_keys(queue, device, 3, stride, seen, keys, out);
+        queue.wait_and_throw();
+        for (int row = 0; row < 3; ++row) {
+            const auto * s = device + (size_t) row * stride;
+            std::vector<int> order(seen + row);
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return s[a] == s[b] ? a < b : s[a] > s[b]; });
+            std::sort(order.begin(), order.begin() + keys);
+            if (!std::equal(order.begin(), order.begin() + keys, out + (size_t) row * keys)) {
+                std::fprintf(stderr, "key mismatch at stride %d row %d\n", stride, row);
+                return 1;
+            }
+        }
+        for (void * p : {(void *) device, (void *) out}) sycl::free(p, queue);
+    }
     constexpr int n = rows * 512, used = 32;
     auto * rank = sycl::malloc_host<float>(n, queue);
     auto * raw = sycl::malloc_host<float>(n, queue);

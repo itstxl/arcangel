@@ -115,6 +115,45 @@ void HostEvents::signal(int i) {
     sig(ev_[i]);
 }
 
+namespace {
+struct ink_ze_queue_group {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES = 0x6
+    void * pNext;
+    uint32_t flags;  // compute 1, copy 2
+    size_t max_fill_pattern;
+    uint32_t queues;
+};
+struct ink_ze_queue_desc {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC = 0xe
+    const void * pNext;
+    uint32_t ordinal, index, flags, mode, priority;  // in order 2; asynchronous 2; normal 0
+};
+}  // namespace
+
+std::optional<sycl::queue> make_copy_queue(const sycl::queue & q) {
+    using groups_fn = int (*)(ze_device_handle_t, uint32_t *, ink_ze_queue_group *);
+    using create_fn = int (*)(ze_context_handle_t, ze_device_handle_t, const ink_ze_queue_desc *, ze_command_list_handle_t *);
+    static const auto groups = (groups_fn) ze_sym("zeDeviceGetCommandQueueGroupProperties");
+    static const auto create = (create_fn) ze_sym("zeCommandListCreateImmediate");
+    if (!groups || !create || q.get_backend() != sycl::backend::ext_oneapi_level_zero) return {};
+    const auto context = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+    const auto device = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+    uint32_t n = 0;
+    if (groups(device, &n, nullptr) != 0) return {};
+    std::vector<ink_ze_queue_group> found(n, {0x6, nullptr, 0, 0, 0});
+    if (groups(device, &n, found.data()) != 0) return {};
+    for (uint32_t i = 0; i < n; ++i) {
+        if ((found[i].flags & 3) != 2 || !found[i].queues) continue;
+        const ink_ze_queue_desc desc{0xe, nullptr, i, 0, 2, 2, 0};
+        ze_command_list_handle_t list = nullptr;
+        if (create(context, device, &desc, &list) != 0 || !list) return {};
+        return sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(
+            {list, q.get_device(), sycl::ext::oneapi::level_zero::ownership::transfer, {sycl::property::queue::in_order{}}},
+            q.get_context());
+    }
+    return {};
+}
+
 std::vector<sycl::device> level_zero_gpus() {
     // must be set before the runtime initialises Level Zero
     setenv("ZES_ENABLE_SYSMAN", "1", 0);

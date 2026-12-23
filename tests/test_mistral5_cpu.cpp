@@ -120,5 +120,21 @@ int main() {
     double err = 0, norm = 0;
     for (int i = 0; i < latent; ++i) { err += std::pow(output[i] - expect[i], 2); norm += expect[i] * expect[i]; }
     if (!(std::sqrt(err / norm) <= 0.04)) { std::fprintf(stderr, "MXFP4 relative error %.5f\n", std::sqrt(err / norm)); return 1; }
+    // The int8 path with a Q2_K down projection (two of Nano's layers), alone and added to a first run.
+    if (!mistral5::CpuExperts::supports(q::IQ2_XXS, q::Q2_K)) return 1;
+    const auto iu = matrix(q::IQ2_XXS);
+    std::vector<uint8_t> qd(latent * hidden / 256 * 84);
+    for (auto & b : qd) b = (uint8_t) rng();
+    for (size_t i = 80; i < qd.size(); i += 84) qd[i + 1] = 0x20 + rng() % 5, qd[i + 3] = 0x20 + rng() % 5;
+    mid = reference(iu.data(), q::IQ2_XXS, hidden, input);
+    for (auto & v : mid) { const float a = std::fmax(0.0f, 16.0f * std::tanh(v / 16.0f)); v = a * a; }
+    expect = reference(qd.data(), q::Q2_K, latent, mid);
+    job = {iu.data(), qd.data(), 1, {0}, {1.0f}, q::IQ2_XXS, q::Q2_K};
+    for (int runs = 1; runs <= 2; ++runs) {
+        cpu.run(&job, 1, 1, input.data(), output.data(), latent, hidden, runs == 2);
+        err = norm = 0;
+        for (int i = 0; i < latent; ++i) { err += std::pow(output[i] - runs * expect[i], 2); norm += std::pow(runs * expect[i], 2); }
+        if (!(std::sqrt(err / norm) <= 0.04)) { std::fprintf(stderr, "Q2_K relative error %.5f\n", std::sqrt(err / norm)); return 1; }
+    }
     std::puts("Mistral CPU experts match scalar decoding");
 }

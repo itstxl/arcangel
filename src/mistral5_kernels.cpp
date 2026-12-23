@@ -37,23 +37,28 @@ template <uint32_t T> constexpr int unit_values() { return T == q::Q2_K ? 128 : 
 template <uint32_t T>
 inline float unit_dot(const uint8_t * row, int u, const int8_t * xq, const float * xd, const uint64_t * grid) {
     if constexpr (T == q::MXFP4) {
-        // 17-byte blocks: E8M0 scale, 16 bytes of nibbles (low: values 0-15, high: 16-31). grid holds, per byte, the
-        // two int8 values (2 x E2M1) in its low 16 bits.
-        const uint8_t * b = row + (size_t) u * 17;
+        // 17-byte blocks: E8M0 scale, 16 bytes of nibbles (low: values 0-15, high: 16-31). Whole dwords from memory (the
+        // block never ends before the last one starts), then the int8 values (2 x E2M1) from the codes' bits.
+        const auto at = (uintptr_t) (row + (size_t) u * 17);
+        const auto * p = (const uint32_t *) (at & ~(uintptr_t) 3);
+        const auto w4 = *(const sycl::uint4 *) p;
+        const uint32_t w[5] = {w4[0], w4[1], w4[2], w4[3], p[4]};
+        const int sh = 8 * (int) (at & 3);
         const sycl::int4 * xv = (const sycl::int4 *) (xq + 32 * (size_t) u);
         const sycl::int4 x0 = xv[0], x1 = xv[1];
+        const auto values = [](uint32_t c) {
+            constexpr uint32_t m = 0x01010101u;
+            const uint32_t b0 = c & m, b1 = (c >> 1) & m, b2 = (c >> 2) & m, n1 = b1 ^ m, n2 = b2 ^ m;
+            const uint32_t mag = ((b2 & b1) << 3) | ((b2 & (n1 | b0)) << 2) | (((n2 & b1) | (b2 & n1 & b0)) << 1) | (n2 & b0);
+            return signed4(mag, ((c >> 3) & (b0 | b1 | b2)) * 0xFFu);  // no sign on a zero: signed4 would carry
+        };
         int32_t isum = 0;
         for (int k = 0; k < 4; ++k) {
-            uint32_t lo = 0, hi = 0;
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t v = (uint32_t) grid[b[1 + 4 * k + j]];
-                lo |= (v & 0xFFu) << (8 * j);
-                hi |= ((v >> 8) & 0xFFu) << (8 * j);
-            }
-            isum = dp4a((int32_t) lo, x0[k], isum);
-            isum = dp4a((int32_t) hi, x1[k], isum);
+            const uint32_t c = sh == 24 ? w[k + 1] : (w[k] >> (sh + 8)) | (w[k + 1] << (24 - sh));
+            isum = dp4a(values(c), x0[k], isum);
+            isum = dp4a(values(c >> 4), x1[k], isum);
         }
-        return xd[u] * q::e8m0_half(b[0]) * (float) isum;
+        return xd[u] * q::e8m0_half((uint8_t) (w[0] >> sh)) * (float) isum;
     } else if constexpr (T == q::IQ2_XXS) {
         // 66-byte blocks: f16 d, then 8 chunks of (4 grid indices, 4 x 7 sign bits + 4-bit scale)
         const uint8_t * b = row + (size_t) (u / 8) * 66;
@@ -106,15 +111,14 @@ void launch(sycl::queue & q, const uint8_t * const * bases, size_t rb, int cols,
     const int total = rows_e * slots, units = cols / unit_values<T>();
     const size_t groups = ((size_t) total + ROWS_WG - 1) / ROWS_WG;
     q.submit([&](sycl::handler & h) {
-        sycl::local_accessor<uint64_t, 1> grid(T == q::IQ2_XXS || T == q::MXFP4 ? 256 : 1, h);
+        sycl::local_accessor<uint64_t, 1> grid(T == q::IQ2_XXS ? 256 : 1, h);
         h.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             uint64_t * g = &grid[0];
+            // Slots without a matrix have no output. A group covers few rows: two slots at most.
+            const int top = (int) it.get_group(0) * ROWS_WG, end = std::min(top + ROWS_WG, total) - 1;
+            if (!bases[top / rows_e] && !bases[end / rows_e]) return;
             if constexpr (T == q::IQ2_XXS) {
                 for (int i = (int) it.get_local_id(0); i < 256; i += WG) g[i] = tables::iq2xxs_grid[i];
-                sycl::group_barrier(it.get_group());
-            } else if constexpr (T == q::MXFP4) {
-                for (int i = (int) it.get_local_id(0); i < 256; i += WG)
-                    g[i] = (uint64_t) (uint8_t) tables::kvalues_fp4[i & 0xF] | ((uint64_t) (uint8_t) tables::kvalues_fp4[i >> 4] << 8);
                 sycl::group_barrier(it.get_group());
             }
             const auto sg = it.get_sub_group();
@@ -122,14 +126,15 @@ void launch(sycl::queue & q, const uint8_t * const * bases, size_t rb, int cols,
             for (int pass = 0; pass < PASSES; ++pass) {
                 const int r = (int) (((it.get_group(0) * (WG / SG) + sg.get_group_id()[0]) * PASSES + pass) * RPS + sub);
                 float acc = 0.0f;
-                if (r < total) {
+                const bool used = r < total && bases[r / rows_e];
+                if (used) {
                     const int s = r / rows_e, row = r % rows_e, slot = map ? map[s] : s;
                     const uint8_t * w = bases[s] + (size_t) row * rb;
                     const size_t xo = (size_t) (slot / x_div) * x_slot_blocks;
                     for (int u = ll; u < units; u += LPR) acc += unit_dot<T>(w, u, xq + 32 * xo, xd + xo, g);
                 }
                 for (int off = LPR / 2; off > 0; off /= 2) acc += sycl::permute_group_by_xor(sg, acc, off);
-                if (r < total && ll == 0) y[(map ? (size_t) map[r / rows_e] * rows_e + r % rows_e : (size_t) r)] = acc;
+                if (used && ll == 0) y[(map ? (size_t) map[r / rows_e] * rows_e + r % rows_e : (size_t) r)] = acc;
             }
         });
     });

@@ -1,5 +1,6 @@
 // The one GPU the engine runs on, and what it can hold.
 #pragma once
+#include <optional>
 
 #include <sycl/sycl.hpp>
 
@@ -51,6 +52,10 @@ private:
     void * pool_ = nullptr;
     std::vector<void *> ev_;
 };
+
+// An in-order queue on the card's copy engine, or nullopt when there is none to be had. An ordinary queue runs copies
+// within VRAM on the compute engine, where they wait behind kernels held by a HostEvents event.
+std::optional<sycl::queue> make_copy_queue(const sycl::queue & q);
 
 // The prompt chunks to try, largest first, when none is set (the first whose buffers fit is used). 2048 only on big
 // discrete chips (>= 32 Xe-cores): +4.5% prompt reading on two Arc Pro B70s (issue #13), no gain on a B580

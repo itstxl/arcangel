@@ -1,5 +1,32 @@
 # Performance notes
 
+## Mistral 5 Nano decode: one expert cache, and a GPU queue that runs ahead (2026-12-23, B580)
+
+Ryzen 5 5600X, 31 GiB of DDR4, NVMe at PCIe 3.0 x4, power-saver profile. "Before" is commit `5a821f8`. Fresh code:
+`bench/mistral5_decode.py --case fresh --plain-only --tokens 256` (768 tokens), automatic RAM budget (19.6 GiB) unless
+stated. Long context: greedy, the last 100 of 150 tokens after a prompt of C++ source, 32,768 context. One run a cell;
+five shorter Hybrid runs of the final build agreed within 1%. Other work on the machine slows decode down a lot.
+
+| tok/s | Hybrid 179 before | Hybrid 179 now | IQ2_XXS before | IQ2_XXS now |
+|---|---|---|---|---|
+| Fresh code | 20.9 | 49.4 | 47.0 | 57.9 |
+| After 8K tokens | 14.8 | 44.9 | 30.6 | 49.5 |
+| After 24K tokens | 14.2 | 42.9 | 27.3 | 45.8 |
+| Fresh code (384 tokens), 9,000 MiB of expert RAM | 14.2 | 23.1 | | |
+| Fresh code (384 tokens), 4,096 MiB of expert RAM | 8.8 | 12.7 | | |
+
+- One cache for every layer, exclusive between VRAM and RAM, ordered by recent routes: far fewer SSD reads. The CPU runs
+  what is in RAM; swaps go over the copy engine meanwhile.
+- The GPU's MXFP4 expert kernel read its 17-byte blocks a byte at a time. Whole dwords and bit arithmetic: 9.5 -> 2.0
+  ms/token.
+- Prompt buffers for chunks of 512 tokens and more are borrowed from the expert cache: about 1.4 GiB more experts in
+  VRAM while decoding (+8%).
+- The host queues a whole token; each layer's experts wait on the GPU for an event the routing thread signals (+15%).
+- Past the 2,048 attended keys, keys are selected on the GPU for single tokens too, and the value sum works on 16 columns
+  at a time (1.14 ms a layer before). 24K prompts: 563 -> 806 tok/s (Hybrid 179), 567 -> 886 (IQ2_XXS).
+- Quality against the old build, 256 source tokens decoded one at a time after 8K: mean NLL changed by -0.020 +- 0.035
+  (Hybrid 179) and -0.009 +- 0.026 (IQ2_XXS), with the same 108 and 122 correct next tokens.
+
 ## Mistral 5 Nano prompt reading: experts streamed across layers (2026-12-23, B580)
 
 Uncached prefill of C++ source, 98,304 context, 14 GiB expert RAM, the `nano-q4.routes` profile, NVMe at PCIe 3.0 x4

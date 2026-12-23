@@ -9,7 +9,9 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <functional>
+#include <future>
 #include <span>
 #include <vector>
 
@@ -34,7 +36,7 @@ struct ExpertTask {
 };
 
 struct ExpertStats {
-    uint64_t gpu_hits = 0, host_hits = 0, reads = 0, cpu = 0, zero_copy = 0, admitted = 0, skipped = 0;
+    uint64_t gpu_hits = 0, host_hits = 0, reads = 0, cpu = 0, zero_copy = 0, admitted = 0, skipped = 0, prefetched = 0;
     // Streamed prompt visits: their wall time, the time in them without a queued kernel / upload / read, and bytes moved.
     double stream_ms = 0, gpu_idle_ms = 0, copy_idle_ms = 0, read_idle_ms = 0;
     uint64_t read_bytes = 0, upload_bytes = 0;
@@ -72,6 +74,7 @@ public:
     std::chrono::steady_clock::time_point first_upload() const;
 private:
     friend class ExpertCache;
+    friend class ExpertStore;
     friend struct ExpertStream;
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -82,6 +85,10 @@ private:
 // slots. Streaming a prompt through temporary banks leaves those placements intact.
 class ExpertCache {
 public:
+    // A layer of a shared store: no slots of its own.
+    ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, std::span<const uint64_t> profile, int hot_count,
+                ExpertTensor cold_up, ExpertTensor cold_down, int routes, class ExpertStore & store);
+    bool stored() const;
     ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
                 std::span<const uint64_t> profile, int hot_count, bool mixed, ExpertTensor cold_up = {},
                 ExpertTensor cold_down = {}, size_t native_host_bytes = SIZE_MAX, int routes = 1);
@@ -103,6 +110,20 @@ public:
     // With cpu_max > 0, visit hands up to cpu_max RAM-resident (not GPU) tasks to the caller instead of running them:
     // (task index, pinned host weights), the coldest first. They stay pinned in RAM until release_cpu.
     void release_cpu(std::span<const int> experts);
+
+    // Decode on a shared store. begin sorts the tasks by where their weights are and starts the SSD reads; the caller
+    // runs `gpu` on the GPU and the others on the CPU, a read once its future is ready. After the last CPU job, end
+    // counts the routes and swaps experts between VRAM and RAM behind the caller's back.
+    struct Visit {
+        struct Read { size_t task; ExpertWeights weights; std::shared_future<void> ready; };
+        std::vector<std::pair<size_t, ExpertWeights>> gpu, ram;
+        std::vector<Read> reads;
+        std::optional<sycl::event> uploaded;  // `gpu` weights that are still on their way
+    };
+    // Start reading experts a later visit probably routes to.
+    void expect(ExpertReaders & readers, std::span<const int> experts);
+    Visit begin(ExpertReaders & readers, std::span<const ExpertTask> tasks, ExpertStats & stats);
+    void end(ExpertReaders & readers, std::span<const ExpertTask> tasks, int tokens, ExpertStats & stats);
     void prefetch(std::span<const int32_t> experts);
     // GPU slots of the smallest pool: a visit with at most this many experts keeps them all resident until it returns.
     int gpu_slots() const;
@@ -116,6 +137,32 @@ public:
 
 private:
     friend class ExpertReaders;
+    friend class ExpertStore;
+    friend struct ExpertStream;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// One cache of experts for every layer, in two tiers (VRAM and pinned RAM) that never hold the same expert twice.
+// Memory comes in frames of two units: a hybrid's MXFP4 expert fills a frame, a 2-bit one a unit where it fits.
+// Experts are scored by their routes, halved every few hundred tokens; the lowest score a byte leaves first.
+class ExpertStore {
+public:
+    ExpertStore(sycl::queue & queue, size_t unit_bytes, size_t device_bytes, size_t host_bytes);
+    ~ExpertStore();
+    // After every layer was added: place experts by their profiles, most routed in VRAM. Returns the bytes in RAM.
+    size_t preload(ExpertReaders & readers);
+    // Plan buffers of these sizes inside the VRAM tier (once, before preload); empty: they do not fit. They may be used
+    // between lend, which moves the experts there to RAM in place of its least routed ones, and take_back.
+    std::vector<void *> reserve(std::span<const size_t> sizes);
+    void lend(sycl::queue & copy);
+    void take_back();
+    bool complete() const;  // no expert is on the SSD alone
+    size_t device_bytes() const;
+    size_t host_bytes() const;
+
+private:
+    friend class ExpertCache;
     friend struct ExpertStream;
     struct Impl;
     std::unique_ptr<Impl> impl_;

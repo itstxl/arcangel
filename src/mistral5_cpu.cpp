@@ -185,6 +185,38 @@ void mxfp4_rows(const uint8_t * w, int cols, int r0, int r1, const int8_t * cons
     }
 }
 
+// Q2_K superblocks: scales[16] (4-bit scale, 4-bit min), qs[64], d, dmin. 32 values share a run of 32 bytes' bit pair.
+template<int NT>
+__attribute__((target("avx2,fma,f16c")))
+void q2k_rows(const uint8_t * w, int cols, int r0, int r1, const int8_t * const * xq, const float * const * xd,
+              float * const * y) {
+    const size_t rb = (size_t) cols / 256 * 84;
+    const __m256i ones = _mm256_set1_epi16(1), bytes = _mm256_set1_epi8(1), low = _mm256_set1_epi8(3);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * p = w + (size_t) r * rb;
+        __m256 acc[NT];
+        for (auto & a : acc) a = _mm256_setzero_ps();
+        for (int sb = 0; sb < cols / 256; ++sb, p += 84) {
+            const float d = _cvtsh_ss(q::rd16(p + 80)), dmin = _cvtsh_ss(q::rd16(p + 82));
+            for (int c = 0; c < 8; ++c) {
+                const __m256i raw = _mm256_loadu_si256((const __m256i *) (p + 16 + 32 * (c / 4)));
+                const __m256i v = _mm256_and_si256(_mm256_srl_epi16(raw, _mm_cvtsi32_si128(2 * (c % 4))), low);
+                const uint8_t s0 = p[2 * c], s1 = p[2 * c + 1];
+                const __m256 scale = _mm256_set_m128(_mm_set1_ps(d * (s1 & 15)), _mm_set1_ps(d * (s0 & 15)));
+                const __m256 lows = _mm256_set_m128(_mm_set1_ps(dmin * (s1 >> 4)), _mm_set1_ps(dmin * (s0 >> 4)));
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i x = _mm256_loadu_si256((const __m256i *) (xq[t] + 256 * sb + 32 * c));
+                    const __m256 dot = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(v, x), ones));
+                    const __m256 sum = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(bytes, x), ones));
+                    acc[t] = _mm256_fmadd_ps(_mm256_fmsub_ps(dot, scale, _mm256_mul_ps(sum, lows)),
+                                             _mm256_set1_ps(xd[t][8 * sb + c]), acc[t]);
+                }
+            }
+        }
+        for (int t = 0; t < NT; ++t) y[t][r - r0] = hsum(acc[t]);
+    }
+}
+
 using RowFn = void (*)(const uint8_t *, int, int, int, const int8_t * const *, const float * const *, float * const *);
 const RowFn row_fns[CpuExperts::max_tokens] = {iq2xxs_rows<1>, iq2xxs_rows<2>, iq2xxs_rows<3>, iq2xxs_rows<4>,
                                               iq2xxs_rows<5>, iq2xxs_rows<6>, iq2xxs_rows<7>, iq2xxs_rows<8>};
@@ -192,12 +224,16 @@ const RowFn row_fns[CpuExperts::max_tokens] = {iq2xxs_rows<1>, iq2xxs_rows<2>, i
 const RowFn mxfp4_fns[CpuExperts::max_tokens] = {mxfp4_rows<1>, mxfp4_rows<2>, mxfp4_rows<3>, mxfp4_rows<4>,
                                                mxfp4_rows<5>, mxfp4_rows<6>, mxfp4_rows<7>, mxfp4_rows<8>};
 
+const RowFn q2k_fns[CpuExperts::max_tokens] = {q2k_rows<1>, q2k_rows<2>, q2k_rows<3>, q2k_rows<4>,
+                                               q2k_rows<5>, q2k_rows<6>, q2k_rows<7>, q2k_rows<8>};
+
+const RowFn * rows_of(uint32_t type) { return type == q::MXFP4 ? mxfp4_fns : type == q::Q2_K ? q2k_fns : row_fns; }
+
 }  // namespace
 
 bool CpuExperts::supports(uint32_t up, uint32_t down) {
-    const bool iq = up == q::IQ2_XXS && down == q::IQ2_XXS;
-    const bool mx = up == q::MXFP4 && down == q::MXFP4;
-    return (iq || mx) && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+    const auto known = [](uint32_t t) { return t == q::IQ2_XXS || t == q::Q2_K || t == q::MXFP4; };
+    return known(up) && known(down) && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
            __builtin_cpu_supports("f16c");
 }
 
@@ -225,24 +261,34 @@ void CpuExperts::worker() {
         }
         seen = g;
         if (stop_) return;
-        for (int i; (i = next_.fetch_add(1)) < job_n_;) job_(i, i + 1);
+        work();
+    }
+}
+
+// The items are the unit of completion: a worker the system took off its core delays a job only while it holds one.
+// The job stays valid as long as an item is out; a late worker finds the count used up, or items of the next job.
+void CpuExperts::work() {
+    for (;;) {
+        const uint64_t t = ticket_.fetch_add(1, std::memory_order_acq_rel);
+        const int i = (int) (uint32_t) t, n = (int) (t >> 32);
+        if (i >= n) return;
+        job_(i, i + 1);
         done_.fetch_add(1, std::memory_order_release);
     }
 }
 
 void CpuExperts::parallel(int n, const std::function<void(int, int)> & fn) {
     job_ = fn;
-    job_n_ = n;
-    next_ = 0;
     done_ = 0;
+    ticket_.store((uint64_t) n << 32, std::memory_order_release);
     gen_.fetch_add(1, std::memory_order_release);
     gen_.notify_all();
-    for (int i; (i = next_.fetch_add(1)) < job_n_;) job_(i, i + 1);
-    while (done_.load(std::memory_order_acquire) < (int) workers_.size()) _mm_pause();
+    work();
+    while (done_.load(std::memory_order_acquire) < n) _mm_pause();
 }
 
-void CpuExperts::run(const Job * jobs, int n, int T, const float * x, float * y, int latent, int hidden) {
-    std::fill(y, y + (size_t) T * latent, 0.0f);
+void CpuExperts::run(const Job * jobs, int n, int T, const float * x, float * y, int latent, int hidden, bool add) {
+    if (!add) std::fill(y, y + (size_t) T * latent, 0.0f);
     if (n <= 0) return;
     xq_.resize((size_t) T * latent);
     xd_.resize((size_t) T * latent / 32);
@@ -269,7 +315,7 @@ void CpuExperts::run(const Job * jobs, int n, int T, const float * x, float * y,
                 ds[k] = xd_.data() + (size_t) J.token[k] * latent / 32;
                 ys[k] = tmp[k];
             }
-            (J.up_type == q::MXFP4 ? mxfp4_fns : row_fns)[J.tokens - 1](J.up, latent, r0, r0 + RU, xs, ds, ys);
+            rows_of(J.up_type)[J.tokens - 1](J.up, latent, r0, r0 + RU, xs, ds, ys);
             for (int k = 0; k < J.tokens; ++k) {
                 const size_t at = (size_t) (first[j] + k) * hidden + r0;
                 quant32(tmp[k], RU, hq_.data() + at, hd_.data() + at / 32, true);
@@ -293,7 +339,7 @@ void CpuExperts::run(const Job * jobs, int n, int T, const float * x, float * y,
                     ds[k] = hd_.data() + at / 32;
                     ys[k] = tmp[k];
                 }
-                (J.down_type == q::MXFP4 ? mxfp4_fns : row_fns)[J.tokens - 1](J.down, hidden, r0, r0 + RD, xs, ds, ys);
+                rows_of(J.down_type)[J.tokens - 1](J.down, hidden, r0, r0 + RD, xs, ds, ys);
                 for (int k = 0; k < J.tokens; ++k)
                     for (int i = 0; i < RD; ++i) y[(size_t) J.token[k] * latent + r0 + i] += J.weight[k] * tmp[k][i];
             }

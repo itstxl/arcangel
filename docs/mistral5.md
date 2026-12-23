@@ -56,6 +56,16 @@ Dense Q8_0 matrices are requantized to IQ4_XS at load (`ARCANGEL_MISTRAL5_DENSE4
 
 Decode can skip light experts that are not on the GPU (experimental, off by default). With `ARCANGEL_MISTRAL5_SKIP=300`, for each token and MoE layer the lightest routed experts that would come from RAM or the SSD are dropped while together they carry less than 30% of the token's routing weight, at most 4 of the 10 (`ARCANGEL_MISTRAL5_SKIP_MAX`), and the remaining weights are renormalized. `ARCANGEL_MISTRAL5_SKIP_TIER=2` limits skipping to SSD reads. Prompt processing and checks of more than 8 tokens route every expert. This is an approximation that changes generated tokens. On the B580 it raised IQ2_XXS fresh-code decode from 44.6 to 53.4 tok/s and Hybrid 179 from 18.1 to 28.1, but Hybrid 179 passed 20 of 30 small Python tasks with hidden tests instead of 26 (21 with SSD-only skipping). IQ2_XXS scored within noise (18-20 against 19). See PERF.md for the measurements.
 
+**Shared expert cache.** With a routing profile, CPU experts on, and formats the CPU supports (IQ2_XXS, Q2_K, MXFP4), all layers share one cache. An expert is in VRAM or in RAM, never both. The GPU runs the ones in VRAM and the CPU the ones in RAM, and an expert on the SSD is read into RAM first. Experts are ranked by their routes, halved every 200 tokens, and swap places as the ranking changes. `ARCANGEL_MISTRAL5_STORE=0` restores a fixed share per layer; the three settings below only matter with the shared cache:
+
+- `ARCANGEL_MISTRAL5_AHEAD=0`: the host waits for each layer's experts instead of queueing the whole token.
+- `ARCANGEL_MISTRAL5_LEND=0`: buffers for long prompt chunks keep their own VRAM instead of borrowing it from the cache.
+- `ARCANGEL_MISTRAL5_READ_AHEAD=0`: no early SSD reads for the experts the next layer probably needs.
+
+Hybrid 179 depends on RAM: 49 tok/s with the automatic budget on a 31 GiB machine, 23 with 9,000 MiB and 13 with 4,096 MiB.
+
+With the shared cache, `ARCANGEL_MISTRAL5_CPU_EXPERTS` only turns CPU experts on or off, and `ARCANGEL_MISTRAL5_RELEASE_HITS` has no effect. Without it:
+
 `ARCANGEL_MISTRAL5_CPU_EXPERTS=N` (default 2, 0 disables) lets the CPU compute up to N of a MoE layer's RAM-resident missed experts during decode and checks (AVX2, int8 activations; IQ2_XXS pairs and hybrid MXFP4 pairs only) while the GPU runs the mixer, instead of uploading them. Set `ARCANGEL_MISTRAL5_CPU_MXFP4=0` to disable only the hybrid MXFP4 path. `ARCANGEL_MISTRAL5_CPU_THREADS` sets its threads (default: the physical cores).
 
 For IQ2_XXS and Hybrid 179 the automatic prompt chunk depends on free VRAM after loading dense weights and the KV cache. With at least 5.5 GiB free it uses 8,192 tokens when expert streaming is on and 4,096 when it is off, 2,048 with at least 4 GiB and 512 otherwise. A streamed chunk reads each routed expert once, so a larger chunk needs fewer SSD reads per token. Chunks above `ARCANGEL_MISTRAL5_PART` (default 4,096) run their mixers and shared FFNs in parts, which leaves more VRAM for experts. Other formats default to 512. Set `ARCANGEL_MISTRAL5_CHUNK` or pass `--chunk` to override it (maximum 16,384 with streaming, 8,192 without). Larger chunks leave less VRAM for experts and can slow decode.

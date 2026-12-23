@@ -12,11 +12,14 @@
 #include <exception>
 #include <future>
 #include <memory>
+#include <map>
 #include <mutex>
+#include <set>
 #include <optional>
 #include <thread>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ink::mistral5 {
@@ -205,7 +208,256 @@ void ExpertReaders::copy_queue(sycl::queue * queue) { impl_->copy = queue; }
 void ExpertReaders::trace_uploads(std::vector<sycl::event> * events) { impl_->traced = events; }
 std::chrono::steady_clock::time_point ExpertReaders::first_upload() const { return impl_->first_upload; }
 
+struct ExpertStore::Impl {
+    using Cache = ExpertCache::Impl;
+    using Key = int;  // layer * experts + expert; -1: free
+    static constexpr size_t chunk_bytes = size_t{1} << 30;
+    // Tokens; tokens of profile the preload counts as seen; how much better a RAM expert must score to enter VRAM.
+    static constexpr double half_life = 200, seed = 10, margin = 1.3;
+    // What a one-frame expert saves against a one-unit one: SSD time (RAM), CPU time (VRAM; 2-bit decoding is slower).
+    static constexpr double weight[2] = {1.7, 0.67};
+    // Microseconds an expert takes on the CPU and over the bus (B580 at PCIe 4.0 x8, 6 Zen 3 cores), to split a visit.
+    static constexpr double cpu_big = 70, cpu_small = 95, bus_big = 330, bus_small = 160;
+    enum { ram, vram };
+    // Scores only grow (a route at token t adds 2^(t / half_life)), so their order holds without decaying them.
+    struct Tier {
+        std::vector<uint8_t *> chunks;
+        size_t per_chunk = 0;
+        std::vector<std::array<Key, 2>> frames;       // one expert in both units, or an expert (or none) in each
+        std::set<std::pair<double, int>> whole, split, units;  // by score: one-expert frames, two-unit frames, their units
+    };
+    struct Swap { sycl::event done; std::array<Key, 4> keys; int frame; };  // frame: in RAM
+    sycl::queue & queue;
+    size_t unit;
+    std::array<Tier, 2> tiers;
+    std::vector<char> loan;  // VRAM frames under the reserved buffers
+    bool lent = false;
+    std::vector<Cache *> layers;
+    int experts = 0;
+    std::vector<double> score;
+    std::vector<int8_t> where;  // -1: SSD
+    std::vector<int> place;     // unit index in its tier
+    std::vector<char> pinned;
+    std::vector<double> clock;  // tokens a layer has seen
+    std::deque<Swap> swaps;
+    std::map<Key, std::shared_future<void>> loading;  // in RAM once read; pinned until then
+    uint8_t * lanes = nullptr;                        // VRAM for a visit's uploads
+    static constexpr int lane_units = 8;
+    uint8_t * scratch = nullptr;  // a VRAM frame the swaps go through
+
+    Impl(sycl::queue & q, size_t unit_bytes, size_t device_bytes, size_t host_bytes) : queue(q), unit(unit_bytes) {
+        for (const int t : {ram, vram}) {
+            auto & tier = tiers[t];
+            const size_t frame = 2 * unit, n = (t == vram ? device_bytes : host_bytes) / frame;
+            tier.per_chunk = chunk_bytes / frame;
+            for (size_t left = n; left; left -= std::min(left, tier.per_chunk)) {
+                const size_t bytes = std::min(left, tier.per_chunk) * frame;
+                auto * data = t == vram ? sycl::malloc_device<uint8_t>(bytes, queue) : sycl::malloc_host<uint8_t>(bytes, queue);
+                if (!data) {
+                    release();
+                    throw std::runtime_error(t == ram ? "mistral5: cannot pin the expert RAM cache (lower ARCANGEL_MISTRAL5_RAM_MB)"
+                                                      : "mistral5: cannot allocate the expert cache");
+                }
+                tier.chunks.push_back(data);
+            }
+            tier.frames.assign(n, {-1, -1});
+        }
+        scratch = sycl::malloc_device<uint8_t>((2 + lane_units) * unit, queue);
+        if (scratch) lanes = scratch + 2 * unit;
+        if (!scratch) {
+            release();
+            throw std::runtime_error("mistral5: cannot allocate the expert cache");
+        }
+    }
+    ~Impl() { release(); }
+    void release() {
+        settle();
+        queue.wait();
+        for (auto & t : tiers) {
+            for (auto * c : t.chunks) sycl::free(c, queue);
+            t.chunks.clear();
+        }
+        if (scratch) sycl::free(scratch, queue);
+        scratch = nullptr;
+    }
+
+    uint8_t * at(int t, int u) const {
+        const auto & tier = tiers[t];
+        return tier.chunks[u / 2 / tier.per_chunk] + ((size_t) (u / 2) % tier.per_chunk * 2 + u % 2) * unit;
+    }
+    size_t bytes(Key k) const;
+    bool big(Key k) const { return bytes(k) > unit; }
+    double value(int t, Key k) const { return k < 0 ? 0.0 : score[k] * (big(k) ? weight[t] : 1.0); }
+    static bool one(const std::array<Key, 2> & f) { return f[0] >= 0 && f[0] == f[1]; }
+
+    // The sets mirror the frames: unlink before touching a frame or a score in it, link after.
+    void link(int t, int f, bool add) {
+        if (t == vram && lent && loan[f]) return;  // not a place for experts now
+        auto & tier = tiers[t];
+        const auto & x = tier.frames[f];
+        auto put = [&](auto & set, std::pair<double, int> v) { add ? (void) set.insert(v) : (void) set.erase(v); };
+        if (one(x)) return put(tier.whole, {value(t, x[0]), f});
+        put(tier.split, {value(t, x[0]) + value(t, x[1]), f});
+        for (int h = 0; h < 2; ++h) put(tier.units, {value(t, x[h]), 2 * f + h});
+    }
+    void set(int t, int u, Key k) {  // the frame must be unlinked
+        auto & x = tiers[t].frames[u / 2];
+        if (k >= 0 && big(k)) x = {k, k};
+        else x[u % 2] = k;
+        if (k >= 0) where[k] = (int8_t) t, place[k] = u;
+    }
+
+    // The cheapest place for an expert: a unit index (a frame's first unit when it has to be emptied) and its score.
+    struct Victim { double score = 1e300; int unit = -1; bool frame = false; };
+    Victim victim(int t, bool whole_frame) const {
+        const auto & tier = tiers[t];
+        Victim v;
+        const auto held = [&](Key k) { return k >= 0 && pinned[k]; };
+        const auto swapping = [&](int f) {
+            return t == ram && std::any_of(swaps.begin(), swaps.end(), [&](const Swap & s) { return s.frame == f; });
+        };
+        const auto first = [&](const auto & set, auto && usable, auto && take) {
+            for (const auto & [s, i] : set) if (usable(i)) return take(s, i);
+        };
+        const auto free_frame = [&](int f) { return !held(tier.frames[f][0]) && !held(tier.frames[f][1]) && !swapping(f); };
+        const double share = whole_frame ? 1.0 : 0.5;
+        first(tier.whole, free_frame, [&](double s, int f) { v = {s * share, 2 * f, true}; });
+        if (whole_frame) first(tier.split, free_frame, [&](double s, int f) { if (s < v.score) v = {s, 2 * f, true}; });
+        else first(tier.units, [&](int u) { return !held(tier.frames[u / 2][u % 2]) && !swapping(u / 2); },
+                   [&](double s, int u) { if (s <= v.score) v = {s, u, false}; });
+        return v;
+    }
+
+    // Swaps still running: their experts' memory is not readable yet, on either side.
+    void retire() {
+        while (!swaps.empty() && swaps.front().done.get_info<sycl::info::event::command_execution_status>() ==
+                                     sycl::info::event_command_status::complete) swaps.pop_front();
+        for (auto it = loading.begin(); it != loading.end();) {
+            if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) ++it;
+            else --pinned[it->first], it = loading.erase(it);
+        }
+    }
+    void settle() {
+        for (auto & s : swaps) s.done.wait_and_throw();
+        swaps.clear();
+        for (auto & [k, f] : loading) {
+            f.wait();
+            --pinned[k];
+        }
+        loading.clear();
+    }
+
+    // Empty a place in RAM for k and mark it there; the caller fills it.
+    uint8_t * claim(Key k) {
+        const auto v = victim(ram, big(k));
+        if (v.unit < 0) throw std::runtime_error("mistral5: expert RAM cache too small (raise ARCANGEL_MISTRAL5_RAM_MB)");
+        link(ram, v.unit / 2, false);
+        auto & x = tiers[ram].frames[v.unit / 2];
+        for (int h = 0; h < 2; ++h)
+            if ((v.frame || h == v.unit % 2) && x[h] >= 0) {
+                where[x[h]] = -1;
+                x[h] = -1;
+            }
+        if (v.frame) x = {-1, -1};
+        set(ram, v.unit, k);
+        link(ram, v.unit / 2, true);
+        return at(ram, v.unit);
+    }
+
+    // Start reading an expert into RAM.
+    void load(ExpertReaders::Impl & readers, Key k);
+
+    // Trade a RAM frame (or unit) with a VRAM one, through the scratch frame, on the in-order copy queue.
+    void trade(sycl::queue & copy, int from, int to, bool whole_frame) {
+        const size_t n = whole_frame ? 2 * unit : unit;
+        auto * r = at(ram, from), * v = at(vram, to);
+        copy.memcpy(scratch, v, n);
+        copy.memcpy(v, r, n);
+        const auto done = copy.memcpy(r, scratch, n);
+        link(ram, from / 2, false);
+        link(vram, to / 2, false);
+        auto & a = tiers[ram].frames[from / 2], & b = tiers[vram].frames[to / 2];
+        Swap s{done, {-1, -1, -1, -1}, from / 2};
+        if (whole_frame) {
+            std::swap(a, b);
+            s.keys = {a[0], a[1], b[0], b[1]};
+            for (int h = 1; h >= 0; --h) {
+                if (a[h] >= 0) where[a[h]] = ram, place[a[h]] = from + h;
+                if (b[h] >= 0) where[b[h]] = vram, place[b[h]] = to + h;
+            }
+        } else {
+            std::swap(a[from % 2], b[to % 2]);
+            s.keys = {a[from % 2], b[to % 2], -1, -1};
+            if (s.keys[0] >= 0) where[s.keys[0]] = ram, place[s.keys[0]] = from;
+            if (s.keys[1] >= 0) where[s.keys[1]] = vram, place[s.keys[1]] = to;
+        }
+        link(ram, from / 2, true);
+        link(vram, to / 2, true);
+        swaps.push_back(std::move(s));
+    }
+
+    // Move k to VRAM if it (or its frame) earns the place of what is there by a margin.
+    bool promote(sycl::queue & copy, Key k) {
+        if (where[k] != ram || tiers[vram].frames.empty() || loading.count(k)) return false;
+        // The visit's own GPU experts have not run yet.
+        const auto held = [&](Key x) { return x >= 0 && (pinned[x] || busy(x)); };
+        const int u = place[k];
+        if (!big(k)) {
+            const auto & units = tiers[vram].units;
+            for (const auto & [s, at] : units) {
+                if (held(tiers[vram].frames[at / 2][at % 2])) continue;
+                if (score[k] <= s * margin) break;
+                trade(copy, u, at, false);
+                return true;
+            }
+        }
+        const auto & mine = tiers[ram].frames[u / 2];
+        const double worth = one(mine) ? value(vram, mine[0]) : value(vram, mine[0]) + value(vram, mine[1]);
+        if (!one(mine)) for (const Key x : mine) if (busy(x) || loading.count(x)) return false;
+        for (const auto * set : {&tiers[vram].whole, &tiers[vram].split})
+            for (const auto & [s, f] : *set) {
+                const auto & x = tiers[vram].frames[f];
+                if (held(x[0]) || held(x[1])) continue;
+                if (worth <= s * margin) break;
+                if (one(mine) == one(x) && !one(x)) break;  // two pairs: their units trade alone
+                trade(copy, u / 2 * 2, 2 * f, true);
+                return true;
+            }
+        return false;
+    }
+    bool busy(Key k) const {
+        if (k < 0) return false;
+        for (const auto & s : swaps) if (std::find(s.keys.begin(), s.keys.end(), k) != s.keys.end()) return true;
+        return false;
+    }
+
+    // Count a visit's routes: each of the layer's next `tokens` tokens adds its weight.
+    void count(int layer, std::span<const ExpertTask> tasks, int tokens) {
+        const double rate = std::log(2.0) / half_life, now = clock[layer];
+        const double each = tokens == 1 ? std::exp(rate * now) : std::exp(rate * now) * std::expm1(rate * tokens) / (rate * tokens);
+        for (const auto & t : tasks) {
+            const Key k = layer * experts + t.id;
+            if (where[k] >= 0) link(where[k], place[k] / 2, false);
+            score[k] += each * t.count;
+            if (where[k] >= 0) link(where[k], place[k] / 2, true);
+        }
+        if ((clock[layer] += tokens) * rate > 500) rebase();
+    }
+    void rebase() {  // long before the scores overflow
+        const double rate = std::log(2.0) / half_life, by = *std::min_element(clock.begin(), clock.end());
+        for (auto & s : score) s *= std::exp(-rate * by);
+        for (auto & c : clock) c -= by;
+        for (const int t : {ram, vram}) {
+            auto & tier = tiers[t];
+            tier.whole.clear(), tier.split.clear(), tier.units.clear();
+            for (int f = 0; f < (int) tier.frames.size(); ++f) link(t, f, true);
+        }
+    }
+};
+
 struct ExpertCache::Impl {
+    ExpertStore::Impl * store = nullptr;  // with one, slot and pools stay empty
+    int layer_index = 0;
     struct Entry {
         int slot = -1, hslot = -1;  // GPU slot, pinned host slot
         uint64_t gpu_at = 0, host_at = 0;
@@ -308,7 +560,47 @@ struct ExpertCache::Impl {
                 if (pool.data) sycl::free(pool.data, queue), pool.data = nullptr;
     }
 
+    // A layer of a shared store.
+    Impl(sycl::queue & q, ExpertTensor u, ExpertTensor d, std::span<const uint64_t> profile, int hot, ExpertTensor cu,
+         ExpertTensor cd, int routes, ExpertStore::Impl & s)
+        : store(&s), queue(q), up(u), down(d), cold_up(cu), cold_down(cd), mixed(cu.tensor),
+          entries((size_t) (u.tensor->ne[2] + (cu.first ? cu.tensor->ne[2] : 0))) {
+        if (profile.size() != entries.size()) throw std::runtime_error("mistral5: invalid expert profile");
+        ranked.resize(entries.size());
+        std::iota(ranked.begin(), ranked.end(), 0);
+        std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return profile[a] > profile[b]; });
+        const double total = std::accumulate(profile.begin(), profile.end(), 0.0);
+        for (const auto n : profile) share.push_back(total ? (float) std::min(1.0, n / total * routes) : 0.0f);
+        const int native = cu.first ? cu.first : cu.tensor ? hot : (int) entries.size();
+        for (int i = 0; i < native; ++i) entries[cu.first ? i : ranked[i]].hot = true;
+        layer_index = (int) s.layers.size();
+        s.layers.push_back(this);
+        s.experts = (int) entries.size();
+        for (const float p : share) {
+            s.score.push_back(s.seed * p);
+            s.where.push_back(-1);
+            s.place.push_back(-1);
+            s.pinned.push_back(0);
+        }
+        s.clock.push_back(0);
+    }
+
     ~Impl() { release(); }
+
+    size_t bytes(int expert) const {
+        return matrix_bytes(*up.tensor, format(*up.tensor, expert)) + matrix_bytes(*down.tensor, format(*down.tensor, expert));
+    }
+    // Where an expert is, whoever owns the memory.
+    int key(int expert) const { return layer_index * store->experts + expert; }
+    bool on_gpu(int expert) const { return store ? store->where[key(expert)] == ExpertStore::Impl::vram : entries[expert].slot >= 0; }
+    bool in_ram(int expert) const { return store ? store->where[key(expert)] == ExpertStore::Impl::ram : entries[expert].hslot >= 0; }
+    ExpertWeights gpu_weights(int expert) const {
+        return store ? weights_at(expert, store->at(ExpertStore::Impl::vram, store->place[key(expert)]))
+                     : weights(expert, pools[entries[expert].hot ? 0 : 1], entries[expert].slot);
+    }
+    const uint8_t * ram_data(int expert) {
+        return store ? store->at(ExpertStore::Impl::ram, store->place[key(expert)]) : host_data(entries[expert]);
+    }
 
     uint32_t format(const GgufTensor & t, int expert) const {
         if (cold_up.tensor && !entries[expert].hot) return &t == up.tensor ? cold_up.tensor->type : cold_down.tensor->type;
@@ -570,7 +862,7 @@ struct ExpertStream {
     static bool done(const sycl::event & e) {
         return e.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
     }
-    static size_t bytes(const Cache & c, int expert) { return c.pools[c.entries[expert].hot ? 0 : 1].slot_bytes; }
+    static size_t bytes(const Cache & c, int expert) { return c.bytes(expert); }
     static bool usable(const Cache & c) {
         return !c.ranked.empty() && (c.cold_up.tensor || (!c.mixed && c.up.tensor->type == q::IQ2_XXS));
     }
@@ -593,6 +885,7 @@ struct ExpertStream {
 
     void expect(Cache * c, int tokens) {
         size_t slot = 0;
+        if (c->store) slot = 2 * c->store->unit;
         for (const auto & pool : c->pools) slot = std::max(slot, pool.slot_bytes);
         slot = (slot + 4095) / 4096 * 4096;
         if (slot > bank_bytes || slot > host_bytes)
@@ -619,8 +912,7 @@ struct ExpertStream {
             // Tokens of one text share experts, so count them as a third as many independent draws, a sixth in a
             // short chunk: there a wrong guess costs more than the head start gains.
             if (t.cache->share[e] * t.tokens < (t.tokens < 1024 ? 6 : 3) * 3.0f) break;  // under 95%
-            const auto & entry = t.cache->entries[e];
-            if (entry.slot < 0) (entry.hslot >= 0 ? t.ram : t.ssd).push_back(e);
+            if (!t.cache->on_gpu(e)) (t.cache->in_ram(e) ? t.ram : t.ssd).push_back(e);
         }
     }
 
@@ -705,7 +997,7 @@ struct ExpertStream {
             }
             while (!target.ram.empty()) {
                 const int id = target.ram.front();
-                if (!put(target.cache, id, target.cache->host_data(target.cache->entries[id]), none, guess)) break;
+                if (!put(target.cache, id, target.cache->ram_data(id), none, guess)) break;
                 target.ram.pop_front();
                 progress = true;
             }
@@ -734,14 +1026,15 @@ struct ExpertStream {
         std::vector<int> ram, ssd;
         for (size_t i = 0; i < tasks.size(); ++i) {
             auto & e = cache.entries[tasks[i].id];
-            if (e.slot >= 0) {
+            if (cache.on_gpu(tasks[i].id)) {
                 e.gpu_at = ++cache.clock;
                 resident.push_back(i);
                 continue;
             }
             ++to_run;
-            if (e.hslot >= 0) e.host_at = ++cache.clock;
-            if (!coming(&cache, tasks[i].id)) (e.hslot >= 0 ? ram : ssd).push_back(tasks[i].id);
+            const bool in_ram = cache.in_ram(tasks[i].id);
+            if (in_ram) e.host_at = ++cache.clock;
+            if (!coming(&cache, tasks[i].id)) (in_ram ? ram : ssd).push_back(tasks[i].id);
         }
         target.ram.assign(ram.begin(), ram.end());
         target.ssd.assign(ssd.begin(), ssd.end());
@@ -754,8 +1047,7 @@ struct ExpertStream {
         const auto mark = [&] { return queued.emplace_back(cache.queue.ext_oneapi_submit_barrier()); };
         for (size_t j = 0; j < resident.size(); ++j) {
             const auto & t = tasks[resident[j]];
-            const auto & e = cache.entries[t.id];
-            run(t, cache.weights(t.id, cache.pools[e.hot ? 0 : 1], e.slot), j + 1 == resident.size());
+            run(t, cache.gpu_weights(t.id), j + 1 == resident.size());
         }
         if (!resident.empty()) mark();
         const auto execute = [&](Bank & bank) {
@@ -831,7 +1123,214 @@ ExpertCache::ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down
     : impl_(std::make_unique<Impl>(queue, up, down, device_bytes, host_bytes, profile, hot_count, mixed, cold_up,
                                    cold_down, native_host_bytes, routes)) {}
 
+ExpertCache::ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, std::span<const uint64_t> profile,
+                         int hot_count, ExpertTensor cold_up, ExpertTensor cold_down, int routes, ExpertStore & store)
+    : impl_(std::make_unique<Impl>(queue, up, down, profile, hot_count, cold_up, cold_down, routes, *store.impl_)) {}
+
 ExpertCache::~ExpertCache() = default;
+
+bool ExpertCache::stored() const { return impl_->store; }
+
+void ExpertStore::Impl::load(ExpertReaders::Impl & readers, Key k) {
+    auto * dest = claim(k);
+    ++pinned[k];
+    auto done = std::make_shared<std::promise<void>>();
+    loading.emplace(k, done->get_future().share());
+    readers.submit(ExpertReaders::Impl::Job([c = layers[k / experts], id = k % experts, dest, done] {
+        try {
+            c->read_into(id, dest);
+            done->set_value();
+        } catch (...) {
+            done->set_exception(std::current_exception());
+        }
+        return PackedExpert{};
+    }));
+}
+
+void ExpertCache::expect(ExpertReaders & readers, std::span<const int> experts) {
+    auto & store = *impl_->store;
+    store.retire();
+    int room = 4 - (int) store.loading.size();
+    for (const int e : experts)
+        if (const int k = impl_->key(e); room > 0 && store.where[k] < 0) store.load(*readers.impl_, k), --room;
+}
+
+ExpertCache::Visit ExpertCache::begin(ExpertReaders & readers, std::span<const ExpertTask> tasks, ExpertStats & stats) {
+    auto & cache = *impl_;
+    auto & store = *cache.store;
+    Visit visit;
+    store.retire();
+    for (const auto & t : tasks) {
+        ++store.pinned[cache.key(t.id)];
+        if (store.busy(cache.key(t.id))) store.settle();
+    }
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        const int id = tasks[i].id;
+        if (cache.on_gpu(id)) {
+            ++stats.gpu_hits;
+            visit.gpu.push_back({i, cache.gpu_weights(id)});
+        } else if (cache.in_ram(id) && !store.loading.count(cache.key(id))) {
+            ++stats.host_hits;
+            visit.ram.push_back({i, cache.weights_at(id, cache.ram_data(id))});
+        } else {
+            const int k = cache.key(id);
+            if (!store.loading.count(k)) ++stats.reads, store.load(*readers.impl_, k);
+            else ++stats.prefetched;
+            visit.reads.push_back({i, cache.weights_at(id, cache.ram_data(id)), store.loading.at(k)});
+        }
+    }
+    // The bus and the CPU share the RAM experts so that both finish early. 2-bit experts are the CPU's slowest and the
+    // bus's fastest. Swaps on the way keep the bus.
+    if (store.swaps.empty() && visit.ram.size() > 1) {
+        const auto big = [&](const auto & r) { return store.big(cache.key(tasks[r.first].id)); };
+        std::stable_partition(visit.ram.begin(), visit.ram.end(), big);
+        double cpu = 0, bus = 0;
+        for (const auto & r : visit.ram) cpu += big(r) ? store.cpu_big : store.cpu_small;
+        auto & copy = readers.impl_->stream->copy;
+        for (int unit = 0; visit.ram.size() > 1;) {
+            const auto & r = visit.ram.back();
+            const bool b = big(r);
+            const double less = b ? store.cpu_big : store.cpu_small, more = b ? store.bus_big : store.bus_small;
+            if (std::max(cpu - less, bus + more) >= cpu || unit + 1 + b > store.lane_units) break;
+            cpu -= less, bus += more;
+            const int id = tasks[r.first].id;
+            auto * dest = store.lanes + unit * store.unit;
+            visit.uploaded = copy.memcpy(dest, r.second.up, cache.bytes(id));
+            ++stats.admitted;
+            visit.gpu.push_back({r.first, cache.weights_at(id, dest)});
+            visit.ram.pop_back();
+            unit += 1 + b;
+        }
+    }
+    return visit;
+}
+
+void ExpertCache::end(ExpertReaders & readers, std::span<const ExpertTask> tasks, int tokens, ExpertStats & stats) {
+    auto & cache = *impl_;
+    auto & store = *cache.store;
+    store.count(cache.layer_index, tasks, tokens);
+    auto & copy = readers.impl_->stream->copy;
+    int moved = 0;
+    for (const auto & t : tasks) {
+        const int k = cache.key(t.id);
+        if (moved < 2 && !store.busy(k) && store.promote(copy, k)) ++moved, ++stats.admitted;
+    }
+    for (const auto & t : tasks) --store.pinned[cache.key(t.id)];
+}
+
+size_t ExpertStore::Impl::bytes(Key k) const { return layers[k / experts]->bytes(k % experts); }
+
+ExpertStore::ExpertStore(sycl::queue & queue, size_t unit, size_t device, size_t host)
+    : impl_(std::make_unique<Impl>(queue, unit, device, host)) {}
+ExpertStore::~ExpertStore() = default;
+bool ExpertStore::complete() const { return std::ranges::none_of(impl_->where, [](int8_t t) { return t < 0; }); }
+size_t ExpertStore::device_bytes() const { return impl_->tiers[Impl::vram].frames.size() * 2 * impl_->unit; }
+size_t ExpertStore::host_bytes() const { return impl_->tiers[Impl::ram].frames.size() * 2 * impl_->unit; }
+
+std::vector<void *> ExpertStore::reserve(std::span<const size_t> sizes) {
+    auto & s = *impl_;
+    auto & tier = s.tiers[Impl::vram];
+    const size_t frame = 2 * s.unit, n = tier.frames.size();
+    std::vector<size_t> used(tier.chunks.size());
+    std::vector<void *> at(sizes.size());
+    std::vector<int> order(sizes.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sizes[a] > sizes[b]; });
+    for (const int i : order) {
+        size_t c = 0;
+        const size_t bytes = (sizes[i] + 4095) / 4096 * 4096;
+        while (c < used.size() && used[c] + bytes > std::min(tier.per_chunk, n - c * tier.per_chunk) * frame) ++c;
+        if (c == used.size()) return {};
+        at[i] = tier.chunks[c] + used[c];
+        used[c] += bytes;
+    }
+    s.loan.assign(n, 0);
+    for (size_t f = 0; f < n; ++f) s.loan[f] = f % tier.per_chunk * frame < used[f / tier.per_chunk];
+    return at;
+}
+
+void ExpertStore::lend(sycl::queue & copy) {
+    auto & s = *impl_;
+    if (s.lent || s.loan.empty()) return;
+    s.settle();
+    auto & tier = s.tiers[Impl::vram];
+    for (size_t f = 0; f < s.loan.size(); ++f) {
+        if (!s.loan[f]) continue;
+        s.link(Impl::vram, (int) f, false);
+        const auto x = std::exchange(tier.frames[f], {-1, -1});
+        for (const auto k : x) if (k >= 0) s.where[k] = -1;
+        const double worth = s.value(Impl::ram, x[0]) + (Impl::one(x) ? 0.0 : s.value(Impl::ram, x[1]));
+        const auto v = s.victim(Impl::ram, true);
+        if (v.unit < 0 || v.score >= worth) continue;
+        s.link(Impl::ram, v.unit / 2, false);
+        auto & y = s.tiers[Impl::ram].frames[v.unit / 2];
+        for (const auto k : y) if (k >= 0) s.where[k] = -1;
+        y = x;
+        for (int h = 1; h >= 0; --h) if (y[h] >= 0) s.where[y[h]] = Impl::ram, s.place[y[h]] = v.unit + h;
+        s.link(Impl::ram, v.unit / 2, true);
+        copy.memcpy(s.at(Impl::ram, v.unit), s.at(Impl::vram, 2 * (int) f), 2 * s.unit);
+    }
+    copy.wait_and_throw();
+    s.lent = true;
+}
+
+void ExpertStore::take_back() {
+    auto & s = *impl_;
+    if (!std::exchange(s.lent, false)) return;
+    for (size_t f = 0; f < s.loan.size(); ++f) if (s.loan[f]) s.link(Impl::vram, (int) f, true);
+}
+
+size_t ExpertStore::preload(ExpertReaders & readers) {
+    auto & s = *impl_;
+    std::vector<int> order(s.score.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return s.score[a] * (s.big(a) ? 1 : 2) > s.score[b] * (s.big(b) ? 1 : 2);
+    });
+    size_t loaded = 0;
+    struct Load { std::future<PackedExpert> ready; const uint8_t * staged; uint8_t * dest; size_t bytes; };
+    std::deque<Load> inflight;
+    const size_t window = std::max<size_t>(readers.impl_->workers.size() * 2, 1);
+    std::vector<uint8_t> staging(window * 2 * s.unit);
+    size_t turn = 0;
+    const auto finish = [&] {
+        auto l = std::move(inflight.front());
+        inflight.pop_front();
+        l.ready.get();
+        if (l.staged) s.queue.memcpy(l.dest, l.staged, l.bytes).wait_and_throw();
+    };
+    std::array<int, 2> next{}, half{-1, -1};
+    try {
+        for (const int k : order) {
+            const bool big = s.big(k);
+            for (const int t : {Impl::vram, Impl::ram}) {
+                int unit;
+                if (!big && half[t] >= 0) unit = std::exchange(half[t], -1);
+                else if (next[t] < (int) s.tiers[t].frames.size()) {
+                    unit = 2 * next[t]++;
+                    if (!big) half[t] = unit + 1;
+                } else continue;
+                s.set(t, unit, k);
+                if (inflight.size() == window) finish();
+                auto * dest = s.at(t, unit);
+                auto * to = t == Impl::vram ? staging.data() + turn++ % window * 2 * s.unit : dest;
+                inflight.push_back({readers.impl_->submit(ExpertReaders::Impl::Job([c = s.layers[k / s.experts], id = k % s.experts, to] {
+                                        c->read_into(id, to);
+                                        return PackedExpert{};
+                                    })), t == Impl::vram ? to : nullptr, dest, s.bytes(k)});
+                if (t == Impl::ram) loaded += s.bytes(k);
+                break;
+            }
+        }
+        while (!inflight.empty()) finish();
+    } catch (...) {
+        for (auto & l : inflight) if (l.ready.valid()) l.ready.wait();
+        throw;
+    }
+    for (const int t : {Impl::ram, Impl::vram})
+        for (int f = 0; f < (int) s.tiers[t].frames.size(); ++f) s.link(t, f, true);
+    return loaded;
+}
 
 size_t ExpertCache::preload(ExpertReaders & readers) {
     auto & pool = *readers.impl_;
@@ -907,6 +1406,20 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
     auto & pool = *readers.impl_;
     auto & cache = *impl_;
     pool.stats = &stats;
+    if (cache.store) {  // a prompt: placements stay, but its routes count for the decode that follows
+        auto & store = *cache.store;
+        if (!pool.stream || host_input) throw std::runtime_error("mistral5: the shared expert store needs expert streaming");
+        store.settle();
+        for (const auto & t : tasks) ++(cache.on_gpu(t.id) ? stats.gpu_hits : cache.in_ram(t.id) ? stats.host_hits : stats.reads);
+        store.count(cache.layer_index, tasks, tokens);
+        try {
+            pool.stream->visit(cache, tasks, run, idle_work);
+        } catch (...) {
+            pool.stream->reset();
+            throw;
+        }
+        return;
+    }
     cache.protect = protect;
     // Routing counts decide placement (GPU, zero-copy, CPU) and, with protect, eviction order.
     if ((cache.since_decay += tokens) >= 64) {
@@ -1051,11 +1564,13 @@ size_t ExpertCache::device_bytes() const {
 }
 
 int ExpertCache::tier(int expert) const {
+    if (impl_->store) return impl_->on_gpu(expert) ? 0 : impl_->in_ram(expert) ? 1 : 2;
     const auto & e = impl_->entries.at(expert);
     return e.slot >= 0 ? 0 : e.hslot >= 0 ? 1 : 2;
 }
 
 int ExpertCache::gpu_slots() const {
+    if (impl_->store) return 1 << 30;
     int slots = 1 << 30;
     for (const auto & pool : impl_->pools)
         if (!pool.owners.empty()) slots = std::min(slots, (int) pool.owners.size());
@@ -1071,6 +1586,7 @@ size_t ExpertCache::host_bytes() const {
 }
 
 void ExpertCache::prefetch(std::span<const int32_t> experts) {
+    if (impl_->store) return;
     int remaining = 2;  // Avoid flooding the SSD with guesses while the current layer is still reading.
     for (int expert : experts) {
         auto & e = impl_->entries.at(expert);

@@ -18,7 +18,7 @@ void quantize_blocks(sycl::queue & q, const float * x, int n, int8_t * xq, float
 
 // y[o * rows_e + r] = row r of the matrix at bases[s] . x_o, with o = map[s] (s without a map) and x_o the int8
 // input at block offset (o / x_div) * x_slot_blocks (0: all slots share one input; x_div: slots an input). Matrices are `rows_e` rows of `cols`
-// values in `type`. The map (device memory) lets experts of different formats write one rank-ordered output.
+// values in `type`; slots whose base is null are skipped. The map (device memory) lets experts of different formats write one rank-ordered output.
 void expert_matvec(sycl::queue & q, uint32_t type, const uint8_t * const * bases, size_t row_bytes, int cols,
                    int rows_e, int slots, const int8_t * xq, const float * xd, int x_slot_blocks, float * y,
                    const int32_t * map = nullptr, int x_div = 1);
