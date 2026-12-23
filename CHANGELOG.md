@@ -52,6 +52,7 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - Experimental Nano expert skipping (`ARCANGEL_MISTRAL5_SKIP`, off by default): decode drops light routed experts that are not on the GPU. IQ2_XXS reached 53 tok/s plain and 59 with MTP, Hybrid 179 28 instead of 18, but Hybrid 179 passed 20 of 30 Python tests instead of 26. See [Nano tuning](docs/mistral5.md).
 - `./install.sh --setup nano-xxs --mtp` downloads the standalone MTP head (3.29 GiB). MTP drafts now default to a 4-bit draft head, an 8-bit MTP KV cache and one routed expert.
 - Nano can compute RAM-resident experts on the CPU while waiting for other experts to load from disk during decode.
+- Mistral 5 Nano reads long prompts about twice as fast on IQ2_XXS and Hybrid 179 (8,192 tokens on a B580): FP16 XMX expert kernels, experts streamed ahead across layers and 8,192-token chunks. Prompts of 32 to 128 tokens read about 15 to 35% faster.
 - Faster Mistral 5 Nano prefill on IQ2_XXS and Hybrid 179. The engine groups expert work, overlaps weight transfers and selects sparse attention keys on the GPU. Larger automatic chunks and FP16 dense projections can change generated tokens. See [Nano tuning](docs/mistral5.md) for controls.
 
 ## v1.3.0

@@ -35,6 +35,9 @@ struct ExpertTask {
 
 struct ExpertStats {
     uint64_t gpu_hits = 0, host_hits = 0, reads = 0, cpu = 0, zero_copy = 0, admitted = 0, skipped = 0;
+    // Streamed prompt visits: their wall time, the time in them without a queued kernel / upload / read, and bytes moved.
+    double stream_ms = 0, gpu_idle_ms = 0, copy_idle_ms = 0, read_idle_ms = 0;
+    uint64_t read_bytes = 0, upload_bytes = 0;
     double get_ms = 0, cpu_wait_ms = 0, read_wait_ms = 0, sync_ms = 0;
     uint64_t syncs = 0, demoted = 0;  // host time fetching weights (SSD waits, copies, uploads) and waiting for CPU experts
 };
@@ -46,15 +49,22 @@ struct ExpertPolicy {
     bool cpu_mxfp4 = true;  // hybrid only
 };
 
+struct ExpertStream;
+
 // Shared by all layers of one engine. Only the inference thread touches cache ownership.
 class ExpertReaders {
 public:
+    static constexpr int stream_tokens = 32;  // prompts from here on stream their experts
     ExpertReaders(int threads, bool gpu_pack, ExpertPolicy policy = {});
     ~ExpertReaders();
     // The caller waited for the whole queue: every host slot the GPU read so far may be reused.
     void drained();
     // Shared staging buffers for pipelined native expert uploads during long prompts.
-    void stream_buffers(sycl::queue * copy, uint8_t * device, uint8_t * host, size_t bytes);
+    void stream_buffers(sycl::queue * copy, uint8_t * device, size_t bytes, uint8_t * host, size_t host_bytes, size_t banks);
+    // A long prompt's coming visits in order, so weights can load layers ahead (pump: whenever the host would wait).
+    void expect(class ExpertCache & cache, int tokens, ExpertStats & stats);
+    bool pump();
+    void stream_reset();
     // Uploads on a second queue (nullptr: the cache's queue). The caller orders the kernels that read them after it.
     void copy_queue(sycl::queue * queue);
     // Diagnostics: collect the upload events (nullptr: off).
@@ -62,6 +72,7 @@ public:
     std::chrono::steady_clock::time_point first_upload() const;
 private:
     friend class ExpertCache;
+    friend struct ExpertStream;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -73,7 +84,7 @@ class ExpertCache {
 public:
     ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
                 std::span<const uint64_t> profile, int hot_count, bool mixed, ExpertTensor cold_up = {},
-                ExpertTensor cold_down = {}, size_t native_host_bytes = SIZE_MAX);
+                ExpertTensor cold_down = {}, size_t native_host_bytes = SIZE_MAX, int routes = 1);
     ~ExpertCache();
 
     // Tasks are distinct and visited by residency tier. When the final argument to run is true,
@@ -83,7 +94,12 @@ public:
                float * host_output, float * device_output, ExpertStats & stats,
                const std::function<void(const ExpertTask &, ExpertWeights, bool)> & run,
                int cpu_max = 0, std::vector<std::pair<size_t, ExpertWeights>> * cpu_claims = nullptr,
-               const std::function<void()> & before_read_wait = {});
+               const std::function<void()> & before_read_wait = {}, const std::function<bool()> & idle_work = {},
+               const std::function<void()> & launch = {});
+    // idle_work: a prompt chunk's streamed visit calls it whenever the GPU would wait for weights. It submits a step
+    // of work that does not depend on the experts, or returns false when none is left.
+    // launch: submits every expert handed to run so far. With it, a visit that is not streamed lets run hold experts
+    // back to launch them together (its last argument is then false), and calls launch before their weights change.
     // With cpu_max > 0, visit hands up to cpu_max RAM-resident (not GPU) tasks to the caller instead of running them:
     // (task index, pinned host weights), the coldest first. They stay pinned in RAM until release_cpu.
     void release_cpu(std::span<const int> experts);
@@ -99,6 +115,8 @@ public:
     size_t host_slots() const;  // experts the RAM tier can hold
 
 private:
+    friend class ExpertReaders;
+    friend struct ExpertStream;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

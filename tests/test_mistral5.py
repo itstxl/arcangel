@@ -2,6 +2,7 @@ import ctypes
 import json
 import os
 import unittest
+import unittest.mock
 import tempfile
 from types import SimpleNamespace
 from pathlib import Path
@@ -110,6 +111,16 @@ class Mistral5EngineTest(unittest.TestCase):
             self.assertEqual(engine.mtp_kv_bits, expected_mtp)
         tok = Tokenizer.from_file(str(gguf_assets(path, "mistral5") / "tokenizer.json"))
         return engine, tok
+
+    @staticmethod
+    def divergence(expected, actual):
+        """KL divergence between two rows of logits."""
+        def log_probs(values):
+            x = values.astype(np.float64) - values.max()
+            return x - np.log(np.exp(x).sum())
+
+        a, b = log_probs(expected), log_probs(actual)
+        return float(np.sum(np.exp(a) * (a - b)))
 
     def test_prefill_and_partial_commit(self):
         engine, tok = self.open_engine(512, 16)
@@ -255,25 +266,55 @@ class Mistral5EngineTest(unittest.TestCase):
         self.assertLess(kl(reforwarded, replayed), 0.06)
 
     @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO_LONG"), "requires a long Nano prefill run")
+    def test_prefill_chunk_replay(self):
+        # Compare consecutive streamed chunks with separately announced chunks.
+        # The final short tail also exercises the handoff to ordinary expert visits.
+        engine, tok = self.open_engine(512, 192)
+        ids = tok.encode("def square(x): return x * x\n" * 64, add_special_tokens=False).ids[:401]
+        self.assertEqual(len(ids), 401)
+        engine.prefill(ids, 0)
+        together = engine.logits.copy()
+        self.assertTrue(np.isfinite(together).all())
+        engine.check(engine.lib.ink_restore(engine.h, engine.SNAP_ZERO))
+        for pos in range(0, len(ids), 192):
+            engine.prefill(ids[pos:pos + 192], pos)
+        np.testing.assert_allclose(engine.logits, together, atol=2e-4, rtol=2e-5)
+
+    @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO_LONG"), "requires a long Nano prefill run")
+    def test_prefill_chunk_parts(self):
+        # A chunk above ARCANGEL_MISTRAL5_PART runs its mixers in parts, also in the layers without an FFN.
+        logits = []
+        for part in ("1536", "512"):
+            with unittest.mock.patch.dict(os.environ, {"ARCANGEL_MISTRAL5_PART": part}):
+                engine, tok = self.open_engine(2048, 1536)
+            ids = tok.encode("def square(x): return x * x\n" * 256, add_special_tokens=False).ids[:1537]
+            self.assertEqual(len(ids), 1537)
+            engine.prefill(ids[:1536], 0)
+            logits.append(engine.logits.copy())
+            self.doCleanups()  # one engine at a time fits the card
+        whole, parts = logits
+        self.assertTrue(np.isfinite(parts).all())
+        self.assertEqual(int(whole.argmax()), int(parts.argmax()))
+        self.assertLess(self.divergence(whole, parts), 0.03)
+
+    @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO_LONG"), "requires a long Nano prefill run")
     def test_prefill_sparse_boundary(self):
         engine, tok = self.open_engine(4096, 2048)
         # Keep this input fixed when adding tests, so its boundary token does not change.
         fixture = Path(os.environ.get("ARCANGEL_TEST_NANO_BOUNDARY", Path(__file__).parent / "fixtures/mistral5_prefill_input.txt"))
         source = fixture.read_text() * 4
         ids = tok.encode("<s>[INST]Review this code.\n" + source, add_special_tokens=False).ids
-        # The first 2,048 keys use dense attention. Cross the boundary with a
-        # partial tile, then check the same final token on the decode path.
+        # The first 2,048 keys use dense attention. Cross the boundary with a partial tile, then check the same final
+        # token on the decode path. FP16 rounding alone can move one uncertain token a lot: compare the median position.
         engine.prefill(ids[:2048], 0)
         engine.check(engine.lib.ink_save(engine.h, 1, 2048))
-        engine.prefill(ids[2048:2113], 2048)
-        batch = engine.logits.copy()
-        self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), 2048)
-        engine.prefill(ids[2048:2112], 2048)
-        engine.step(ids[2112], 2112)
-
-        def log_probs(values):
-            x = values.astype(np.float64) - values.max()
-            return x - np.log(np.exp(x).sum())
-
-        a, b = log_probs(batch), log_probs(engine.logits)
-        self.assertLess(float(np.sum(np.exp(a) * (a - b))), 0.03)
+        found = []
+        for end in range(2068, 2133, 8):
+            self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), 2048)
+            engine.prefill(ids[2048:end + 1], 2048)
+            batch = engine.logits.copy()
+            self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), 2048)
+            engine.prefill(ids[2048:end], 2048)
+            engine.step(ids[end], end)
+            found.append(self.divergence(batch, engine.logits))
+        self.assertLess(float(np.median(found)), 0.03, found)

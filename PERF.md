@@ -1,5 +1,27 @@
 # Performance notes
 
+## Mistral 5 Nano prompt reading: experts streamed across layers (2026-12-23, B580)
+
+Uncached prefill of C++ source, 98,304 context, 14 GiB expert RAM, the `nano-q4.routes` profile, NVMe at PCIe 3.0 x4
+(`bench/mistral5_prefill.py`, tok/s: first pass / median of the next two). "Before" is commit `bffcc58`; the 8K Hybrid 179
+rows ran twice, the "before" IQ2_XXS rows and Hybrid 4K are two passes.
+
+| Prompt | IQ2_XXS before | IQ2_XXS now | Hybrid 179 before | Hybrid 179 now |
+|---|---|---|---|---|
+| 4,096 tokens | 1,037 / 1,063 | 1,672 / 1,887 | 830 / 852 | 978 / 1,050 |
+| 8,192 tokens | 1,020 / 1,032 | 2,011 / 2,114 | 840 / 850 | 1,651 / 1,737 |
+
+- FP16 XMX kernels run up to 64 experts in a launch. One thread drives SSD reads, uploads and kernels together and loads
+  likely experts of the next layers ahead. The mixers and shared FFNs fill the waits for weights.
+- An 8,192-token chunk reads each routed expert once, so it needs half the SSD reads per token of two 4,096-token chunks.
+- Short prompts (seconds, median of 6 new prompts, before -> now): IQ2_XXS 32 tokens 0.33 -> 0.21, 64 0.47 -> 0.33,
+  120 0.67 -> 0.47. Hybrid 179 0.61 -> 0.50, 0.90 -> 0.77, 1.33 -> 1.11. The exception is Hybrid 179 around 200 tokens,
+  1.23 -> 1.33: the larger chunk buffers leave about 350 MiB less VRAM for experts.
+- Quality against the old build: over 256 source tokens after an 8K prompt the mean NLL changed by -0.015 +- 0.038
+  (IQ2_XXS) and -0.007 +- 0.028 (Hybrid 179), with 122 and 108 correct next tokens against 123 and 109. FP16 activations
+  replace int8 ones, so generated tokens can differ.
+- Decode is unchanged within run-to-run noise.
+
 ## Mistral 5 Nano fresh-code decode: kernels, expert skipping and MTP (2026-12-21, B580)
 
 Same benchmark as the next section (`bench/mistral5_decode.py --case fresh --tokens 192 --warmup 64 --context 98304`,

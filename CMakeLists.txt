@@ -67,20 +67,23 @@ target_link_options(inkcore PUBLIC ${INK_SYCL_LINK_FLAGS})
 # int8 dot products as the packed SPIR-V instruction: sycl::ext::oneapi::dot_acc is byte-wise C++ that IGC
 # turns into dp4a plus 4 byte moves per operand (decode expert gate-up -13..27%, bit-identical results)
 option(INK_SPV_DOT "int8 dot products through SPV_KHR_integer_dot_product" ON)
+# Nano's prompt kernels feed XMX from registers and read whole 2D blocks (src/mistral5_kernels.cpp).
+set(_ink_spv_ext "+SPV_INTEL_subgroup_matrix_multiply_accumulate,+SPV_INTEL_2d_block_io")
 if(INK_SPV_DOT)
   target_compile_definitions(inkcore PUBLIC INK_SPV_DOT)
-  # one -Xspirv-translator=<target> per device target: with several (the release image builds bmg_g21, bmg_g31 and
-  # lnl_m) icpx refuses the untargeted form
-  if(INK_AOT)
-    string(REPLACE "," ";" _ink_spv_targets "${INK_AOT_TARGETS}")
-    list(TRANSFORM _ink_spv_targets PREPEND "intel_gpu_")
-  else()
-    set(_ink_spv_targets spir64)
-  endif()
-  foreach(_t IN LISTS _ink_spv_targets)
-    target_link_options(inkcore PUBLIC "SHELL:-Xspirv-translator=${_t} -spirv-ext=+SPV_KHR_integer_dot_product")
-  endforeach()
+  string(APPEND _ink_spv_ext ",+SPV_KHR_integer_dot_product")
 endif()
+# one -Xspirv-translator=<target> per device target: with several (the release image builds bmg_g21, bmg_g31 and
+# lnl_m) icpx refuses the untargeted form
+if(INK_AOT)
+  string(REPLACE "," ";" _ink_spv_targets "${INK_AOT_TARGETS}")
+  list(TRANSFORM _ink_spv_targets PREPEND "intel_gpu_")
+else()
+  set(_ink_spv_targets spir64)
+endif()
+foreach(_t IN LISTS _ink_spv_targets)
+  target_link_options(inkcore PUBLIC "SHELL:-Xspirv-translator=${_t} -spirv-ext=${_ink_spv_ext}")
+endforeach()
 # Prompt GEMMs through oneMKL (2.7x faster prompt reading): on when oneMKL's SYCL BLAS is found (install.sh installs it;
 # -DINK_MKL=OFF builds without it). The library's directory goes into the run path, so it loads without setvars.sh.
 file(GLOB _ink_mkl_versions /opt/intel/oneapi/mkl/*/lib)  # without setvars.sh (e.g. the Docker build)

@@ -4,12 +4,27 @@
 #include "quant.h"
 #include "quant_tables.h"
 
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
 #include <stdexcept>
 #include <string>
+
+// The sub-group's own matrix and 2D block instructions: joint_matrix can only fill a matrix from memory.
+typedef uint16_t v8us __attribute__((ext_vector_type(8)));
+typedef int32_t v8i __attribute__((ext_vector_type(8)));
+typedef int32_t v2i __attribute__((ext_vector_type(2)));
+typedef float v8f __attribute__((ext_vector_type(8)));
+#ifdef __SYCL_DEVICE_ONLY__
+extern SYCL_EXTERNAL v8f __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int, v8us, v8i, v8f, int);
+extern SYCL_EXTERNAL void __spirv_Subgroup2DBlockLoadINTEL(int, int, int, int, const __attribute__((opencl_global)) void *, int, int, int, v2i, void *);
+extern SYCL_EXTERNAL void __spirv_Subgroup2DBlockStoreINTEL(int, int, int, int, const void *, __attribute__((opencl_global)) void *, int, int, int, v2i);
+#endif
 
 namespace ink::mistral5 {
 
 namespace {
+
+[[maybe_unused]] constexpr int fp16_operands = 0x400 | 0x800;  // MatrixAPackedFloat16 | MatrixBPackedFloat16
 
 inline int32_t ld32(const uint8_t * p) {  // 2-byte aligned (IQ2_XXS's 66-byte blocks)
     const auto * h = (const uint16_t *) p;
@@ -121,213 +136,179 @@ void launch(sycl::queue & q, const uint8_t * const * bases, size_t rb, int cols,
 }
 
 
-// A decoded 32-value unit: 8 words of 4 int8 weights and the unit's scale (IQ2_XXS, MXFP4).
-struct Unit {
-    int32_t w[8];
-    float d;
+namespace sx = sycl::ext::oneapi::experimental;
+using half = sycl::half;
+
+// bytes of a 256-column chunk of a row and its SLM stride in dwords (+3 bytes of misalignment, multiple of 4)
+template <uint32_t T> constexpr int chunk_bytes() { return T == q::IQ2_XXS ? 66 : T == q::MXFP4 ? 136 : 84; }
+template <uint32_t T> constexpr int chunk_words() { return ((chunk_bytes<T>() + 3 + 3) / 4 + 3) / 4 * 4; }
+[[maybe_unused]] inline uint32_t sign2(uint32_t s) { return ((s << 15) | (s << 30)) & 0x80008000u; }
+// 32 weights of unit u (of 8) of the row staged at r (off: its byte misalignment), as 16 VNNI half pairs
+template <uint32_t T> inline void unit_slm(const uint32_t * r, int off, int u, const uint32_t * grid, uint32_t * dst) {
+    auto scaled = [](uint32_t bits, half d) { return sycl::bit_cast<uint32_t>(sycl::bit_cast<sycl::vec<half, 2>>(bits) * d); };
+    if constexpr (T == q::IQ2_XXS) {
+        const uint32_t head = r[0] >> (8 * off);
+        const int p = off + 2 + 8 * u;
+        const auto w = *(const sycl::vec<uint32_t, 3> *) (r + p / 4);
+        const bool sh = p & 2;
+        const uint32_t a0 = sh ? (w[0] >> 16) | (w[1] << 16) : w[0], a1 = sh ? (w[1] >> 16) | (w[2] << 16) : w[1];
+        const half d = (half) (h2f_bits((uint16_t) head) * (0.5f + (float) (a1 >> 28)) * 0.25f);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const auto v = *(const sycl::uint4 *) (grid + 4 * ((a0 >> (8 * l)) & 0xFF));
+            const uint32_t s = q::ksign8((a1 >> (7 * l)) & 127);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) dst[4 * l + k] = scaled(v[k] ^ sign2(s >> (2 * k)), d);
+        }
+    } else if constexpr (T == q::MXFP4) {
+        const int p = off + 17 * u, sh = 8 * (p & 3);
+        const auto lo = *(const sycl::uint4 *) (r + p / 4);
+        const uint32_t w4 = r[p / 4 + 4];
+        const uint32_t w[5] = {lo[0], lo[1], lo[2], lo[3], w4};
+        const half d = (half) (q::e8m0_half((uint8_t) (w[0] >> sh)) * 32768.0f);
+        // eem as a half's exponent and top mantissa bit: the same small-float rules, scaled by 2^-15
+        auto pair = [](uint32_t x) { return ((x & 0x00070007u) << 9) | ((x & 0x00080008u) << 12); };
+        const int s1 = sh + 8;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {  // code bytes 4k..4k+3
+            const uint32_t c = s1 == 32 ? w[k + 1] : (w[k] >> s1) | (w[k + 1] << (32 - s1));
+            const uint32_t a = (c & 0xFFu) | ((c & 0xFF00u) << 8), b = ((c >> 16) & 0xFFu) | ((c >> 8) & 0xFF0000u);
+            dst[2 * k] = scaled(pair(a), d);
+            dst[2 * k + 1] = scaled(pair(b), d);
+            dst[8 + 2 * k] = scaled(pair(a >> 4), d);
+            dst[9 + 2 * k] = scaled(pair(b >> 4), d);
+        }
+    } else {
+        const int hf = u / 4, j = u % 4;
+        const uint32_t dd = r[20];
+        const float d = h2f_bits((uint16_t) dd), dm = h2f_bits((uint16_t) (dd >> 16));
+        const uint32_t c = r[2 * hf + j / 2] >> (16 * (j % 2));
+        const auto q0 = *(const sycl::uint4 *) (r + 4 + 8 * hf), q1 = *(const sycl::uint4 *) (r + 8 + 8 * hf);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t cc = c >> (8 * h);
+            const half sc = (half) (d * (cc & 15)), mn = (half) (dm * ((cc >> 4) & 15));
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = (h ? q1 : q0)[w] >> (2 * j);
+#pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const uint32_t vv = v >> (16 * z);
+                    const sycl::vec<half, 2> o{(half) (uint16_t) (vv & 3) * sc - mn, (half) (uint16_t) ((vv >> 8) & 3) * sc - mn};
+                    dst[8 * h + 2 * w + z] = sycl::bit_cast<uint32_t>(o);
+                }
+            }
+        }
+    }
+}
+
+// One sub-group: 16 rows of an expert by up to XT routed tokens. Rows are staged in SLM a 256-column chunk at a time (a
+// gather down a column touches a cache line a row), decoded to scaled FP16 pairs in registers and fed to XMX.
+template <uint32_t T, int XT, int GRF, bool Up> struct ExpertTiles {
+    static constexpr int SGW = 16;
+    ExpertGroup group;
+    size_t rb;
+    int cols, tiles, slices, rows, height;
+    const half * x;
+    half * y;
+    sycl::local_accessor<uint32_t, 1> grid, stage;
+    auto get(sx::properties_tag) const { return sx::properties{sycl::ext::intel::experimental::grf_size<GRF>, sx::sub_group_size<16>}; }
+    void operator()([[maybe_unused]] sycl::nd_item<1> it) const {
+#ifdef __SYCL_DEVICE_ONLY__
+        const auto sg = it.get_sub_group();
+        if constexpr (T == q::IQ2_XXS) {
+            for (int i = (int) it.get_local_id(0); i < 1024; i += 16 * SGW) {
+                auto bits = [](uint64_t v) { return (uint32_t) sycl::bit_cast<uint16_t>((half) (float) (v & 0xFF)); };
+                const uint64_t v = tables::iq2xxs_grid[i / 4] >> (16 * (i % 4));
+                grid[i] = bits(v) | (bits(v >> 8) << 16);
+            }
+            sycl::group_barrier(it.get_group());
+        }
+        const int lane = (int) sg.get_local_id()[0], sgid = (int) sg.get_group_id()[0];
+        const int gi = (int) it.get_group(0) * SGW + sgid, ti = gi / slices, r0 = (gi % slices) * 16;
+        if (ti >= tiles) return;
+        int e = 0;
+        while (e + 1 < group.size && group.entries[e + 1].tile <= ti) ++e;
+        const auto & entry = group.entries[e];
+        const int p0 = (ti - entry.tile) * XT, y0 = entry.offset + p0;
+        constexpr int M = XT / 8, BH = XT < 32 ? XT : 32, CB = chunk_bytes<T>(), CW = chunk_words<T>();
+        const int live = (sycl::min(XT, entry.count - p0) + 7) / 8;
+        const uint8_t * w = entry.base + (size_t) r0 * rb;
+        uint32_t * st = &stage[(size_t) sgid * CW * 16];
+        v8f acc[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc[m] = v8f(0.0f);
+        const auto * xg = (const __attribute__((opencl_global)) void *) x;
+        for (int c = 0, u = 0; c < cols / 256; ++c) {
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const auto src = (uintptr_t) (w + (size_t) r * rb + (size_t) c * CB);
+                const auto * p = (const uint32_t *) (src & ~(uintptr_t) 3);
+                const int words = (int) ((src & 3) + CB + 3) / 4;
+#pragma unroll
+                for (int o = 0; o < CW; o += 16) if (o + lane < words) st[r * CW + o + lane] = p[o + lane];
+            }
+            sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::sub_group);
+            const int off = (int) ((uintptr_t) (w + (size_t) lane * rb + (size_t) c * CB) & 3);
+            for (int k8 = 0; k8 < 8; ++k8, ++u) {
+                // Whole tiles of activations, issued before the decode that overlaps their latency.
+                uint16_t a[(M + 3) / 4][2 * BH];
+                __spirv_Subgroup2DBlockLoadINTEL(2, 16, BH, 2, xg, cols * 2, height, cols * 2, v2i{u * 32, y0}, &a[0][0]);
+#pragma unroll
+                for (int g = 1; g < M / 4; ++g)
+                    if (live > 4 * g) __spirv_Subgroup2DBlockLoadINTEL(2, 16, 32, 2, xg, cols * 2, height, cols * 2, v2i{u * 32, y0 + 32 * g}, &a[g][0]);
+                uint32_t v[16];
+                unit_slm<T>(st + lane * CW, off, k8, &grid[0], v);
+                v8i b0, b1;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) { b0[k] = (int) v[k]; b1[k] = (int) v[8 + k]; }
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    if (m >= live) break;
+                    v8us a0, a1;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) { a0[r] = a[m / 4][(m % 4) * 8 + r]; a1[r] = a[m / 4][BH + (m % 4) * 8 + r]; }
+                    acc[m] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, a0, b0, acc[m], fp16_operands);
+                    acc[m] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, a1, b1, acc[m], fp16_operands);
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            if (m >= live) break;
+            v8us o;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float z = acc[m][r];
+                if constexpr (Up) {
+                    z = sycl::fmax(0.0f, 16.0f * sycl::tanh(z / 16.0f));
+                    z *= z;
+                }
+                o[r] = sycl::bit_cast<uint16_t>((half) z);
+            }
+            __spirv_Subgroup2DBlockStoreINTEL(2, 16, 8, 1, &o, (__attribute__((opencl_global)) void *) y, rows * 2, height, rows * 2, v2i{r0, y0 + m * 8});
+        }
+#endif
+    }
 };
 
-template <uint32_t T> inline Unit unit_decode(const uint8_t * row, int u, const uint64_t * grid) {
-    Unit o;
-    if constexpr (T == q::MXFP4) {
-        const uint8_t * b = row + (size_t) u * 17;
-        for (int k = 0; k < 4; ++k) {
-            uint32_t lo = 0, hi = 0;
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t v = (uint32_t) grid[b[1 + 4 * k + j]];
-                lo |= (v & 0xFFu) << (8 * j);
-                hi |= ((v >> 8) & 0xFFu) << (8 * j);
-            }
-            o.w[k] = (int32_t) lo;
-            o.w[4 + k] = (int32_t) hi;
-        }
-        o.d = q::e8m0_half(b[0]);
-    } else {
-        const uint8_t * b = row + (size_t) (u / 8) * 66;
-        const uint8_t * p = b + 2 + 8 * (u % 8);
-        const uint32_t a0 = (uint32_t) ld32(p), a1 = (uint32_t) ld32(p + 4);
-        for (int l = 0; l < 4; ++l) {
-            const uint64_t g = grid[(a0 >> (8 * l)) & 0xFF];
-            const uint32_t s = q::ksign8((a1 >> (7 * l)) & 127);
-            o.w[2 * l] = signed4((uint32_t) g, byte_mask4(s & 0xF));
-            o.w[2 * l + 1] = signed4((uint32_t) (g >> 32), byte_mask4(s >> 4));
-        }
-        o.d = h2f_bits(*(const uint16_t *) b) * (0.5f + (float) (a1 >> 28)) * 0.25f;
+template <uint32_t T, int XT, int GRF, bool Up>
+void tiles_launch(sycl::queue & q, ExpertGroup group, size_t rb, int cols, int rows, const half * x, half * y) {
+    using Kernel = ExpertTiles<T, XT, GRF, Up>;
+    int tiles = 0;
+    for (int e = 0; e < group.size; ++e) {
+        group.entries[e].tile = tiles;
+        tiles += (group.entries[e].count + XT - 1) / XT;
     }
-    return o;
-}
-
-inline int32_t unit_isum(const Unit & w, const int8_t * x) {
-    const sycl::int4 * xv = (const sycl::int4 *) x;
-    const sycl::int4 x0 = xv[0], x1 = xv[1];
-    // Words in value order: IQ2_XXS word i holds values 4i..; MXFP4 words k and 4 + k values 4k.. and 16 + 4k..
-    int32_t s = 0;
-    for (int k = 0; k < 4; ++k) s = dp4a(w.w[k], x0[k], s);
-    for (int k = 0; k < 4; ++k) s = dp4a(w.w[4 + k], x1[k], s);
-    return s;
-}
-
-// IQ2_XXS has one scale per 32 values, matching an int8 XMX reduction.
-// As in Qwen4's k_xmm8, stage a 128-column panel with packed int8 weights.
-namespace xmx = sycl::ext::oneapi::experimental::matrix;
-template <uint32_t T> void expert_xmx(sycl::queue & q, ExpertGroup group, size_t rb, int cols, int rows, const int32_t * in,
-             const int32_t * out, const int8_t * xq, const float * xd, float * y) {
-    constexpr int XMT = 2, XT = 32 * XMT, XR = 64, XK = 128;
-    static_assert(XT == ExpertGroup::tile_size);
-    const int rtiles = rows / XR, ntiles = group.tiles;
-    q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<int8_t, 1> sA(XT * XK, cgh);
-        sycl::local_accessor<float, 1> sD(XT * 4, cgh);
-        sycl::local_accessor<uint32_t, 1> sB(XK / 4 * XR, cgh);
-        sycl::local_accessor<float, 1> sW(4 * XR, cgh);
-        sycl::local_accessor<uint64_t, 1> g(256, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) rtiles * ntiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-            const int index = it.get_local_id(0);
-            if constexpr (T == q::IQ2_XXS) g[index] = tables::iq2xxs_grid[index];
-            else g[index] = (uint8_t) tables::kvalues_fp4[index & 15] | ((uint64_t) (uint8_t) tables::kvalues_fp4[index >> 4] << 8);
-            sycl::group_barrier(it.get_group());
-            const auto sg = it.get_sub_group();
-            const int gi = (int) it.get_group(0), t = (int) it.get_local_id(0), sgid = (int) sg.get_group_id()[0];
-            const int rt = gi % rtiles, ti = gi / rtiles;
-            const int row_base = rt * XR;
-            int e = 0;
-            while (e + 1 < group.size && group.entries[e + 1].tile <= ti) ++e;
-            const auto & entry = group.entries[e];
-            const auto * base = entry.base;
-            const int p0 = (ti - entry.tile) * XT, cnt = sycl::min(XT, entry.count - p0);
-            const int sm = sgid / 4, sn = sgid % 4;
-            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> acc[XMT];
-            for (int m = 0; m < XMT; ++m) xmx::joint_matrix_fill(sg, acc[m], 0.0f);
-            const int n = t % XR, stp = t / XR;
-            const int r = row_base + n;
-            auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>();
-            auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
-                reinterpret_cast<int8_t *>(sB.template get_multi_ptr<sycl::access::decorated::no>().get()));
-            const int nb = cols / 32;
-            for (int k0 = 0; k0 < cols; k0 += XK) {
-                // activations: XT rows x XK int8 (16 bytes an item) and their block scales
-                for (int i = t; i < XT * XK / 16; i += WG) {
-                    const int u = i / (XK / 16), c = k0 + (i % (XK / 16)) * 16;
-                    sycl::int4 v(0);
-                    if (u < cnt) {
-                        const int row = in ? in[entry.start + p0 + u] : entry.offset + p0 + u;
-                        v = *(const sycl::int4 *) (xq + (size_t) row * cols + c);
-                    }
-                    *(sycl::int4 *) &sA[u * XK + (i % (XK / 16)) * 16] = v;
-                }
-                for (int i = t; i < XT * 4; i += WG) {
-                    const int u = i / 4, kb = i % 4;
-                    float d = 0.0f;
-                    if (u < cnt) {
-                        const int row = in ? in[entry.start + p0 + u] : entry.offset + p0 + u;
-                        d = xd[(size_t) row * nb + k0 / 32 + kb];
-                    }
-                    sD[i] = d;
-                }
-                // weights: one 32-value block a work-item, its 8 words in packed rows (k / 4) of the tile
-                const Unit b = unit_decode<T>(base + (size_t) r * rb, k0 / 32 + stp, &g[0]);
-#pragma unroll
-                for (int k = 0; k < 8; ++k) sB[(stp * 8 + k) * XR + n] = (uint32_t) b.w[k];
-                sW[stp * XR + n] = b.d;
-                sycl::group_barrier(it.get_group());
-#pragma unroll
-                for (int kb = 0; kb < XK / 32; ++kb) {
-                    xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::b, 32, 16, xmx::layout::ext_intel_packed> mb;
-                    xmx::joint_matrix_load(sg, mb, pB + (size_t) kb * 8 * XR * 4 + sn * 64, 4 * XR);
-#pragma unroll
-                    for (int m = 0; m < XMT; ++m) {
-                        const int tok0 = (sm * XMT + m) * 8;
-                        xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::a, 8, 32, xmx::layout::row_major> ma;
-                        xmx::joint_matrix_load(sg, ma, pA + tok0 * XK + kb * 32, XK);
-                        xmx::joint_matrix<sycl::sub_group, int32_t, xmx::use::accumulator, 8, 16> ai;
-                        xmx::joint_matrix_fill(sg, ai, 0);
-                        xmx::joint_matrix_mad(sg, ai, ma, mb, ai);
-                        float tmp[8];
-                        int j = 0;
-                        sycl::ext::intel::experimental::matrix::joint_matrix_apply(sg, ai, [&](int32_t & v, size_t row, size_t col) {
-                            tmp[j++] = (float) v * sD[(tok0 + (int) row) * 4 + kb] * sW[kb * XR + sn * 16 + (int) col];
-                        });
-                        j = 0;
-                        xmx::joint_matrix_apply(sg, acc[m], [&](float & f) { f += tmp[j++]; });
-                    }
-                }
-                sycl::group_barrier(it.get_group());
-            }
-            // Write each accumulator directly to its routed token. Avoid
-            // staging an extra 16 KiB tile in local memory just for scatter.
-            for (int m = 0; m < XMT; ++m) {
-                const int tok0 = (sm * XMT + m) * 8;
-                sycl::ext::intel::experimental::matrix::joint_matrix_apply(
-                    sg, acc[m], [&](float & v, size_t row, size_t col) {
-                        const int u = tok0 + (int) row;
-                        if (u < cnt) {
-                            const int dest = out ? out[entry.start + p0 + u] : entry.offset + p0 + u;
-                            y[(size_t) dest * rows + row_base + sn * 16 + col] = v;
-                        }
-                    });
-            }
-        });
-    });
-}
-
-// One expert's rows for `count` routed tokens: y[out[j]] = W . x[in[j]], NT tokens a pass reusing each decoded unit.
-template <uint32_t T, int LPR, int NT>
-void launch_tokens(sycl::queue & q, const uint8_t * base, size_t rb, int cols, int rows, int count, const int32_t * in,
-                   const int32_t * out, const int8_t * xq, const float * xd, float * y) {
-    constexpr int RPS = SG / LPR, ROWS_WG = (WG / SG) * RPS;
-    const int units = cols / unit_values<T>(), xb = cols / 32;
-    const size_t groups = ((size_t) rows + ROWS_WG - 1) / ROWS_WG;
+    // Clamp the final 32-row block load to the group's actual padded extent.
+    const auto & last = group.entries[group.size - 1];
+    const int height = last.offset + (last.count + 7) / 8 * 8;
+    const int slices = rows / 16;
+    const size_t groups = ((size_t) slices * tiles + Kernel::SGW - 1) / Kernel::SGW;
     q.submit([&](sycl::handler & h) {
-        sycl::local_accessor<uint64_t, 1> grid(T == q::IQ2_XXS || T == q::MXFP4 ? 256 : 1, h);
-        h.parallel_for(sycl::nd_range<1>(groups * ((count + NT - 1) / NT) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-            uint64_t * g = &grid[0];
-            if constexpr (T == q::IQ2_XXS) {
-                for (int i = (int) it.get_local_id(0); i < 256; i += WG) g[i] = tables::iq2xxs_grid[i];
-                sycl::group_barrier(it.get_group());
-            } else if constexpr (T == q::MXFP4) {
-                for (int i = (int) it.get_local_id(0); i < 256; i += WG)
-                    g[i] = (uint64_t) (uint8_t) tables::kvalues_fp4[i & 0xF] | ((uint64_t) (uint8_t) tables::kvalues_fp4[i >> 4] << 8);
-                sycl::group_barrier(it.get_group());
-            }
-            const auto sg = it.get_sub_group();
-            const int lane = (int) sg.get_local_id()[0], sub = lane / LPR, ll = lane % LPR;
-            const int r = (int) (((it.get_group(0) % groups) * (WG / SG) + sg.get_group_id()[0]) * RPS + sub);
-            const bool live = r < rows;
-            const uint8_t * w = base + (size_t) (live ? r : 0) * rb;
-            // Split popular experts across token tiles as well as rows, keeping the GPU busy.
-            const int t0 = (int) (it.get_group(0) / groups) * NT;
-            {
-                float acc[NT];
-                size_t xo[NT];
-#pragma unroll
-                for (int j = 0; j < NT; ++j) {
-                    acc[j] = 0.0f;
-                    const int k = t0 + j < count ? t0 + j : t0;
-                    xo[j] = (size_t) (in ? in[k] : k) * xb;
-                }
-                if (live) {
-                    for (int u = ll; u < units; u += LPR) {
-                        if constexpr (T == q::Q2_K) {
-#pragma unroll
-                            for (int j = 0; j < NT; ++j)
-                                if (t0 + j < count) acc[j] += unit_dot<T>(w, u, xq + 32 * xo[j], xd + xo[j], g);
-                        } else {
-                            const Unit d = unit_decode<T>(w, u, g);
-#pragma unroll
-                            for (int j = 0; j < NT; ++j)
-                                if (t0 + j < count)
-                                    acc[j] += xd[xo[j] + u] * d.d * (float) unit_isum(d, xq + 32 * (xo[j] + u));
-                        }
-                    }
-                }
-#pragma unroll
-                for (int j = 0; j < NT; ++j) {
-                    float a = acc[j];
-                    for (int off = LPR / 2; off > 0; off /= 2) a += sycl::permute_group_by_xor(sg, a, off);
-                    if (live && ll == 0 && t0 + j < count) y[(size_t) (out ? out[t0 + j] : t0 + j) * rows + r] = a;
-                }
-            }
-        });
+        sycl::local_accessor<uint32_t, 1> grid(T == q::IQ2_XXS ? 1024 : 1, h), stage(Kernel::SGW * 16 * chunk_words<T>(), h);
+        h.parallel_for(sycl::nd_range<1>(groups * Kernel::SGW * 16, Kernel::SGW * 16),
+                       Kernel{group, rb, cols, tiles, slices, rows, height, x, y, grid, stage});
     });
 }
 
@@ -377,36 +358,101 @@ void expert_matvec(sycl::queue & q, uint32_t type, const uint8_t * const * bases
     }
 }
 
-void expert_group(sycl::queue & q, uint32_t type, ExpertGroup group, size_t rb, int cols, int rows,
-                  const int32_t * in, const int32_t * out, const int8_t * xq, const float * xd, float * y) {
-    if (type == q::IQ2_XXS) expert_xmx<q::IQ2_XXS>(q, group, rb, cols, rows, in, out, xq, xd, y);
-    else if (type == q::MXFP4) expert_xmx<q::MXFP4>(q, group, rb, cols, rows, in, out, xq, xd, y);
+bool expert_tiles_supported(uint32_t type, int cols, int rows) {
+    return expert_kernel_supported(type) && cols % 256 == 0 && rows % 256 == 0;
+}
+
+void gather_rows(sycl::queue & q, const ExpertGroup & group, int total, const float * src, const int32_t * in, half * dst, int cols) {
+    constexpr int lanes = 64;
+    q.parallel_for(sycl::nd_range<1>((size_t) total * lanes, lanes), [=](sycl::nd_item<1> it) {
+        const int r = (int) it.get_group(0);
+        int e = 0;
+        while (e + 1 < group.size && group.entries[e + 1].offset <= r) ++e;
+        const int j = r - group.entries[e].offset;
+        if (j >= group.entries[e].count) return;
+        const auto * s = (const sycl::float4 *) (src + (size_t) in[group.entries[e].start + j] * cols);
+        auto * d = (sycl::vec<half, 4> *) (dst + (size_t) r * cols);
+        for (int c = (int) it.get_local_id(0); c < cols / 4; c += lanes) d[c] = s[c].convert<half>();
+    });
+}
+
+void expert_tiles(sycl::queue & q, uint32_t type, ExpertGroup group, size_t rb, int cols, int rows, const half * x,
+                  half * y, bool activate) {
+    auto run = [&]<uint32_t T, int XT, int GRF>() {
+        if (activate) tiles_launch<T, XT, GRF, true>(q, group, rb, cols, rows, x, y);
+        else tiles_launch<T, XT, GRF, false>(q, group, rb, cols, rows, x, y);
+    };
+    // Short prompts route a token or two to most experts: load 8 rows of activations for them, not 32.
+    int small = 0, large = 0;
+    for (int e = 0; e < group.size; ++e) {
+        small += (group.entries[e].count + 7) / 8;
+        large += (group.entries[e].count + 31) / 32;
+    }
+    const bool narrow = small * 4 <= large * 5;
+    if (type == q::IQ2_XXS) narrow ? run.template operator()<q::IQ2_XXS, 8, 128>() : run.template operator()<q::IQ2_XXS, 32, 128>();
+    else if (type == q::Q2_K) narrow ? run.template operator()<q::Q2_K, 8, 128>() : run.template operator()<q::Q2_K, 32, 128>();
+    // MXFP4's decode costs more: share it between more tokens at twice the registers.
+    else if (type == q::MXFP4) narrow ? run.template operator()<q::MXFP4, 8, 128>() : run.template operator()<q::MXFP4, 64, 256>();
     else throw std::invalid_argument("unsupported grouped expert format");
 }
 
-void expert_tokens(sycl::queue & q, uint32_t type, const uint8_t * base, size_t rb, int cols, int rows, int count,
-                   const int32_t * in, const int32_t * out, const int8_t * xq, const float * xd, float * y) {
-    if (count <= 0) return;
-    if ((type == q::IQ2_XXS || type == q::MXFP4) && count >= ExpertGroup::threshold && rows % 64 == 0 && cols % 256 == 0) {
-        ExpertGroup group;
-        group.append(base, 0, 0, count);
-        return expert_group(q, type, group, rb, cols, rows, in, out, xq, xd, y);
-    }
-    constexpr int NT = 8;
-    if (type == q::MXFP4) {
-        if (cols / 32 <= 32) launch_tokens<q::MXFP4, 8, NT>(q, base, rb, cols, rows, count, in, out, xq, xd, y);
-        else launch_tokens<q::MXFP4, 16, NT>(q, base, rb, cols, rows, count, in, out, xq, xd, y);
-    } else if (type == q::IQ2_XXS) {
-        if (cols % 256) throw std::runtime_error("mistral5: IQ2_XXS expert width");
-        if (cols / 32 <= 32) launch_tokens<q::IQ2_XXS, 8, NT>(q, base, rb, cols, rows, count, in, out, xq, xd, y);
-        else launch_tokens<q::IQ2_XXS, 16, NT>(q, base, rb, cols, rows, count, in, out, xq, xd, y);
-    } else if (type == q::Q2_K) {
-        if (cols % 256) throw std::runtime_error("mistral5: Q2_K expert width");
-        if (cols / 128 <= 8) launch_tokens<q::Q2_K, 4, NT>(q, base, rb, cols, rows, count, in, out, xq, xd, y);
-        else launch_tokens<q::Q2_K, 16, NT>(q, base, rb, cols, rows, count, in, out, xq, xd, y);
-    } else {
-        throw std::runtime_error("mistral5: no expert kernel for format " + std::to_string(type));
-    }
+void recurrent_chunk(sycl::queue & q, const RecurrentChunk & r) {
+    // A sub-group owns two value columns, so they share the key and query loads.
+    constexpr int KW = 128, VW = 64, ST = 3, C = 2, E = KW / 32;
+    const auto [query, key, value, decay, write, gate, state, out, groups, count] = r;
+    const int keys = groups * KW, vals = groups * VW;
+    q.parallel_for(sycl::nd_range<1>((size_t) vals / C * 32, 32), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const auto sg = it.get_sub_group();
+        const int c0 = (int) it.get_group(0) * C, h = c0 / VW, i = (int) it.get_local_id(0);
+        auto load = [&](const float * p, float * d) {
+#pragma unroll
+            for (int j = 0; j < E; ++j)
+                sx::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(p + j * 32), d[j],
+                               sx::properties{sx::contiguous_memory, sx::full_group});
+        };
+        auto project = [&](const float (&s)[C][E], const float * k) {
+            sycl::vec<float, C> d;
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                float z = 0;
+#pragma unroll
+                for (int j = 0; j < E; ++j) z = sycl::mad(s[c][j], k[j], z);
+                d[c] = z;
+            }
+            return sycl::reduce_over_group(sg, d, sycl::plus<>());
+        };
+        float s[C][E], k[E];
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int j = 0; j < E; ++j) s[c][j] = state[(size_t) (c0 + c) * KW + i + j * 32];
+        for (int t = 0; t < count; ++t) {
+            float carry = decay[t * groups + h];  // applied with the first step's update
+#pragma unroll
+            for (int st = 0; st < ST; ++st) {
+                load(key + (size_t) (t * ST + st) * keys + h * KW, k);
+                const auto target = *(const sycl::vec<float, C> *) (value + (size_t) (t * ST + st) * vals + c0);
+                const auto error = (target - project(s, k) * carry) * write[(t * ST + st) * groups + h];
+#pragma unroll
+                for (int c = 0; c < C; ++c) {
+                    const float ec = error[c];
+#pragma unroll
+                    for (int j = 0; j < E; ++j) s[c][j] = sycl::mad(k[j], ec, s[c][j] * carry);
+                }
+                carry = 1.0f;
+            }
+            load(query + (size_t) t * keys + h * KW, k);
+            const auto sum = project(s, k);
+            if (i < C) {
+                const float z = gate[(size_t) t * vals + c0 + i];
+                out[(size_t) t * vals + c0 + i] = sum[i] * sycl::rsqrt((float) KW) * z / (1.0f + sycl::exp(-z));
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int j = 0; j < E; ++j) state[(size_t) (c0 + c) * KW + i + j * 32] = s[c][j];
+    });
 }
 
 }  // namespace ink::mistral5

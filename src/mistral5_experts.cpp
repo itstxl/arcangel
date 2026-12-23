@@ -9,6 +9,7 @@
 #include <cstring>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -86,6 +87,8 @@ void quantize_mxfp4_q2(const uint8_t * source, uint8_t * target, size_t elements
     }
 }
 
+struct ExpertStream;
+
 struct ExpertReaders::Impl {
     using Job = std::packaged_task<PackedExpert()>;
     std::mutex mutex;
@@ -96,27 +99,28 @@ struct ExpertReaders::Impl {
     uint8_t * staging = nullptr;
     size_t capacity = 0;
     std::optional<sycl::context> context;
-    sycl::queue * stream = nullptr;
-    uint8_t * stream_device = nullptr, * stream_host = nullptr;
-    size_t stream_bytes = 0;
+    std::unique_ptr<ExpertStream> stream;
     bool gpu_pack = true;
     ExpertPolicy policy;
     // Host slots the GPU may still be reading (zero-copy kernels, asynchronous uploads) carry the sequence number of
     // their last use; `drained` is the highest number known complete. A slot is reused only once its use drained.
     uint64_t zc_seq = 0, drained = 0;
 
-    ~Impl() {
-        if (staging) sycl::free(staging, *context);
-    }
+    ~Impl();
 
     ExpertStats * stats = nullptr;  // the visit's counters (sync timing)
     bool cpu_jobs = false;          // the visit runs CPU experts (they read RAM slots)
     bool prefill = false;           // a multi-token visit: no RAM releases (they would churn the copy-backs)
+    // The visit's experts whose kernels wait to be launched together. They go before anything overwrites their weights,
+    // and before a drain counts their RAM slots as read.
+    const std::function<void()> * launch = nullptr;
+    void launch_pending() const { if (launch && *launch) (*launch)(); }
     sycl::queue * copy = nullptr;   // the upload queue, when not the compute queue
     std::vector<sycl::event> * traced = nullptr;
     std::chrono::steady_clock::time_point first_upload{};
     sycl::queue & uploads(sycl::queue & compute) { return copy ? *copy : compute; }
     void sync(sycl::queue & queue) {
+        launch_pending();
         const uint64_t seq = zc_seq;
         const auto t0 = std::chrono::steady_clock::now();
         if (copy) copy->wait_and_throw();
@@ -130,6 +134,7 @@ struct ExpertReaders::Impl {
 
     // A pinned source is copied asynchronously (the caller marks its slot busy); a pageable one is waited for.
     sycl::event upload(sycl::queue & queue, uint8_t * target, const uint8_t * source, size_t bytes, bool convert, bool pinned) {
+        if (!pinned) launch_pending();
         if (!convert) {
             auto done = queue.memcpy(target, source, bytes);
             if (traced) {
@@ -195,13 +200,6 @@ struct ExpertReaders::Impl {
 
 ExpertReaders::ExpertReaders(int threads, bool pack, ExpertPolicy policy)
     : impl_(std::make_unique<Impl>(threads, pack, policy)) {}
-ExpertReaders::~ExpertReaders() = default;
-void ExpertReaders::stream_buffers(sycl::queue * copy, uint8_t * device, uint8_t * host, size_t bytes) {
-    impl_->stream = copy;
-    impl_->stream_device = device;
-    impl_->stream_host = host;
-    impl_->stream_bytes = bytes;
-}
 void ExpertReaders::drained() { impl_->drained = impl_->zc_seq; }
 void ExpertReaders::copy_queue(sycl::queue * queue) { impl_->copy = queue; }
 void ExpertReaders::trace_uploads(std::vector<sycl::event> * events) { impl_->traced = events; }
@@ -235,10 +233,11 @@ struct ExpertCache::Impl {
     bool protect = false;
     std::vector<Entry> entries;
     std::vector<int> ranked;  // most routed first (the profile), else by id
+    std::vector<float> share;  // the profile: how often a token routes to each expert
     std::array<Pool, 2> pools, hosts;  // [0] native precision, [1] 2-bit cold experts (mixed mode)
 
     Impl(sycl::queue & q, ExpertTensor u, ExpertTensor d, size_t vram, size_t ram, std::span<const uint64_t> profile,
-         int hot, bool quantize, ExpertTensor cu, ExpertTensor cd, size_t native_host)
+         int hot, bool quantize, ExpertTensor cu, ExpertTensor cd, size_t native_host, int routes)
         : queue(q), up(u), down(d), cold_up(cu), cold_down(cd),
           mixed(cu.tensor || (quantize && (up.tensor->type == q::MXFP4 || down.tensor->type == q::MXFP4))),
           entries((size_t) (up.tensor->ne[2] + (cu.first ? cu.tensor->ne[2] : 0))) {
@@ -251,6 +250,9 @@ struct ExpertCache::Impl {
                 entries[i].hits = (unsigned) (16.0 * profile[i] / peak);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return profile[a] > profile[b]; });
             if (peak) ranked = order;
+            // Every token routes to the same number of experts, and none to one expert twice.
+            const double total = std::accumulate(profile.begin(), profile.end(), 0.0);
+            for (const auto n : profile) share.push_back(total ? (float) std::min(1.0, n / total * routes) : 0.0f);
         }
         // A single-file hybrid numbers its hot experts first: they are the native tensor's.
         const int native = cold_up.first ? cold_up.first : mixed ? std::min(hot, (int) entries.size()) : (int) entries.size();
@@ -322,7 +324,10 @@ struct ExpertCache::Impl {
     int id(const Entry & e) const { return (int) (&e - entries.data()); }
 
     ExpertWeights weights(int expert, const Pool & pool, int slot) const {
-        const auto * base = pool.data + (size_t) slot * pool.slot_bytes;
+        return weights_at(expert, pool.data + (size_t) slot * pool.slot_bytes);
+    }
+
+    ExpertWeights weights_at(int expert, const uint8_t * base) const {
         const uint32_t up_type = format(*up.tensor, expert), down_type = format(*down.tensor, expert);
         return {base, base + matrix_bytes(*up.tensor, up_type), up_type, down_type};
     }
@@ -435,6 +440,7 @@ struct ExpertCache::Impl {
         const int index = (int) (slot - pool.owners.begin());
         if (*slot >= 0) {
             auto & old = entries[*slot];
+            if (old.layer) r.launch_pending();
             if (old.hslot < 0 && (converted(*slot) || old.released) && take_host_slot(old, r)) {
                 auto & host = hosts[old.hot ? 0 : 1];
                 const auto back = r.uploads(queue).memcpy(host_data(old), pool.data + (size_t) index * pool.slot_bytes, pool.slot_bytes);
@@ -469,6 +475,18 @@ struct ExpertCache::Impl {
         return weights(id(e), pool, index);
     }
 
+    // An expert already stored at its final precision, straight into a pinned upload slot.
+    void read_into(int expert, uint8_t * dest) const {
+        const bool cold = cold_up.tensor && !entries[expert].hot;
+        const auto & u = cold ? cold_up : up, & d = cold ? cold_down : down;
+        const size_t ub = matrix_bytes(*u.tensor, u.tensor->type), db = matrix_bytes(*d.tensor, d.tensor->type);
+        const std::array requests{
+            GgufFile::Read{u.file, u.tensor->data + (size_t) (expert - (cold ? u.first : 0)) * ub, dest, ub, false},
+            GgufFile::Read{d.file, d.tensor->data + (size_t) (expert - (cold ? d.first : 0)) * db, dest + ub, db, false},
+        };
+        GgufFile::read(requests);
+    }
+
     ExpertWeights get(int expert, std::future<PackedExpert> & pending, ExpertReaders::Impl & r, ExpertStats & stats) {
         auto & e = entries.at(expert);
         e.gpu_at = e.host_at = ++clock;
@@ -500,11 +518,318 @@ struct ExpertCache::Impl {
     }
 };
 
+// Long prompts: SSD reads, uploads and kernels in flight at once, across layers. Experts go up in whatever order they
+// are ready, through a ring of device banks that each hold one layer's. The current visit comes first. Ahead of it, the
+// profile picks experts of the next layers that a chunk this long almost surely routes to; a wrong guess costs its
+// transfer only. Cache placements never change here. One thread drives all of it.
+struct ExpertStream {
+    using Cache = ExpertCache::Impl;
+    using Clock = std::chrono::steady_clock;
+    static constexpr int none = -1, window = 3, reserve = 2;  // layers ahead; banks a guess may not take
+    struct Item {
+        int expert;
+        size_t offset;
+    };
+    struct Bank {
+        Cache * cache = nullptr;
+        std::vector<Item> items;
+        size_t used = 0;
+        sycl::event uploaded, consumed;
+        uint64_t seq = 0;
+        bool closed = false, running = false;
+    };
+    struct Read {
+        Cache * cache;  // nullptr: nobody needs it any more
+        int expert, host;
+        std::future<PackedExpert> ready;
+    };
+    struct Target {  // a layer's experts not yet on their way
+        Cache * cache = nullptr;
+        int tokens = 0;
+        bool planned = false;
+        std::deque<int> ram, ssd;
+    };
+    ExpertReaders::Impl & r;
+    sycl::queue & copy;
+    uint8_t * device, * host;
+    size_t bank_bytes, host_slot = 0, host_bytes;
+    std::vector<Bank> banks;
+    std::vector<int> free_hosts;
+    std::deque<std::pair<sycl::event, int>> uploading;  // host slots a copy still reads
+    std::deque<Read> reads;
+    std::deque<Target> targets;  // the visits to come, the current one first
+    bool visiting = false;
+    uint64_t seq = 0;
+    sycl::event last_copy;
+
+    ExpertStream(ExpertReaders::Impl & readers, sycl::queue & c, uint8_t * d, size_t bytes, uint8_t * h, size_t hb, size_t n)
+        : r(readers), copy(c), device(d), host(h), bank_bytes(bytes / std::max<size_t>(n, reserve + 2) / 4096 * 4096), host_bytes(hb),
+          banks(std::max<size_t>(n, reserve + 2)) {}
+    ~ExpertStream() { reset(); }
+
+    static bool done(const sycl::event & e) {
+        return e.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+    }
+    static size_t bytes(const Cache & c, int expert) { return c.pools[c.entries[expert].hot ? 0 : 1].slot_bytes; }
+    static bool usable(const Cache & c) {
+        return !c.ranked.empty() && (c.cold_up.tensor || (!c.mixed && c.up.tensor->type == q::IQ2_XXS));
+    }
+
+    // Forget everything in flight: placements may change afterwards.
+    void reset() noexcept {
+        for (auto & f : reads) if (f.ready.valid()) f.ready.wait();
+        try { copy.wait(); } catch (...) {}
+        for (auto & b : banks) {
+            try { if (b.running) b.consumed.wait(); } catch (...) {}
+            b = Bank{};
+        }
+        reads.clear();
+        uploading.clear();
+        targets.clear();
+        visiting = false;
+        free_hosts.clear();
+        if (host_slot) for (int i = 0; i < (int) (host_bytes / host_slot); ++i) free_hosts.push_back(i);
+    }
+
+    void expect(Cache * c, int tokens) {
+        size_t slot = 0;
+        for (const auto & pool : c->pools) slot = std::max(slot, pool.slot_bytes);
+        slot = (slot + 4095) / 4096 * 4096;
+        if (slot > bank_bytes || slot > host_bytes)
+            throw std::runtime_error("mistral5: stream bank or pinned staging area smaller than one expert");
+        if (slot > host_slot) {
+            if (!targets.empty() || !reads.empty()) reset();
+            host_slot = slot;
+            reset();
+        }
+        targets.push_back({c, tokens, false, {}, {}});
+    }
+
+    bool coming(const Cache * c, int expert) const {
+        for (const auto & b : banks)
+            if (b.cache == c && !b.running)
+                for (const auto & i : b.items) if (i.expert == expert) return true;
+        return std::any_of(reads.begin(), reads.end(), [&](const Read & x) { return x.cache == c && x.expert == expert; });
+    }
+
+    void plan(Target & t) {
+        t.planned = true;
+        if (!usable(*t.cache)) return;
+        for (const int e : t.cache->ranked) {
+            // Tokens of one text share experts, so count them as a third as many independent draws, a sixth in a
+            // short chunk: there a wrong guess costs more than the head start gains.
+            if (t.cache->share[e] * t.tokens < (t.tokens < 1024 ? 6 : 3) * 3.0f) break;  // under 95%
+            const auto & entry = t.cache->entries[e];
+            if (entry.slot < 0) (entry.hslot >= 0 ? t.ram : t.ssd).push_back(e);
+        }
+    }
+
+    Bank * open_bank(Cache * c, size_t need, bool guess) {
+        for (auto & b : banks)
+            if (b.cache == c && !b.closed && !b.running) {
+                if (b.used + need <= bank_bytes) return &b;
+                b.closed = true;
+            }
+        Bank * free = nullptr;
+        int count = 0;
+        for (auto & b : banks) {
+            if (b.running && done(b.consumed)) b = Bank{};
+            if (!b.cache) free = &b, ++count;
+        }
+        if (!free || (guess && count <= reserve)) return nullptr;
+        free->cache = c;
+        free->seq = ++seq;
+        return free;
+    }
+
+    bool put(Cache * c, int expert, const uint8_t * src, int host_id, bool guess) {
+        const size_t live = bytes(*c, expert), room = (live + 255) / 256 * 256;
+        auto * b = open_bank(c, room, guess);
+        if (!b) return false;
+        last_copy = b->uploaded = copy.memcpy(device + (size_t) (b - banks.data()) * bank_bytes + b->used, src, live);
+        b->items.push_back({expert, b->used});
+        b->used += room;
+        if (host_id >= 0) uploading.emplace_back(last_copy, host_id);
+        if (r.stats) {
+            r.stats->upload_bytes += live;
+            if (host_id >= 0) r.stats->read_bytes += live;
+        }
+        return true;
+    }
+
+    // Move everything that can move. Returns whether anything did.
+    bool pump() {
+        bool progress = false;
+        while (!uploading.empty() && done(uploading.front().first)) {
+            free_hosts.push_back(uploading.front().second);
+            uploading.pop_front();
+        }
+        for (auto it = reads.begin(); it != reads.end();) {
+            if (it->cache || it->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                ++it;
+                continue;
+            }
+            free_hosts.push_back(it->host);
+            it = reads.erase(it);
+        }
+        const size_t ahead = std::min(targets.size(), (size_t) window);
+        for (size_t t = 0; t < ahead; ++t) {
+            auto & target = targets[t];
+            if (!target.planned) plan(target);
+            // Reserve a staging slot for an unpredicted miss in the current layer.
+            while (!target.ssd.empty() && free_hosts.size() > (t ? 1u : 0u)) {
+                const int slot = free_hosts.back(), id = target.ssd.front();
+                free_hosts.pop_back();
+                target.ssd.pop_front();
+                auto * dest = host + (size_t) slot * host_slot;
+                reads.push_back({target.cache, id, slot, r.submit(ExpertReaders::Impl::Job([c = target.cache, id, dest] {
+                                     c->read_into(id, dest);
+                                     return PackedExpert{};
+                                 }))});
+                progress = true;
+            }
+        }
+        for (size_t t = 0; t < ahead; ++t) {
+            auto & target = targets[t];
+            const bool guess = t || !visiting;
+            // A finished read first: it holds a slot the SSD could be filling.
+            for (auto it = reads.begin(); it != reads.end();) {
+                if (it->cache != target.cache || it->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    ++it;
+                    continue;
+                }
+                if (!put(it->cache, it->expert, host + (size_t) it->host * host_slot, it->host, guess)) break;
+                it->ready.get();
+                it = reads.erase(it);
+                progress = true;
+            }
+            while (!target.ram.empty()) {
+                const int id = target.ram.front();
+                if (!put(target.cache, id, target.cache->host_data(target.cache->entries[id]), none, guess)) break;
+                target.ram.pop_front();
+                progress = true;
+            }
+        }
+        return progress;
+    }
+
+    void visit(Cache & cache, std::span<const ExpertTask> tasks,
+               const std::function<void(const ExpertTask &, ExpertWeights, bool)> & run,
+               const std::function<bool()> & idle_work) {
+        // Visits that were not announced (or came in another order) start afresh.
+        if (targets.empty() || targets.front().cache != &cache) {
+            reset();
+            expect(&cache, 0);
+        }
+        std::vector<int> task(cache.entries.size(), none);
+        for (size_t i = 0; i < tasks.size(); ++i) task[tasks[i].id] = (int) i;
+        auto & target = targets.front();
+        target.planned = true;
+        target.ram.clear();
+        target.ssd.clear();
+        visiting = true;
+        for (auto & x : reads) if (x.cache == &cache && task[x.expert] < 0) x.cache = nullptr;  // a wrong guess
+        std::vector<size_t> resident;
+        size_t to_run = 0;
+        std::vector<int> ram, ssd;
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            auto & e = cache.entries[tasks[i].id];
+            if (e.slot >= 0) {
+                e.gpu_at = ++cache.clock;
+                resident.push_back(i);
+                continue;
+            }
+            ++to_run;
+            if (e.hslot >= 0) e.host_at = ++cache.clock;
+            if (!coming(&cache, tasks[i].id)) (e.hslot >= 0 ? ram : ssd).push_back(tasks[i].id);
+        }
+        target.ram.assign(ram.begin(), ram.end());
+        target.ssd.assign(ssd.begin(), ssd.end());
+
+        auto & stats = *r.stats;
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        const auto begin = Clock::now();
+        auto last = begin;
+        std::deque<sycl::event> queued;  // compute submissions the GPU has not finished
+        const auto mark = [&] { return queued.emplace_back(cache.queue.ext_oneapi_submit_barrier()); };
+        for (size_t j = 0; j < resident.size(); ++j) {
+            const auto & t = tasks[resident[j]];
+            const auto & e = cache.entries[t.id];
+            run(t, cache.weights(t.id, cache.pools[e.hot ? 0 : 1], e.slot), j + 1 == resident.size());
+        }
+        if (!resident.empty()) mark();
+        const auto execute = [&](Bank & bank) {
+            const auto * base = device + (size_t) (&bank - banks.data()) * bank_bytes;
+            std::vector<const Item *> live;
+            for (const auto & i : bank.items) if (task[i.expert] >= 0) live.push_back(&i);
+            // Keep each format together so hybrid banks launch full tiles.
+            std::stable_partition(live.begin(), live.end(), [&](const Item * i) { return cache.entries[i->expert].hot; });
+            for (size_t j = 0; j < live.size(); ++j)
+                run(tasks[task[live[j]->expert]], cache.weights_at(live[j]->expert, base + live[j]->offset), j + 1 == live.size());
+            to_run -= live.size();
+            bank.closed = bank.running = true;
+            bank.consumed = mark();
+        };
+        bool idle = (bool) idle_work;
+        while (to_run) {
+            const auto t = Clock::now();
+            while (!queued.empty() && done(queued.front())) queued.pop_front();
+            if (queued.empty()) stats.gpu_idle_ms += ms(t - last);
+            if (done(last_copy)) stats.copy_idle_ms += ms(t - last);
+            if (reads.empty()) stats.read_idle_ms += ms(t - last);
+            last = t;
+            bool progress = pump();
+            // Two submissions ahead keep the GPU fed without committing it to work an arriving bank should precede.
+            while (to_run && queued.size() < 2) {
+                Bank * next = nullptr;
+                for (auto & b : banks)
+                    if (b.cache == &cache && !b.running && !b.items.empty() && (!next || b.seq < next->seq)) next = &b;
+                const bool all = target.ram.empty() && target.ssd.empty() &&
+                    std::none_of(reads.begin(), reads.end(), [&](const Read & x) { return x.cache == &cache; });
+                const bool closed = next && (next->closed || all);
+                if (closed && done(next->uploaded)) execute(*next);
+                else if (idle && (idle = idle_work())) mark();
+                else if (closed) {
+                    cache.queue.ext_oneapi_submit_barrier({next->uploaded});
+                    execute(*next);
+                } else if (next && queued.empty() && done(next->uploaded)) execute(*next);  // a part bank beats waiting
+                else break;
+                progress = true;
+            }
+            if (!progress) std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+        // Guesses still on their way for this layer are of no use any more.
+        for (auto & b : banks) if (b.cache == &cache && !b.running) {
+            b.consumed = b.uploaded;
+            b.closed = b.running = true;
+        }
+        visiting = false;
+        targets.pop_front();
+        pump();
+        stats.stream_ms += ms(Clock::now() - begin);
+    }
+};
+
+ExpertReaders::Impl::~Impl() {
+    stream.reset();
+    if (staging) sycl::free(staging, *context);
+}
+ExpertReaders::~ExpertReaders() = default;
+void ExpertReaders::stream_buffers(sycl::queue * copy, uint8_t * device, size_t bytes, uint8_t * host, size_t host_bytes, size_t banks) {
+    impl_->stream = std::make_unique<ExpertStream>(*impl_, *copy, device, bytes, host, host_bytes, banks);
+}
+void ExpertReaders::expect(ExpertCache & cache, int tokens, ExpertStats & stats) {
+    impl_->stats = &stats;
+    if (impl_->stream) impl_->stream->expect(cache.impl_.get(), tokens);
+}
+bool ExpertReaders::pump() { return impl_->stream && impl_->stream->pump(); }
+void ExpertReaders::stream_reset() { if (impl_->stream) impl_->stream->reset(); }
+
 ExpertCache::ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
                          std::span<const uint64_t> profile, int hot_count, bool mixed, ExpertTensor cold_up,
-                         ExpertTensor cold_down, size_t native_host_bytes)
+                         ExpertTensor cold_down, size_t native_host_bytes, int routes)
     : impl_(std::make_unique<Impl>(queue, up, down, device_bytes, host_bytes, profile, hot_count, mixed, cold_up,
-                                   cold_down, native_host_bytes)) {}
+                                   cold_down, native_host_bytes, routes)) {}
 
 ExpertCache::~ExpertCache() = default;
 
@@ -577,7 +902,8 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
                         float * host_output, float * device_output, ExpertStats & stats,
                         const std::function<void(const ExpertTask &, ExpertWeights, bool)> & run,
                         int cpu_max, std::vector<std::pair<size_t, ExpertWeights>> * cpu_claims,
-                        const std::function<void()> & before_read_wait) {
+                        const std::function<void()> & before_read_wait, const std::function<bool()> & idle_work,
+                        const std::function<void()> & launch) {
     auto & pool = *readers.impl_;
     auto & cache = *impl_;
     pool.stats = &stats;
@@ -593,15 +919,19 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
     pool.cpu_jobs = cpu;
     pool.prefill = tokens > 8;
     // Read ahead while the GPU is working through resident experts.
-    const size_t window = pool.workers.empty() ? 1 : tokens >= 128 && pool.stream ? 160 : pool.workers.size() * 2;
+    const size_t window = pool.workers.empty() ? 1 : pool.workers.size() * 2;
     std::vector<std::future<PackedExpert>> pending(tasks.size());
     size_t next = 0, outstanding = 0;
     for (const auto & t : tasks) cache.entries.at(t.id).layer = true;
     struct Unpin {
         std::vector<Impl::Entry> & entries;
         std::span<const ExpertTask> tasks;
-        ~Unpin() { for (const auto & t : tasks) entries[t.id].layer = false; }
-    } unpin{cache.entries, tasks};
+        ExpertReaders::Impl & readers;
+        ~Unpin() {
+            for (const auto & t : tasks) entries[t.id].layer = false;
+            readers.launch = nullptr;
+        }
+    } unpin{cache.entries, tasks, pool};
     try {
         // Reserve RAM hits for the CPU before GPU admissions can displace them. Only singleton routes of experts
         // that are not hot use the CPU; shared experts amortize one GPU read across the batch.
@@ -670,69 +1000,10 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
                 ++outstanding;
             }
         };
+        if (tokens >= ExpertReaders::stream_tokens && pool.stream && !cpu && ExpertStream::usable(cache))
+            return pool.stream->visit(cache, tasks, run, idle_work);
         top_up();
-        // The routing readback drains the previous layer. Within a layer, overlap
-        // transfers with resident work, then rotate three banks of streamed weights.
-        // An upload must finish before its bank is read, and the last projection
-        // must finish before the next upload can overwrite the device bank.
-        constexpr size_t banks = 3;
-        // Use a common stride for both formats but transfer only the live bytes.
-        const size_t bytes = std::max(cache.pools[0].slot_bytes, cache.pools[1].slot_bytes);
-        const size_t batch = pool.stream_bytes / banks / bytes;
-        if (tokens >= 128 && pool.stream && batch && !cpu && !cache.ranked.empty() &&
-            (cache.cold_up.tensor || (!cache.mixed && up.type == q::IQ2_XXS))) {
-            auto & copy = *pool.stream;
-            auto & compute = cache.queue;
-            std::array<sycl::event, banks> uploaded, consumed;
-            size_t first = 0;
-            while (first < order.size() && cache.entries[tasks[order[first]].id].slot >= 0) ++first;
-            const auto resident = [&] {
-                for (size_t j = 0; j < first; ++j) {
-                    const auto & task = tasks[order[j]];
-                    auto & e = cache.entries[task.id];
-                    e.gpu_at = ++cache.clock;
-                    run(task, cache.weights(task.id, cache.pools[e.hot ? 0 : 1], e.slot), j + 1 == first);
-                }
-            };
-            if (first == order.size()) resident();
-            for (size_t start = first, turn = 0; start < order.size(); start += batch, ++turn) {
-                const size_t bank = turn % banks, end = std::min(start + batch, order.size());
-                if (turn >= banks) copy.ext_oneapi_submit_barrier({consumed[bank]});
-                Impl::Pool stage;
-                stage.data = pool.stream_device + bank * batch * bytes;
-                stage.slot_bytes = bytes;
-                bool waited = false;
-                for (size_t j = start; j < end; ++j) {
-                    const size_t i = order[j], offset = (j - start) * bytes;
-                    auto & e = cache.entries[tasks[i].id];
-                    const size_t live = cache.pools[e.hot ? 0 : 1].slot_bytes;
-                    const uint8_t * src;
-                    if (e.hslot >= 0) {
-                        e.host_at = ++cache.clock;
-                        src = cache.host_data(e);
-                    } else {
-                        if (!waited && turn >= banks) uploaded[bank].wait_and_throw();
-                        waited = true;
-                        auto fresh = pending[i].get();
-                        --outstanding;
-                        top_up();
-                        auto * dst = pool.stream_host + bank * batch * bytes + offset;
-                        std::memcpy(dst, fresh.data.get(), live);
-                        src = dst;
-                    }
-                    copy.memcpy(stage.data + offset, src, live);
-                }
-                uploaded[bank] = copy.ext_oneapi_submit_barrier();
-                if (!turn) resident();
-                compute.ext_oneapi_submit_barrier({uploaded[bank]});
-                for (size_t j = start; j < end; ++j) {
-                    const auto & task = tasks[order[j]];
-                    run(task, cache.weights(task.id, stage, (int) (j - start)), j + 1 == end);
-                }
-                consumed[bank] = compute.ext_oneapi_submit_barrier();
-            }
-            return;
-        }
+        pool.launch = &launch;
         bool waited = false;
         for (const size_t i : order) {
             top_up();
@@ -742,12 +1013,15 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
                 if (!waited && before_read_wait) before_read_wait();
                 waited = true;
                 --outstanding;
+                // Give the GPU what is ready before waiting for the SSD.
+                if (pending[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready) pool.launch_pending();
             }
             const auto t0 = std::chrono::steady_clock::now();
             const auto w = cache.get(tasks[i].id, pending[i], pool, stats);
             stats.get_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            run(tasks[i], w, true);
+            run(tasks[i], w, !launch);
         }
+        pool.launch_pending();
         if (cpu) for (size_t i = 0; i < tasks.size(); ++i) {
             auto & e = cache.entries[tasks[i].id];
             if (!e.in_use) continue;
@@ -759,7 +1033,7 @@ void ExpertCache::visit(ExpertReaders & readers, std::span<const ExpertTask> tas
             cache.queue.memcpy(device_output + off, host_output + off, latent * sizeof(float));
         }
     } catch (...) {
-        if (pool.stream) pool.stream->wait();
+        if (pool.stream) pool.stream->reset();
         for (auto & f : pending) if (f.valid()) f.wait();
         for (auto & e : cache.entries) e.in_use = false;
         throw;
