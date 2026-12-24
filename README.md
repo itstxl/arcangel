@@ -25,7 +25,7 @@
 **Free, open source, and fully local.** ArcAngel runs
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), strong coding models, on Intel Xe2 GPUs: the Arc B570 and
-B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. Discrete Battlemage cards also support the [Mistral 5 Nano](#mistral-5-nano) text preview. ArcAngel serves an OpenAI-compatible
+B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. Discrete Battlemage cards also support the [Mistral 5 Nano](#mistral-5-nano) and [Dory 2.0](#dory-20) text previews. ArcAngel serves an OpenAI-compatible
 API that [opencode](https://opencode.ai) and other coding agents use directly.
 
 - **Fast.** Kernels tuned to each model. On an Arc B580: ~135 tok/s writing new code with Inkling 2 Mini, ~118 with
@@ -51,7 +51,7 @@ Options, Omarchy bar widget and requirements: [docs/install.md](docs/install.md)
 
 ## Models
 
-One install per model: `./install.sh` asks which (`--model inkling`, `--model qwen4`, or `--model mistral5` choose directly). Each card
+One install per model: `./install.sh` asks which (`--model inkling`, `--model qwen4`, `--model mistral5`, or `--model dory2` choose directly). Each card
 has its own recipes (quantization, context, K/V cache); the installer picks them for the detected card. Numbers below:
 Arc B580 (12 GB), the default recipe, through the server, measured 2026-12-04 (v1.2). Short answer, new code and
 file rewrite: [bench/requests](bench/requests) at temperature 0; new code after source files as context: 500 tokens
@@ -212,6 +212,15 @@ speed option on every card. The installer downloads the model files a recipe nee
 
 </details>
 
+### Dory 2.0
+
+**by NVIDIA** · `./install.sh --model dory2` · API model `dory-2.0-4b`
+
+[Nemotron-Labs Dory 2.0 4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4), a small dense model that runs
+its middle layers 1 to 4 times a token (`--loops`, default 2, or `"loops"` in a request: more is slower and better); text
+preview. All in VRAM: 2.5 GiB of weights and 4.0 GiB of K/V for 128k of context (2.4 with `--max-loops 2`). On an Arc Pro B50, 2 loops: 38 tok/s, reading prompts at ~1,260 tok/s;
+other cards are not tested yet. Details: [docs/dory2.md](docs/dory2.md).
+
 ## Usage
 
 ```sh
@@ -219,7 +228,7 @@ systemctl --user start arcangel     # or in the foreground: server/run.sh
 journalctl --user -u arcangel -f    # logs
 ```
 
-The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, `qwen4-35b-a3b`, or `mistral-5-nano`; localhost only). Settings, conversation
+The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, `qwen4-35b-a3b`, `mistral-5-nano`, or `dory-2.0-4b`; localhost only). Settings, conversation
 caching and two cards: [docs/usage.md](docs/usage.md).
 
 ## How it works

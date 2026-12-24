@@ -3,6 +3,7 @@
 import os
 import sys
 import time
+import types
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -935,6 +936,88 @@ def test_the_bench_order_keeps_every_long_prompt_cached():
             e.read = list(e.tokens)
         if rep >= 2:
             assert read == {"code": 3, "edit": 0, "follow": 0, "long": 0, "short": 3}
+
+
+def test_loop_counts_never_share_a_conversation():
+    e = _bare_engine()
+    e.loops = e.default_loops = 2
+    e.max_loops = 4
+    e.lib.loops = 2
+    save, restore, stash, prefill, read_with = e.lib.ink_save, e.lib.ink_restore, e.lib.ink_stash, e.prefill, {}
+
+    # the engine's rules (src/dory2.cpp): a snapshot brings its loop count back, a new count needs an empty context
+    def ink_save(h, snap, pos):
+        read_with[snap] = e.lib.loops
+        return save(h, snap, pos)
+
+    def ink_restore(h, snap):
+        pos = restore(h, snap)
+        if pos > 0:
+            e.lib.loops = read_with[snap]
+        return pos
+
+    def ink_stash(h, snap, sid):
+        read_with[sid] = read_with[snap]
+        return stash(h, snap, sid)
+
+    def ink_dory2_set_loops(h, loops):
+        assert not e.read, "the loop count changed in the middle of a conversation"
+        e.lib.loops = loops
+        return 0
+
+    e.lib.ink_save, e.lib.ink_restore, e.lib.ink_stash = ink_save, ink_restore, ink_stash
+    e.lib.ink_dory2_set_loops = ink_dory2_set_loops
+    seen = {}  # what each token of the engine's sequence was read with
+
+    def checked_prefill(toks, start):
+        seen[e.lib.loops] = seen.get(e.lib.loops, 0) + len(toks)
+        prefill(toks, start)
+
+    e.prefill = checked_prefill
+
+    def load(toks, loops=None):
+        want = srv.prompt_reuse(e, toks, loops or 2)
+        n = e.load_prompt(toks, loops=loops)
+        assert e.read == list(toks) and e.lib.loops == e.loops == (loops or 2)
+        assert np.array_equal(e.logits, _logits_after(toks))
+        assert n >= len(toks) - want
+        e.tokens = list(toks) + [42] * 3  # generation
+        e.read = list(e.tokens)
+        return n
+
+    a, short = list(range(1, 2001)), [5, 6, 7]
+    assert load(a) == 2000
+    assert load(a, 4) == 2000  # the same prompt: nothing read with 2 loops may serve it
+    assert load(a) == 0  # both stay cached
+    assert load(a, 4) == 0
+    assert load(a + [9], 4) == 1
+    assert load(short, 1) == 3
+    assert load(short) == 3
+    assert load(short + [42] * 3 + [8]) == 1  # continues the live conversation
+    assert load(short + [42] * 3 + [8, 9], 3) == 8
+    assert load(a) == 0
+    assert set(e.stash_loops) == {sid for sid, _ in e.stash}
+    e.forget()
+    assert load(a, 1) == 2000
+
+
+@pytest.mark.parametrize("body, want", [
+    ({}, None), ({"loops": 3}, 3), ({"chat_template_kwargs": {"loops": 1}}, 1), ({"loops": 4, "chat_template_kwargs": {"loops": 1}}, 4),
+    ({"loops": None}, None), ({"loops": 0}, ValueError), ({"loops": 5}, ValueError), ({"loops": "2"}, ValueError),
+    ({"loops": True}, ValueError), ({"loops": 2.0}, ValueError)])
+def test_request_loops(body, want):
+    s = types.SimpleNamespace(dory2=True, eng=types.SimpleNamespace(max_loops=4))
+    if want is ValueError:
+        with pytest.raises(ValueError, match="1 to 4"):
+            srv.Server.request_loops(s, body)
+    else:
+        assert srv.Server.request_loops(s, body) == want
+    s.dory2 = False
+    if body.get("loops") is not None or body.get("chat_template_kwargs"):
+        with pytest.raises(ValueError, match="Dory 2.0 only"):
+            srv.Server.request_loops(s, body)
+    else:
+        assert srv.Server.request_loops(s, body) is None
 
 
 STOP_MAIN = """

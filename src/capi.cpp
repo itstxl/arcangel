@@ -3,6 +3,7 @@
 // says why.
 #include "device.h"
 #include "dflash2.h"
+#include "dory2.h"
 #include "dspark.h"
 #include "fast.h"
 #include "gguf_file.h"
@@ -13,6 +14,7 @@
 #include "tp_engine.h"
 #include "vision.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +71,7 @@ struct Handle {
     std::map<int, ink::Dflash2Engine::Snapshot> dflash2_snaps;
     // Qwen4 (GGUF architecture qwen4exp): its own model and engine (src/qwen4.h); eng stays null
     std::unique_ptr<ink::mistral5::Engine> mistral5;
+    std::unique_ptr<ink::dory2::Engine> dory2;  // GGUF architecture dory2
     std::unique_ptr<ink::qwen4::Model> q4m;
     std::unique_ptr<ink::qwen4::Runner> q4;  // an Engine, or a TpPair (ARCANGEL_TP=2: both shards' models inside it)
 };
@@ -88,6 +91,8 @@ struct CostTimer {
 };
 
 thread_local std::string g_error;
+
+int argmax(const float * v, int n) { return (int) (std::max_element(v, v + n) - v); }
 
 template <typename F> int guarded(F && f) {
     try {
@@ -129,6 +134,13 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             h->file.reset();
             h->q = ink::make_queue();
             h->mistral5 = std::make_unique<ink::mistral5::Engine>(h->q, path, n_ctx, prompt_chunk);
+            return h.release();
+        }
+        if (architecture && architecture->s == "dory2") {
+            if (tp_on) throw std::runtime_error("dory2: two-card setup is unavailable");
+            h->file.reset();
+            h->q = ink::make_queue();
+            h->dory2 = std::make_unique<ink::dory2::Engine>(h->q, path, n_ctx, prompt_chunk, kv_bits);
             return h.release();
         }
         if (architecture && architecture->s == "qwen4exp") {
@@ -225,17 +237,19 @@ void ink_close(void * hp) { delete (Handle *) hp; }
 int ink_n_vocab(void * hp) {
     Handle * h = (Handle *) hp;
     if (h->mistral5) return h->mistral5->vocab();
+    if (h->dory2) return h->dory2->vocab();
     return h->q4 ? h->q4->hp().n_vocab : h->eng->hp().n_vocab;
 }
 int ink_chunk(void * hp) {
     Handle * h = (Handle *) hp;
     if (h->mistral5) return h->mistral5->chunk();
+    if (h->dory2) return h->dory2->chunk();
     return h->q4 ? h->q4->batch_cap() : h->eng->prefill_chunk();
 }
-// 0: Inkling 2 Mini, 1: Qwen4, 2: Mistral 5 Nano
+// 0: Inkling 2 Mini, 1: Qwen4, 2: Mistral 5 Nano, 3: Dory 2.0
 int ink_arch(void * hp) {
     const auto * h = (Handle *) hp;
-    return h->mistral5 ? 2 : h->q4 ? 1 : 0;
+    return h->dory2 ? 3 : h->mistral5 ? 2 : h->q4 ? 1 : 0;
 }
 int ink_has_mtp(void * hp) {
     const auto * h = (Handle *) hp;
@@ -267,6 +281,7 @@ int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
     if (h && h->mistral5) return 8;
+    if (h && h->dory2) return h->dory2->max_check();
     if (h && h->q4) return h->q4->spec_max();
     return h && h->eng ? h->eng->max_check() : ink::FastEngine::VFAST;  // 8 with CPU experts (offload)
 }
@@ -276,6 +291,11 @@ int ink_max_check(void * hp) {
 int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            const auto & l = h->dory2->verify(toks, n, pos0);
+            if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
+            return 0;
+        }
         if (h->mistral5) {
             const auto & l = h->mistral5->verify(toks, n, pos0);
             if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
@@ -299,6 +319,29 @@ int ink_mistral5_kv_bits(void * hp, int mtp) {
     return h && h->mistral5 ? h->mistral5->kv_bits(mtp != 0) : 0;
 }
 
+// Dory 2.0: the loops each token runs (ARCANGEL_DORY_LOOPS); 0 for other models
+int ink_dory2_loops(void * hp) {
+    auto * h = (Handle *) hp;
+    return h && h->dory2 ? h->dory2->loops() : 0;
+}
+
+// The most loops ink_dory2_set_loops takes; 0 for other models
+int ink_dory2_max_loops(void * hp) {
+    auto * h = (Handle *) hp;
+    return h && h->dory2 ? h->dory2->max_loops() : 0;
+}
+
+// The loop count of the tokens that follow, at an empty context only. ink_restore brings back the count a snapshot
+// was read with, so ink_dory2_loops may change there.
+int ink_dory2_set_loops(void * hp, int loops) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->dory2) throw std::runtime_error("the loop count is a Dory 2.0 setting");
+        h->dory2->set_loops(loops);
+        return 0;
+    });
+}
+
 int ink_max_sample_check(void * hp) {
     auto * h = (Handle *) hp;
     return h && h->mistral5 ? h->mistral5->max_sample_check() : ink_max_check(hp);
@@ -312,6 +355,13 @@ int ink_max_greedy_check(void * hp) {
 int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t * out_toks) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            const auto & l = h->dory2->verify(toks, n, pos0);
+            const int v = h->dory2->vocab();
+            if (out_toks)
+                for (int i = 0; i < n; ++i) out_toks[i] = argmax(l.data() + (size_t) i * v, v);
+            return 0;
+        }
         if (h->mistral5) {
             h->mistral5->greedy(toks, n, pos0, out_toks, true);
             return 0;
@@ -333,7 +383,7 @@ int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t 
 int ink_draft(void * hp, int32_t token, int pos, int n_pass, float * logits) {
     return guarded([&] {
         if (((Handle *) hp)->tp) throw std::runtime_error("early-exit drafts are not supported with tensor parallel");
-        if (((Handle *) hp)->mistral5 || ((Handle *) hp)->q4) throw std::runtime_error("early-exit drafts are an Inkling feature");
+        if (((Handle *) hp)->dory2 || ((Handle *) hp)->mistral5 || ((Handle *) hp)->q4) throw std::runtime_error("early-exit drafts are an Inkling feature");
         const auto & l = ((Handle *) hp)->eng->draft(token, pos, n_pass);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
@@ -343,6 +393,10 @@ int ink_draft(void * hp, int32_t token, int pos, int n_pass, float * logits) {
 int ink_commit(void * hp, int keep) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            h->dory2->commit(keep);
+            return 0;
+        }
         if (h->mistral5) {
             h->mistral5->commit(keep);
             return 0;
@@ -360,6 +414,7 @@ int ink_commit(void * hp, int keep) {
 int ink_dspark_open(void * hp, const char * path) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) throw std::runtime_error("dory2: the drafter is for Inkling");
         if (h->mistral5) throw std::runtime_error("mistral5: use its MTP drafter");
         if (h->q4) throw std::runtime_error("DSpark is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->tp) throw std::runtime_error("DSpark is not supported with tensor parallel (copy drafting and DFlash2 are)");
@@ -414,6 +469,11 @@ int ink_dspark_markov_step(void * hp, int slot, int32_t prev_tok, float * out_lo
 int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            const auto & l = h->dory2->forward(toks, n, pos0);
+            if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
+            return 0;
+        }
         if (h->mistral5) {
             const auto & l = h->mistral5->forward(toks, n, pos0);
             if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
@@ -503,6 +563,11 @@ int ink_prefill_images(void * hp, const int32_t * toks, int n, int pos0, const i
 int ink_step(void * hp, int32_t tok, int pos, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            const auto & l = h->dory2->forward(&tok, 1, pos);
+            if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
+            return 0;
+        }
         if (h->mistral5) {
             const auto & l = h->mistral5->forward(&tok, 1, pos);
             if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
@@ -523,6 +588,7 @@ int ink_step(void * hp, int32_t tok, int pos, float * logits) {
 int ink_step_argmax(void * hp, int32_t tok, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) return argmax(h->dory2->forward(&tok, 1, pos).data(), h->dory2->vocab());
         if (h->mistral5) {
             int32_t token;
             h->mistral5->greedy(&tok, 1, pos, &token, false);
@@ -539,6 +605,7 @@ int ink_step_argmax(void * hp, int32_t tok, int pos) {
 int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) throw std::runtime_error("dory2: use host sampling");
         if (h->mistral5) throw std::runtime_error("mistral5: use host sampling");
         if (h->q4) return (int) h->q4->step_sample(tok, pos, temp, seed);
         CostTimer ct{h->dflash2.get(), 1, pos};
@@ -549,6 +616,7 @@ int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) 
 int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float temp, uint64_t seed, int32_t * next) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) throw std::runtime_error("dory2: use host sampling");
         if (h->mistral5) throw std::runtime_error("mistral5: use host sampling");
         if (h->q4) {
             const auto r = h->q4->verify_sample(std::vector<int32_t>(toks, toks + n), pos0, temp, seed);
@@ -567,6 +635,7 @@ int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float te
 int ink_dflash2_open(void * hp, const char * dir) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) throw std::runtime_error("dory2: the drafter is for Inkling");
         if (h->mistral5) throw std::runtime_error("mistral5: use its MTP drafter");
         if (h->q4) throw std::runtime_error("DFlash2 is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->dspark) throw std::runtime_error("DFlash2 and DSpark cannot both be open");
@@ -619,6 +688,10 @@ int ink_dflash2_draft(void * hp, int32_t last_tok, int pos, int max_k, const int
 int ink_save(void * hp, int id, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            h->dory2->save(id, pos);
+            return 0;
+        }
         if (h->mistral5) {
             h->mistral5->save(id, pos);
             return 0;
@@ -646,6 +719,7 @@ int ink_save(void * hp, int id, int pos) {
 int ink_restore(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) return h->dory2->restore(id);
         if (h->mistral5) return h->mistral5->restore(id);
         if (h->q4) return h->q4->restore(id);
         auto it = h->snaps.find(id);
@@ -682,6 +756,10 @@ int ink_restore(void * hp, int id) {
 int ink_stash(void * hp, int src, int dst) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            h->dory2->stash(src, dst);
+            return 0;
+        }
         if (h->mistral5) {
             h->mistral5->stash(src, dst);
             return 0;
@@ -778,12 +856,17 @@ int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * 
 // host RAM a stashed conversation takes per token (Qwen4, Mistral 5 Nano; 0: the caller's own estimate, Inkling)
 long long ink_stash_bytes_per_token(void * hp) {
     auto * h = (Handle *) hp;
+    if (h && h->dory2) return (long long) h->dory2->stash_bytes_per_token();
     if (h && h->mistral5) return (long long) h->mistral5->stash_bytes_per_token();
     return h && h->q4 ? (long long) h->q4->stash_bytes_per_token() : 0;
 }
 int ink_drop(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->dory2) {
+            h->dory2->drop(id);
+            return 0;
+        }
         if (h->mistral5) {
             h->mistral5->drop(id);
             return 0;
