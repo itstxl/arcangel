@@ -325,6 +325,23 @@ int ink_dory2_loops(void * hp) {
     return h && h->dory2 ? h->dory2->loops() : 0;
 }
 
+// The most loops ink_dory2_set_loops takes; 0 for other models
+int ink_dory2_max_loops(void * hp) {
+    auto * h = (Handle *) hp;
+    return h && h->dory2 ? h->dory2->max_loops() : 0;
+}
+
+// The loop count of the tokens that follow, at an empty context only. ink_restore brings back the count a snapshot
+// was read with, so ink_dory2_loops may change there.
+int ink_dory2_set_loops(void * hp, int loops) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->dory2) throw std::runtime_error("the loop count is a Dory 2.0 setting");
+        h->dory2->set_loops(loops);
+        return 0;
+    });
+}
+
 int ink_max_sample_check(void * hp) {
     auto * h = (Handle *) hp;
     return h && h->mistral5 ? h->mistral5->max_sample_check() : ink_max_check(hp);

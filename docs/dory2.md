@@ -26,7 +26,8 @@ the file: more loops cost more time per token and give better answers.
 
 | Option | Variable | Meaning |
 |---|---|---|
-| `--loops N` | `ARCANGEL_DORY_LOOPS` | loops for every request, 1 to 4 (default 2). Changing it needs a restart |
+| `--loops N` | `ARCANGEL_DORY_LOOPS` | loops for requests that do not set their own, 1 to 4 (default 2) |
+| `--max-loops N` | `ARCANGEL_DORY_MAX_LOOPS` | the most loops a request may ask for. It sizes the K/V cache; default: as many as fit, up to 4 |
 | `--kv-bits 8\|16` | `ARCANGEL_KV_BITS` | K/V cache precision (default 8) |
 | `--n-ctx N` | `ARCANGEL_CTX` | context length |
 | | `ARCANGEL_DORY_KV` | `per_loop` (default): every loop has its own K/V cache. `last_loop`: the loops share one, which saves memory; see below |
@@ -34,6 +35,11 @@ the file: more loops cost more time per token and give better answers.
 `last_loop` is NVIDIA's memory-saving mode. Later loops overwrite the K/V rows of earlier ones, so what a token sees depends
 on how the prompt was cut into chunks, and results change slightly with the chunk size. That is a property of the mode, not
 of this engine.
+
+A request sets its own loop count with `"loops": 4` (or in `chat_template_kwargs`), 1 to the limit; `timings.loops` in the
+answer says what ran. A conversation read with one count cannot be continued with another: the prompt is read again. Each
+count's copy is a conversation of its own in the RAM stash (which keeps the last three long ones), so going back to a recent
+one reads nothing again.
 
 Reasoning: `reasoning_effort` `none`, `off` or `minimal` turns thinking off; `low` and `medium` think with the model's
 "efficient" hint; anything higher thinks without it. `chat_template_kwargs` takes the template's own `enable_thinking`,
@@ -65,7 +71,8 @@ result (7.509 and 7.511).
 After a prompt of 32,000 tokens (892 tok/s) it decodes at 25.1 tok/s: attention reads the whole cache for every token. With
 copy drafting a request to repeat a 1,100-token source file with one rename ran at 186 tok/s. BF16 at 2 loops: 16.1 tok/s.
 
-Memory at 2 loops: 2.5 GiB of weights and 19 KiB of 8-bit K/V per token (2.4 GiB for 128k).
+Memory: 2.5 GiB of weights, and 8-bit K/V for the most loops a request may ask for: 32 KiB per token at 4 (4.0 GiB for
+128k), 19 KiB with `--max-loops 2` (2.4 GiB). Without the option the limit drops by itself when the K/V would not fit.
 
 Not measured yet: the B580 and other cards, prompts longer than 32,000 tokens.
 
@@ -80,12 +87,12 @@ most 3e-4). Prompts in pieces of 200, 37, 7 and 1, partly kept drafts, snapshots
 INK_REF_LOOPS=2 build/ref-dump MODEL.gguf ref/k2 "The capital of France is" 2 --only l_out,result_norm   # CPU, llama.cpp
 ARCANGEL_DORY_LOOPS=2 build/test-dory2 ref MODEL.gguf ref/k2
 build/test-dory2 self MODEL.gguf TOKENS.txt
+build/test-dory2 loops MODEL.gguf TOKENS.txt   # switching loop counts against an engine opened for each
 build/test-dory2 bench MODEL.gguf TOKENS.txt 2000 100
 DORY2_GGUF=MODEL.gguf DORY2_HF=CHECKPOINT_DIR python -m pytest tests/test_dory2.py
 ```
 
 ## Not there yet
 
-- A loop count per request.
 - Drafting with fewer loops and checking with more.
 - Two cards.

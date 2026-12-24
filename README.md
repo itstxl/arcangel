@@ -217,8 +217,8 @@ speed option on every card. The installer downloads the model files a recipe nee
 **by NVIDIA** · `./install.sh --model dory2` · API model `dory-2.0-4b`
 
 [Nemotron-Labs Dory 2.0 4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4), a small dense model that runs
-its middle layers 1 to 4 times a token (`--loops`, default 2: more is slower and better); text preview. All in VRAM: 2.5 GiB
-of weights and 2.4 GiB of K/V for 128k of context. On an Arc Pro B50, 2 loops: 38 tok/s, reading prompts at ~1,260 tok/s;
+its middle layers 1 to 4 times a token (`--loops`, default 2, or `"loops"` in a request: more is slower and better); text
+preview. All in VRAM: 2.5 GiB of weights and 4.0 GiB of K/V for 128k of context (2.4 with `--max-loops 2`). On an Arc Pro B50, 2 loops: 38 tok/s, reading prompts at ~1,260 tok/s;
 other cards are not tested yet. Details: [docs/dory2.md](docs/dory2.md).
 
 ## Usage

@@ -2,6 +2,7 @@
 //
 //   test-dory2 ref MODEL REF_DIR [N_CTX]      every layer visit's residual and the logits of REF_DIR's prompt and steps
 //   test-dory2 self MODEL TOKENS.txt [N_CTX]  chunked reading, checks, snapshots and stashes against one plain run
+//   test-dory2 loops MODEL TOKENS.txt [N_CTX] one engine switching loop counts against an engine opened for each
 //   test-dory2 bench MODEL TOKENS.txt PROMPT DECODE [N_CTX]
 //
 // DORY_TEST_KV (8 or 16, default 16), DORY_TEST_CHUNK; the engine reads ARCANGEL_DORY_LOOPS / ARCANGEL_DORY_KV.
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <unistd.h>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -153,6 +155,72 @@ int main(int argc, char ** argv) try {
         if (e.restore(7) != n) throw std::runtime_error("restore of a stash: wrong position");
         l = e.forward(&toks[n], 1, n);
         report("restored stash after another conversation", next[0].data(), l.data(), V, 1e-6);
+    } else if (mode == "loops") {
+        const auto toks = read_tokens(argv[3]);
+        const int n = std::min((int) toks.size() - 8, 400), ctx = argc > 4 ? std::atoi(argv[4]) : 2048;
+        if (n < 64) throw std::runtime_error("loops: at least 72 tokens");
+        // Two conversations, with 8 more tokens one at a time: the logits after the prompt and after the last token.
+        const std::vector<int32_t> a(toks.begin(), toks.begin() + n), b(a.rbegin(), a.rend());
+        struct Want {
+            std::vector<float> prompt[2], end[2];
+        };
+        const auto steps = [&](Engine & e, int pos) {
+            std::vector<float> l;
+            for (int i = 0; i < 8; ++i) l = e.forward(&toks[n + i], 1, pos + i);
+            return l;
+        };
+        std::map<int, Want> want;
+        int top = 0;
+        for (int k = 1; k == 1 || k <= top; ++k) {
+            setenv("ARCANGEL_DORY_LOOPS", std::to_string(k).c_str(), 1);
+            setenv("ARCANGEL_DORY_MAX_LOOPS", std::to_string(std::max(k, k == 1 ? 4 : k)).c_str(), 1);
+            Engine e(q, argv[2], ctx, chunk, kv);
+            if (k == 1) top = e.max_loops();
+            e.save(0, 0);
+            for (int c = 0; c < 2; ++c) {
+                e.restore(0);
+                want[k].prompt[c] = e.forward((c ? b : a).data(), n, 0);
+                want[k].end[c] = steps(e, n);
+            }
+        }
+        setenv("ARCANGEL_DORY_LOOPS", "2", 1);
+        setenv("ARCANGEL_DORY_MAX_LOOPS", std::to_string(top).c_str(), 1);
+        Engine e(q, argv[2], ctx, chunk, kv);
+        const int V = e.vocab();
+        e.save(0, 0);
+        const auto same = [&](const std::string & what, const std::vector<float> & x, const std::vector<float> & y) {
+            report(what.c_str(), x.data(), y.data(), V, 1e-6);
+        };
+        for (const int k : {4, 1, 3, 2, 4, 2, 1}) {  // up and down, over what other counts left in the caches
+            if (k > top) continue;
+            const int c = k % 2;
+            e.restore(0);
+            e.set_loops(k);
+            same(std::to_string(k) + " loops, prompt", want[k].prompt[c], e.forward((c ? b : a).data(), n, 0));
+            e.save(1, n);
+            e.stash(1, 10 + k);
+            same(std::to_string(k) + " loops, 8 tokens later", want[k].end[c], steps(e, n));
+            bool refused = false;
+            try {
+                e.set_loops(k == 1 ? 2 : 1);
+            } catch (const std::exception &) {
+                refused = true;
+            }
+            if (!refused || e.loops() != k) throw std::runtime_error("set_loops in the middle of a conversation");
+            // a check partly kept, at this loop count
+            if (e.restore(1) != n) throw std::runtime_error("restore: wrong position");
+            e.verify(&toks[n], 6, n);
+            e.commit(3);
+            std::vector<float> l;
+            for (int i = 3; i < 8; ++i) l = e.forward(&toks[n + i], 1, n + i);
+            report((std::to_string(k) + " loops, after keeping 3 of 6").c_str(), want[k].end[c].data(), l.data(), V, 0.01);
+        }
+        for (const int k : {1, 4, 2, 3}) {  // every stash brings its loop count back
+            if (k > top) continue;
+            if (e.restore(10 + k) != n || e.loops() != k) throw std::runtime_error("restore of a stash: wrong loops or position");
+            same("stash read with " + std::to_string(k) + " loops", want[k].end[k % 2], steps(e, n));
+        }
+        std::printf("K/V a stashed token: %zu bytes at 1 loop, %zu at %d\n", e.stash_bytes_per_token(1), e.stash_bytes_per_token(), top);
     } else if (mode == "bench" && argc > 5) {
         const auto corpus = read_tokens(argv[3]);
         const int prompt = std::atoi(argv[4]), decode = std::atoi(argv[5]);

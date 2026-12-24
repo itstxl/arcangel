@@ -21,7 +21,7 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_PORT` | API port (default 8082) |
 | `ARCANGEL_METRICS_PORT`, `ARCANGEL_METRICS_HOST` | a second listener that serves only Prometheus `/metrics` and `/health` (off by default; see [Monitoring](#monitoring)) |
 | `ARCANGEL_REASONING` | default reasoning effort: `low` (the model's own default, `high`, is slow); requests can pass `reasoning_effort` |
-| `ARCANGEL_DORY_LOOPS` | Dory 2.0: runs of the middle layers per token, 1 to 4 (default 2); see [dory2.md](dory2.md) |
+| `ARCANGEL_DORY_LOOPS` | Dory 2.0: runs of the middle layers per token, 1 to 4 (default 2); a request can set its own with `"loops"`. `ARCANGEL_DORY_MAX_LOOPS`: the most it may ask for. See [dory2.md](dory2.md) |
 | `ARCANGEL_OFFLOAD` | offload setup: the layers whose experts stay in RAM |
 | `ARCANGEL_SPEC`, `ARCANGEL_SPEC_K` | speculative decoding: `copy` (the default) or the path of a DSpark GGUF; guesses per step (default 3) |
 | `ARCANGEL_OFFLOAD_SPEC` | `0` turns speculative decoding off in the offload setups (on by default) |

@@ -156,6 +156,13 @@ class Engine:
             L.ink_mistral5_kv_bits.argtypes = [ctypes.c_void_p, ctypes.c_int]
             self.kv_bits = L.ink_mistral5_kv_bits(self.h, 0)
             self.mtp_kv_bits = L.ink_mistral5_kv_bits(self.h, 1)
+        # Dory 2.0: what the engine holds was read with `loops` loops; a request may ask for 1 to max_loops
+        self.loops = self.default_loops = self.max_loops = 0
+        if self.arch == 3 and hasattr(L, "ink_dory2_set_loops"):
+            L.ink_dory2_loops.argtypes = L.ink_dory2_max_loops.argtypes = [ctypes.c_void_p]
+            L.ink_dory2_set_loops.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.loops = self.default_loops = L.ink_dory2_loops(self.h)
+            self.max_loops = L.ink_dory2_max_loops(self.h)
         self.logits = np.zeros(self.n_vocab, dtype=np.float32)
         self.lp = self.logits.ctypes.data_as(f32p)
         self._vlogits = None
@@ -336,6 +343,9 @@ class Engine:
     # needs: a copy is kept beside each, so a request that is exactly a snapshotted prompt reads nothing again.
     prompt_logits = None  # beside SNAP_PROMPT
     stash_logits: dict | None = None  # stash id -> logits
+    # Dory 2.0: a conversation read with one loop count is no start for a request with another
+    loops = default_loops = max_loops = 0
+    stash_loops: dict | None = None  # stash id -> loop count
 
     @staticmethod
     def lcp(a, b):
@@ -351,7 +361,9 @@ class Engine:
         if self.prompt_len < self.STASH_MIN:
             return
         ptoks = self.tokens[:self.prompt_len]
-        if any(p == ptoks for _, p in self.stash):
+        if self.stash_loops is None:
+            self.stash_loops = {}
+        if any(p == ptoks and self.stash_loops.get(i, 0) == self.loops for i, p in self.stash):
             return
         if len(ptoks) * self.stash_bpt > self.stash_budget:  # _trim_stash would drop it at once
             return
@@ -362,6 +374,7 @@ class Engine:
             print(f"cache: conversation not stashed ({self.lib.ink_error().decode()})", flush=True)
             return
         self.stash.append((sid, ptoks))
+        self.stash_loops[sid] = self.loops
         if self.stash_logits is None:
             self.stash_logits = {}
         if self.prompt_logits is not None:
@@ -385,6 +398,7 @@ class Engine:
             self.lib.ink_drop(self.h, old)
             if self.stash_logits:
                 self.stash_logits.pop(old, None)
+            (self.stash_loops or {}).pop(old, None)
             why = "more than " + str(self.STASH_MAX) if len(self.stash) >= self.STASH_MAX else "over the RAM budget"
             print(f"cache: dropped the oldest stashed conversation ({len(p)} tokens, {why}); "
                   f"{self._stash_note()}", flush=True)
@@ -395,17 +409,26 @@ class Engine:
         self.lib.ink_drop(self.h, self.SNAP_PROMPT)
         self.tokens, self.prompt_len, self.prompt_logits = [], 0, None
 
-    def load_prompt(self, toks, layout=None):
-        """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed.
-        layout: where the prompt's images are (images.Layout); None without images."""
-        if len(toks) >= self.n_ctx:
-            raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
-        lcp = self.lcp(self.tokens, toks)
+    def shared(self, toks, loops=None):
+        """(tokens of toks the live conversation shares, index of the stash sharing most or None, tokens it shares),
+        counting only what was read with this loop count (None: the default)."""
+        loops = loops or self.default_loops
+        live = self.lcp(self.tokens, toks) if loops == self.loops else 0
         best, best_l = None, 0
         for i, (sid, ptoks) in enumerate(self.stash or []):
-            l = self.lcp(ptoks, toks)
+            l = self.lcp(ptoks, toks) if (self.stash_loops or {}).get(sid, 0) == loops else 0
             if l > best_l:
                 best, best_l = i, l
+        return live, best, best_l
+
+    def load_prompt(self, toks, layout=None, loops=None):
+        """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed.
+        layout: where the prompt's images are (images.Layout); None without images.
+        loops: Dory 2.0's loop count for this conversation; None: the default."""
+        loops = loops or self.default_loops
+        if len(toks) >= self.n_ctx:
+            raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
+        lcp, best, best_l = self.shared(toks, loops)
         # A stashed conversation is worth restoring when it shares more than the live state. It is also worth it when
         # the request is a strict prefix of the live tokens (the 86k prompt after its 86k+22 follow-up, say): the live
         # prompt snapshot lies past the request's end and cannot be rewound, so only the exact stashed prompt can avoid
@@ -422,7 +445,7 @@ class Engine:
             t_sw = time.time()
             pos = self.check(self.lib.ink_restore(self.h, sid))
             self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
-            self.tokens, self.prompt_len = list(ptoks), pos
+            self.tokens, self.prompt_len, self.loops = list(ptoks), pos, loops
             self.prompt_logits = (self.stash_logits or {}).get(sid)
             lcp = self.lcp(self.tokens, toks)
             print(f"cache: switched to a stashed conversation ({pos} tokens, restored in "
@@ -432,7 +455,7 @@ class Engine:
             # prompt and tools: what matters is how much of the live one would be lost)
             self._stash_active()
         have = self.tokens
-        if lcp == len(have) and lcp < len(toks):
+        if lcp == len(have) and lcp < len(toks) and loops == self.loops:
             start = lcp  # the prompt extends what the engine holds
         else:
             # diverged (or nothing new): roll back to the prompt snapshot if it lies inside the shared prefix
@@ -445,6 +468,9 @@ class Engine:
             else:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
+                if loops != self.loops:
+                    self.check(self.lib.ink_dory2_set_loops(self.h, loops))
+                    self.loops = loops
         if start < len(toks):
             try:
                 if layout is not None and layout.after(start):
@@ -1225,8 +1251,11 @@ class Metrics:
         return "\n".join(out) + "\n"
 
 
-def prompt_reuse(eng, toks):
+def prompt_reuse(eng, toks, loops=None):
     """Prompt tokens of toks an engine would not have to read: what it holds, or a stashed conversation, shares."""
+    if loops:
+        live, _, stashed = eng.shared(toks, loops)
+        return max(live, stashed)
     best = Engine.lcp(eng.tokens, toks)
     for _, p in getattr(eng, "stash", None) or []:
         best = max(best, Engine.lcp(p, toks))
@@ -1289,6 +1318,10 @@ class Server:
             if not self.dory2:
                 raise ValueError("--loops: Dory 2.0 only")
             os.environ["ARCANGEL_DORY_LOOPS"] = str(args.loops)  # read by the engine when it opens
+        if getattr(args, "max_loops", None) is not None:
+            if not self.dory2:
+                raise ValueError("--max-loops: Dory 2.0 only")
+            os.environ["ARCANGEL_DORY_MAX_LOOPS"] = str(args.max_loops)
         if self.mistral5:
             args.kv_bits = 16
             args.kv_bits_list = [16]
@@ -1512,12 +1545,30 @@ class Server:
         images that cannot be served. Without --mmproj the request goes on as it came."""
         return self.vision.take(body) if self.vision is not None else (body, None)
 
+    def request_loops(self, body):
+        """The loop count a request asks for ("loops", also in chat_template_kwargs); None: the server's --loops."""
+        kw = body.get("chat_template_kwargs")
+        loops = body.get("loops")
+        if loops is None and isinstance(kw, dict):
+            loops = kw.get("loops")
+        if loops is None:
+            return None
+        if not self.dory2:
+            raise ValueError("loops: Dory 2.0 only")
+        top = getattr(self.eng, "max_loops", 0)
+        if not top:
+            raise ValueError("loops: this libinkling.so has one loop count for all requests; rebuild it")
+        if isinstance(loops, bool) or not isinstance(loops, int) or not 1 <= loops <= top:
+            raise ValueError(f"loops must be a whole number from 1 to {top}")
+        return loops
+
     def generate(self, body, emit, gone=None, arrived=None, media=None):
         """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
         gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
         arrived: time.time() when the request came in (before waiting for the engine), for the metrics.
         media: the request's images, from take_images (with the body it returned)."""
         arrived = time.time() if arrived is None else arrived
+        self.request_loops(body)  # a bad value fails before anything waits or runs
         prompt = self.render(body)
         thinking = self._tl.__dict__.pop("thinking", True)
         layout = None
@@ -1564,7 +1615,11 @@ class Server:
         else:
             parser = OutputParser(self.tok, self.ids)
         t0 = time.time()
-        processed = self.eng.load_prompt(toks) if layout is None else self.eng.load_prompt(toks, layout)
+        loops = self.request_loops(body)
+        if loops:
+            processed = self.eng.load_prompt(toks, loops=loops)
+        else:
+            processed = self.eng.load_prompt(toks) if layout is None else self.eng.load_prompt(toks, layout)
         t1 = time.time()
         pos = len(toks)
         stop_id = self.ids[T_STOP]
@@ -1747,6 +1802,8 @@ class Server:
         timing = {"prompt_tokens": len(toks), "prompt_processed": processed, "prompt_s": round(t1 - t0, 3),
                   "completion_tokens": n_gen, "gen_s": round(t2 - t1, 3),
                   "gen_tok_s": round(n_gen / max(t2 - t1, 1e-9), 2)}
+        if getattr(self.eng, "loops", 0):
+            timing["loops"] = self.eng.loops
         if spec_copy or spec_dspark or spec_dflash2 or spec_mtp:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
@@ -2051,7 +2108,10 @@ def main():
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
     ap.add_argument("--loops", type=int, default=None,
                     help="Dory 2.0: how often each token runs through the model's middle layers, 1 to 4: more is slower "
-                         "and more accurate (default: ARCANGEL_DORY_LOOPS, else 2)")
+                         "and more accurate (default: ARCANGEL_DORY_LOOPS, else 2). A request can set its own: \"loops\"")
+    ap.add_argument("--max-loops", type=int, default=None,
+                    help="Dory 2.0: the most loops a request may ask for; fewer take less VRAM for the K/V cache "
+                         "(default: ARCANGEL_DORY_MAX_LOOPS, else as many as fit, up to 4)")
     ap.add_argument("--mmproj", default=os.environ.get("ARCANGEL_MMPROJ") or None,
                     help="Qwen4's image projector GGUF (mmproj-*.gguf, projector type qwen3vl_merger): accept image_url parts "
                          "(base64 data: URLs) in chat requests; images take no VRAM of their own (default: ARCANGEL_MMPROJ)")

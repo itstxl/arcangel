@@ -17,7 +17,7 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 ## Unreleased (nightly)
 
 - **Nemotron-Labs Dory 2.0 4B (preview, text only):** `./install.sh --model dory2`. NVIDIA's looped 4B model from its NVFP4
-  checkpoint or its BF16 GGUF, all in VRAM on one card, 1 to 4 loops (`--loops`). Arc Pro B50, 2 loops: 38 tok/s, prompts
+  checkpoint or its BF16 GGUF, all in VRAM on one card, 1 to 4 loops (`--loops`, or `"loops"` in a request). Arc Pro B50, 2 loops: 38 tok/s, prompts
   ~1,260 tok/s. Run on the B50 only so far. [docs/dory2.md](docs/dory2.md)
 - **`docker stop` ends the server at once.** It took Docker's whole grace period and then killed the server: in a container
   the server is process 1, for which the kernel ignores a SIGTERM without a handler. Also while the model loads.

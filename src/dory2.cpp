@@ -81,7 +81,7 @@ struct Engine::Impl {
     std::unique_ptr<GgufFile> file;
     int context, batch, bits;
     int width = 0, ff = 0, vocab = 0, heads = 0, kv_heads = 0, head_dim = 0;
-    int n_in = 0, n_rec = 0, n_out = 0, n_loops = 2, max_loops = 4, n_cond = 0, rank = 0;
+    int n_in = 0, n_rec = 0, n_out = 0, n_loops = 2, max_loops = 4, open_loops = 4, n_cond = 0, rank = 0;
     int val = 0, key = 0, key_width = 0, value_heads = 0, key_heads = 0, value_width = 0, steps = 0, channels = 0;
     bool input_mixing = false, last_loop = false;
     float eps = 0;
@@ -89,8 +89,15 @@ struct Engine::Impl {
     uint64_t weight_bytes = 0;
 
     std::vector<Layer> layers;
-    std::vector<Visit> visits;
-    std::vector<Seam> seams;
+    // What a loop count runs. The counts share the caches and states: a plan with L loops uses the first n_caches of
+    // `caches` and the first n_states of `states`, so what they hold is only valid for the plan that wrote it.
+    struct Plan {
+        std::vector<Visit> visits;
+        std::vector<Seam> seams;
+        int n_caches = 0, n_states = 0;
+    };
+    std::vector<Plan> plans;  // [loops - 1], up to open_loops
+    const Plan & plan() const { return plans[n_loops - 1]; }
     std::vector<Cache> caches;
     const GgufTensor * embedding = nullptr;
     Mat output, state_update;
@@ -114,6 +121,7 @@ struct Engine::Impl {
     std::vector<float> logits;
     struct Snapshot {
         int pos = 0;
+        int loops = 0;  // the loop count it was read with
         std::vector<float> state;
         std::shared_ptr<uint8_t[]> rows;  // stashes: every cache's rows [0, pos), in each_kv's order
     };
@@ -160,8 +168,9 @@ struct Engine::Impl {
     std::vector<float> head(const std::string & name, const std::vector<float> & c, int rows, float add) const;
 
     float * history(int s) const { return states + (size_t) s * (history_len + state_len); }
-    template <typename F> void each_kv(F f) const {
-        for (const auto & c : caches)
+    template <typename F> void each_kv(int loops, F f) const {
+        for (int at = 0; at < plans[loops - 1].n_caches; ++at) {
+            const auto & c = caches[at];
             for (int i = 0; i < kv_heads; ++i) {
                 const size_t row = (size_t) i * context;
                 if (bits == 16) {
@@ -174,6 +183,7 @@ struct Engine::Impl {
                     f((uint8_t *) (c.vs + row * (head_dim / 32)), head_dim / 32 * sizeof(sycl::half));
                 }
             }
+        }
     }
 
     void mul(std::initializer_list<std::pair<const Mat *, float *>> list, const float * in, int count);
@@ -298,30 +308,39 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     if (const char * e = getenv("ARCANGEL_DORY_LOOPS"); e && *e) n_loops = std::atoi(e);
     if (n_loops < 1 || n_loops > max_loops)
         throw std::runtime_error("ARCANGEL_DORY_LOOPS: 1 to " + std::to_string(max_loops) + " loops");
+    open_loops = max_loops;
+    bool lower = true;  // without a setting: fewer loops when the K/V of all of them does not fit
+    if (const char * e = getenv("ARCANGEL_DORY_MAX_LOOPS"); e && *e) open_loops = std::atoi(e), lower = false;
+    if (open_loops < n_loops || open_loops > max_loops)
+        throw std::runtime_error("ARCANGEL_DORY_MAX_LOOPS: " + std::to_string(n_loops) + " (the default loop count) to " +
+                                 std::to_string(max_loops));
     if (const char * e = getenv("ARCANGEL_DORY_KV"); e && *e) {
         if (std::string(e) == "last_loop") last_loop = true;
         else if (std::string(e) != "per_loop") throw std::runtime_error("ARCANGEL_DORY_KV: per_loop or last_loop");
     }
     if (context < 1) throw std::runtime_error("dory2: invalid context length");
 
-    // The visits a token makes: the input layers, the recurrent ones n_loops times, the output ones.
-    const auto add_visit = [&](int layer, int loop) {
-        Visit v;
-        v.layer = layer;
-        const char kind = pattern[layer];
-        if (kind == 'M') v.state = n_states++;
-        else if (kind == '*') {
-            v.kv = (int) caches.size();
-            if (last_loop && loop > 0)  // the first loop's cache, overwritten by every later loop
-                v.kv = visits[visits.size() - n_rec].kv;
-            else caches.emplace_back();
-        } else if (kind != '-') throw std::runtime_error("dory2: unknown layer kind in layer_pattern");
-        visits.push_back(v);
-    };
-    for (int i = 0; i < n_in; ++i) add_visit(i, 0);
-    for (int k = 0; k < n_loops; ++k)
-        for (int i = 0; i < n_rec; ++i) add_visit(n_in + i, k);
-    for (int i = 0; i < n_out; ++i) add_visit(n_in + n_rec + i, 0);
+    // The visits a token makes: the input layers, the recurrent ones once a loop, the output ones.
+    for (int loops = 1; loops <= open_loops; ++loops) {
+        Plan p;
+        const auto add_visit = [&](int layer, int loop) {
+            Visit v;
+            v.layer = layer;
+            const char kind = pattern[layer];
+            if (kind == 'M') v.state = p.n_states++;
+            else if (kind == '*') {
+                if (last_loop && loop > 0)  // the first loop's cache, overwritten by every later loop
+                    v.kv = p.visits[p.visits.size() - n_rec].kv;
+                else v.kv = p.n_caches++;
+            } else if (kind != '-') throw std::runtime_error("dory2: unknown layer kind in layer_pattern");
+            p.visits.push_back(v);
+        };
+        for (int i = 0; i < n_in; ++i) add_visit(i, 0);
+        for (int k = 0; k < loops; ++k)
+            for (int i = 0; i < n_rec; ++i) add_visit(n_in + i, k);
+        for (int i = 0; i < n_out; ++i) add_visit(n_in + n_rec + i, 0);
+        plans.push_back(std::move(p));
+    }
 
     // Memory: everything is allocated here, so a context that does not fit fails now with numbers.
     embedding = &tensor("token_embd.weight", width, vocab);
@@ -329,8 +348,7 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     for (const auto & t : f.tensors())
         if (&t != embedding) weights += t.n_bytes;
     const size_t row = bits == 16 ? head_dim * 4 : head_dim * 2 + head_dim / 32 * 4;
-    const uint64_t kv = (uint64_t) caches.size() * kv_heads * context * row;
-    const uint64_t state_bytes = (uint64_t) n_states * (history_len + state_len) * sizeof(float);
+    const auto kv_bytes = [&](int loops) { return (uint64_t) plans[loops - 1].n_caches * kv_heads * context * row; };
     const int part = heads / kv_heads * (head_dim + 2);
     const auto scratch = [&](int c) {
         uint64_t n = (uint64_t) c * (6 * (uint64_t) width + key + 2 * (uint64_t) steps * (key + val) + key + 2 * (uint64_t) val +
@@ -343,21 +361,25 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
 #endif
         return n;
     };
-    const uint64_t fixed = weights + kv + 2 * state_bytes + (uint64_t) n_states * check_limit * width * sizeof(float) +
-                           (uint64_t) check_limit * vocab * sizeof(float);
-    if (chunk > 0) batch = chunk;
-    else {
-        const uint64_t free_bytes = describe(queue.get_device()).free_bytes;
-        batch = 256;
-        for (int c : {1024, 512})
-            if (!free_bytes || fixed + scratch(c) + vram_margin_bytes() <= free_bytes) {
-                batch = c;
-                break;
-            }
-    }
+    const auto fixed = [&](int loops) {
+        const uint64_t n = plans[loops - 1].n_states;
+        return weights + kv_bytes(loops) + (2 * n * (history_len + state_len) + n * check_limit * width +
+                                            (uint64_t) check_limit * vocab) * sizeof(float);
+    };
+    const uint64_t free_bytes = describe(queue.get_device()).free_bytes;
+    const auto fits = [&](int loops, int c) {
+        return !free_bytes || fixed(loops) + scratch(c) + vram_margin_bytes() <= free_bytes;
+    };
+    if (lower)
+        while (open_loops > n_loops && !fits(open_loops, chunk > 0 ? chunk : 512)) --open_loops;
+    plans.resize(open_loops);
+    n_states = plans.back().n_states;  // the largest plan's
+    caches.resize(plans.back().n_caches);
+    const uint64_t kv = kv_bytes(open_loops);
+    batch = chunk > 0 ? chunk : fits(open_loops, 1024) ? 1024 : fits(open_loops, 512) ? 512 : 256;
     batch = std::min(std::max(batch, check_limit), std::max(context, check_limit));
-    Model::check_fits(queue, fixed + scratch(batch), "Dory 2.0 at " + std::to_string(context) + " tokens of context and " +
-                      std::to_string(n_loops) + " loops");
+    Model::check_fits(queue, fixed(open_loops) + scratch(batch), "Dory 2.0 at " + std::to_string(context) + " tokens of context and " +
+                      std::to_string(open_loops) + " loops");
 
     layers.resize(pattern.size());
     for (int i = 0; i < (int) layers.size(); ++i) {
@@ -401,40 +423,43 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     state_alpha = upload(raw_alpha);
 
     // The conditioning depends only on the loop and the loop count.
-    std::vector<std::vector<float>> conditions;
-    const float budget = (float) std::min(n_loops, max_loops) / max_loops;
-    for (int k = 0; k < n_loops; ++k) {
-        std::vector<float> in;
-        const int half = n_cond / 2;
-        for (const float value : {(float) (k + 1) / n_loops, budget}) {
-            for (const bool sine : {false, true})
-                for (int i = 0; i < half; ++i) {
-                    const float arg = 100.0f * value * std::exp(-std::log(100.0f) / half * i);
-                    in.push_back(sine ? std::sin(arg) : std::cos(arg));
-                }
+    for (int loops = 1; loops <= open_loops; ++loops) {
+        auto & p = plans[loops - 1];
+        std::vector<std::vector<float>> conditions;
+        const float budget = (float) std::min(loops, max_loops) / max_loops;
+        for (int k = 0; k < loops; ++k) {
+            std::vector<float> in;
+            const int half = n_cond / 2;
+            for (const float value : {(float) (k + 1) / loops, budget}) {
+                for (const bool sine : {false, true})
+                    for (int i = 0; i < half; ++i) {
+                        const float arg = 100.0f * value * std::exp(-std::log(100.0f) / half * i);
+                        in.push_back(sine ? std::sin(arg) : std::cos(arg));
+                    }
+            }
+            auto c = head("loop_cond_up", in, n_cond, 0.0f);
+            for (float & v : c) v = v / (1.0f + std::exp(-v));
+            conditions.push_back(head("loop_cond_down", c, n_cond, 0.0f));
+            Seam s;
+            const auto & cond = conditions.back();
+            if (k > 0) {
+                s.scale = upload(head("loop_entry_gamma", cond, width, 1.0f));
+                s.shift = upload(head("loop_entry_beta", cond, width, 0.0f));
+                if (input_mixing) s.mix = upload(head("loop_input_mix", cond, width, 0.0f));
+            }
+            s.exit = upload(head("loop_exit_gate", cond, width, k == 0 ? 1.0f : 0.0f));
+            p.seams.push_back(s);
         }
-        auto c = head("loop_cond_up", in, n_cond, 0.0f);
-        for (float & v : c) v = v / (1.0f + std::exp(-v));
-        conditions.push_back(head("loop_cond_down", c, n_cond, 0.0f));
-        Seam s;
-        const auto & cond = conditions.back();
-        if (k > 0) {
-            s.scale = upload(head("loop_entry_gamma", cond, width, 1.0f));
-            s.shift = upload(head("loop_entry_beta", cond, width, 0.0f));
-            if (input_mixing) s.mix = upload(head("loop_input_mix", cond, width, 0.0f));
+        for (int i = 0; i < (int) p.visits.size(); ++i) {
+            auto & v = p.visits[i];
+            if (v.layer < n_in) continue;
+            const auto & c = conditions[v.layer < n_in + n_rec ? (i - n_in) / n_rec : loops - 1];
+            const std::string name = "blk." + std::to_string(v.layer) + ".loop_";
+            v.cond.scale = upload(head(name + "gamma", c, width, 1.0f));
+            v.cond.shift = upload(head(name + "beta", c, width, 0.0f));
+            v.cond.gate = upload(head(name + "gate", c, width, 1.0f));
+            v.cond.adapter = upload(head(name + "adapter_gate", c, rank, 0.0f));
         }
-        s.exit = upload(head("loop_exit_gate", cond, width, k == 0 ? 1.0f : 0.0f));
-        seams.push_back(s);
-    }
-    for (int i = 0; i < (int) visits.size(); ++i) {
-        auto & v = visits[i];
-        if (v.layer < n_in) continue;
-        const auto & c = conditions[v.layer < n_in + n_rec ? (i - n_in) / n_rec : n_loops - 1];
-        const std::string p = "blk." + std::to_string(v.layer) + ".loop_";
-        v.cond.scale = upload(head(p + "gamma", c, width, 1.0f));
-        v.cond.shift = upload(head(p + "beta", c, width, 0.0f));
-        v.cond.gate = upload(head(p + "gate", c, width, 1.0f));
-        v.cond.adapter = upload(head(p + "adapter_gate", c, rank, 0.0f));
     }
 
     const size_t kv_values = (size_t) kv_heads * context * head_dim;
@@ -481,8 +506,9 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
 #endif
     apply({});
     std::fprintf(stderr, "dory2: %d loops (%s K/V, %d bits), %zu layer visits a token, %.2f GiB of weights, %.2f GiB of K/V, "
-                 "prompt chunk %d\n", n_loops, last_loop ? "last-loop" : "per-loop", bits, visits.size(),
+                 "prompt chunk %d\n", n_loops, last_loop ? "last-loop" : "per-loop", bits, plan().visits.size(),
                  weight_bytes / 1073741824.0, kv / 1073741824.0, batch);
+    std::fprintf(stderr, "dory2: requests may ask for 1 to %d loops\n", open_loops);
 }
 
 // Several matrices over the same rows: for a few rows, those of one packed format share a launch.
@@ -942,7 +968,7 @@ void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, boo
     const int W = width;
     int at = 0;
     for (int i = 0; i < n_in; ++i, ++at) {
-        visit(visits[at], count, pos);
+        visit(plan().visits[at], count, pos);
         write_tap(at, count);
     }
     queue.memcpy(input_h, h, n * sizeof(float));
@@ -950,11 +976,11 @@ void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, boo
     float * cur = h, * st = state_h, * in = loop_h, * upd = y;
     const float * first = input_h, * bias = state_bias, * alpha = state_alpha;
     for (int k = 0; k < n_loops; ++k) {
-        const auto & s = seams[k];
+        const auto & s = plan().seams[k];
         queue.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { cur[i] = in[i] = st[i] + first[i]; });
         if (k > 0) normalize(queue, loop_h, h, entry_norm, s.scale, s.shift, input_h, s.mix, W, count, eps);
         for (int i = 0; i < n_rec; ++i, ++at) {
-            visit(visits[at], count, pos);
+            visit(plan().visits[at], count, pos);
             write_tap(at, count);
         }
         mul({{&state_update, y}}, loop_h, count);
@@ -966,7 +992,7 @@ void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, boo
     }
     queue.memcpy(h, state_h, n * sizeof(float));
     for (int i = 0; i < n_out; ++i, ++at) {
-        visit(visits[at], count, pos);
+        visit(plan().visits[at], count, pos);
         write_tap(at, count);
     }
     if (want) {
@@ -995,8 +1021,9 @@ void Engine::Impl::check_bounds(const int32_t * tokens, int count, int pos) cons
 Engine::Impl::Snapshot Engine::Impl::capture() {
     Snapshot s;
     s.pos = position;
+    s.loops = n_loops;
     if (position > 0) {
-        s.state.resize((size_t) n_states * (history_len + state_len));
+        s.state.resize((size_t) plan().n_states * (history_len + state_len));
         queue.memcpy(s.state.data(), states, s.state.size() * sizeof(float)).wait_and_throw();
     }
     return s;
@@ -1004,8 +1031,9 @@ Engine::Impl::Snapshot Engine::Impl::capture() {
 
 void Engine::Impl::apply(const Snapshot & s) {
     const size_t n = (size_t) n_states * (history_len + state_len) * sizeof(float);
-    if (s.pos) queue.memcpy(states, s.state.data(), n).wait_and_throw();
+    if (s.pos) queue.memcpy(states, s.state.data(), s.state.size() * sizeof(float)).wait_and_throw();
     else queue.memset(states, 0, n).wait_and_throw();
+    if (s.pos) n_loops = s.loops;  // the empty state suits every loop count
     position = s.pos;
     check_base = -1;
 }
@@ -1017,6 +1045,18 @@ Engine::~Engine() = default;
 int Engine::vocab() const { return impl_->vocab; }
 int Engine::chunk() const { return impl_->batch; }
 int Engine::loops() const { return impl_->n_loops; }
+int Engine::max_loops() const { return impl_->open_loops; }
+
+void Engine::set_loops(int loops) {
+    auto & e = *impl_;
+    if (loops < 1 || loops > e.open_loops)
+        throw std::runtime_error("dory2: 1 to " + std::to_string(e.open_loops) + " loops");
+    if (loops == e.n_loops) return;
+    // the caches and states hold what the current loop count wrote
+    if (e.position != 0) throw std::runtime_error("dory2: the loop count can change only at an empty context");
+    e.n_loops = loops;
+}
+
 int Engine::kv_bits() const { return impl_->bits; }
 int Engine::max_check() const { return check_limit; }
 
@@ -1067,7 +1107,7 @@ void Engine::commit(int keep) {
     e.position = -1;
     e.queue.memcpy(e.states, e.base_states, (size_t) e.n_states * (e.history_len + e.state_len) * sizeof(float));
     if (keep)
-        for (const auto & v : e.visits)
+        for (const auto & v : e.plan().visits)
             if (v.state >= 0) e.delta(v, e.check_inputs + (size_t) v.state * check_limit * e.width, nullptr, keep);
     e.queue.wait_and_throw();
     e.position = base + keep;
@@ -1088,7 +1128,7 @@ int Engine::restore(int id) {
         std::erase_if(e.snapshots, [](const auto & o) { return o.second.pos > 0 && !o.second.rows; });
         e.position = -1;  // until apply: a failed copy leaves no usable sequence
         const uint8_t * from = s.rows.get();
-        e.each_kv([&](uint8_t * array, size_t bytes) {
+        e.each_kv(s.pos ? s.loops : e.n_loops, [&](uint8_t * array, size_t bytes) {
             if (s.pos) e.queue.memcpy(array, from, s.pos * bytes);
             from += s.pos * bytes;
         });
@@ -1099,9 +1139,9 @@ int Engine::restore(int id) {
 
 void Engine::drop(int id) { impl_->snapshots.erase(id); }
 
-size_t Engine::stash_bytes_per_token() const {
+size_t Engine::stash_bytes_per_token(int loops) const {
     size_t n = 0;
-    impl_->each_kv([&](uint8_t *, size_t bytes) { n += bytes; });
+    impl_->each_kv(loops ? loops : impl_->open_loops, [&](uint8_t *, size_t bytes) { n += bytes; });
     return n;
 }
 
@@ -1112,9 +1152,9 @@ void Engine::stash(int src, int dst) {
     Impl::Snapshot s = it->second;
     if (!s.rows) {
         const size_t n = s.pos;
-        s.rows = std::shared_ptr<uint8_t[]>(new uint8_t[std::max<size_t>(1, n * stash_bytes_per_token())]);
+        s.rows = std::shared_ptr<uint8_t[]>(new uint8_t[std::max<size_t>(1, n * stash_bytes_per_token(s.loops))]);
         uint8_t * to = s.rows.get();
-        e.each_kv([&](uint8_t * array, size_t bytes) {
+        e.each_kv(s.loops, [&](uint8_t * array, size_t bytes) {
             if (n) e.queue.memcpy(to, array, n * bytes);
             to += n * bytes;
         });
