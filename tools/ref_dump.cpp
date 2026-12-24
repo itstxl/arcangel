@@ -12,6 +12,7 @@
 #include "llama.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -120,6 +121,26 @@ int main(int argc, char ** argv) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     mp.devices = no_devices;
+    // Dory 2.0: INK_REF_LOOPS = loop count, INK_REF_KV = per_loop | last_loop (the file's own when unset)
+    std::vector<llama_model_kv_override> over;
+    if (const char * e = getenv("INK_REF_LOOPS")) {
+        llama_model_kv_override o{};
+        o.tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+        std::snprintf(o.key, sizeof(o.key), "dory2.num_loops");
+        o.val_i64 = atoi(e);
+        over.push_back(o);
+    }
+    if (const char * e = getenv("INK_REF_KV")) {
+        llama_model_kv_override o{};
+        o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+        std::snprintf(o.key, sizeof(o.key), "dory2.recurrent_kv_cache_mode");
+        std::snprintf(o.val_str, sizeof(o.val_str), "%s", e);
+        over.push_back(o);
+    }
+    if (!over.empty()) {
+        over.push_back({});  // an empty key ends the list
+        mp.kv_overrides = over.data();
+    }
     llama_model * model = llama_model_load_from_file(argv[1], mp);
     if (!model) return 1;
     const llama_vocab * vocab = llama_model_get_vocab(model);

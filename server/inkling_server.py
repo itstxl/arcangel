@@ -114,7 +114,7 @@ class Engine:
             raise RuntimeError("engine: " + L.ink_error().decode())
         self.n_ctx = n_ctx
         self.n_vocab = L.ink_n_vocab(self.h)
-        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling), 2: Mistral 5 Nano
+        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling), 2: Mistral 5 Nano, 3: Dory 2.0
         self.arch = 0
         if hasattr(L, "ink_arch"):
             L.ink_arch.argtypes = [ctypes.c_void_p]
@@ -134,7 +134,7 @@ class Engine:
             if self.has_mtp:
                 L.ink_mtp_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
                 self._mtp_out = (ctypes.c_int32 * 16)()
-        if self.arch == 2:
+        if self.arch in (2, 3):
             self.gpu_sample = False
         L.ink_chunk.argtypes = [ctypes.c_void_p]
         self.chunk = L.ink_chunk(self.h)
@@ -575,7 +575,7 @@ class NanoTextTemplate:
         return "".join(out)
 
 
-def load_gguf_template(path, mistral5=False):
+def load_gguf_template(path, mistral5=False, dory2=False):
     """Render a chat template supplied by the GGUF in a sandbox."""
     src = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", Path(path).read_text(encoding="utf-8"))
     if mistral5 and "[AVAILABLE_TOOLS]" not in src:
@@ -587,6 +587,9 @@ def load_gguf_template(path, mistral5=False):
         filters += ("map", "list", "length", "join", "first", "last", "replace")
     env.filters = {name: env.filters[name] for name in filters}
     env.filters["tojson"] = _tojson
+    if dory2:
+        env.filters["length"] = len
+        env.filters["safe"] = str  # nothing is escaped here
     return env.from_string(src)
 
 
@@ -598,6 +601,12 @@ TEKKEN_SPLIT = (r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])
                 r"|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*"
                 r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*"
                 r"|\s*[\r\n]+|\s+(?!\S)|\s+")
+PIXTRAL_SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+                 r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+                 r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+# model family -> (llama.cpp's name of the pre-tokenizer, its split, normalizer)
+GGUF_TOKENIZERS = {"qwen4": ("qwen4", QWEN4_SPLIT, {"type": "NFC"}), "mistral5": ("tekken-num3", TEKKEN_SPLIT, None),
+                   "dory2": ("pixtral", PIXTRAL_SPLIT, None)}
 _GGUF_T = {0: ('B', 1), 1: ('b', 1), 2: ('H', 2), 3: ('h', 2), 4: ('I', 4), 5: ('i', 4), 6: ('f', 4), 7: ('?', 1),
            10: ('Q', 8), 11: ('q', 8), 12: ('d', 8)}
 
@@ -637,17 +646,16 @@ def gguf_meta(path, want):
 def build_gguf_assets(gguf, out, family="qwen4"):
     meta = gguf_meta(gguf, {"tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens", "tokenizer.ggml.token_type",
                             "tokenizer.ggml.merges", "tokenizer.chat_template"})
-    tekken = family == "mistral5"
-    pre = "tekken-num3" if tekken else "qwen4"
+    pre, split, normalizer = GGUF_TOKENIZERS[family]
     if meta.get("tokenizer.ggml.model") != "gpt2" or meta.get("tokenizer.ggml.pre") != pre:
         raise ValueError(f"expected a gpt2 / {pre} tokenizer in the GGUF")
     toks, types, merges = meta["tokenizer.ggml.tokens"], meta["tokenizer.ggml.token_type"], meta["tokenizer.ggml.merges"]
     added = [{"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False,
               "special": True} for i, (t, ty) in enumerate(zip(toks, types)) if ty in (3, 4)]
     tj = {
-        "version": "1.0", "truncation": None, "padding": None, "added_tokens": added, "normalizer": None if tekken else {"type": "NFC"},
+        "version": "1.0", "truncation": None, "padding": None, "added_tokens": added, "normalizer": normalizer,
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": TEKKEN_SPLIT if tekken else QWEN4_SPLIT}, "behavior": "Isolated", "invert": False},
+            {"type": "Split", "pattern": {"Regex": split}, "behavior": "Isolated", "invert": False},
             {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]},
         "post_processor": None,
         "decoder": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
@@ -1250,6 +1258,7 @@ def open_shared_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_
 class Server:
     qwen4 = False  # tests also construct a Server without __init__
     mistral5 = False
+    dory2 = False
     metrics = None  # set by __init__ (tests build a Server without it)
     # Several cards (--devices a,b): one engine a card, requests run side by side, each on one card. pool is the
     # condition guarding busy / used; None with one engine (requests then take turns under self.lock).
@@ -1273,8 +1282,13 @@ class Server:
         arch = gguf_arch(args.model)
         self.qwen4 = arch == "qwen4exp"
         self.mistral5 = arch == "nemochonk"
-        if 16 in (getattr(args, "kv_bits_list", None) or [args.kv_bits]) and not self.mistral5:
+        self.dory2 = arch == "dory2"
+        if 16 in (getattr(args, "kv_bits_list", None) or [args.kv_bits]) and not (self.mistral5 or self.dory2):
             raise ValueError("use --kv-bits 4 or 8 for Inkling or Qwen4")
+        if getattr(args, "loops", None) is not None:
+            if not self.dory2:
+                raise ValueError("--loops: Dory 2.0 only")
+            os.environ["ARCANGEL_DORY_LOOPS"] = str(args.loops)  # read by the engine when it opens
         if self.mistral5:
             args.kv_bits = 16
             args.kv_bits_list = [16]
@@ -1284,6 +1298,15 @@ class Server:
             self.ids = {T_STOP: self.tok.token_to_id("</s>")}
             if args.name == "inkling-2-mini":
                 args.name = "mistral-5-nano"
+        elif self.dory2:
+            if args.kv_bits == 4:
+                raise ValueError("use --kv-bits 8 or 16 for Dory 2.0")
+            assets = Path(args.assets) if args.assets else gguf_assets(args.model, "dory2")
+            self.tmpl = load_gguf_template(assets / "chat_template.jinja", dory2=True)
+            self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
+            self.ids = {T_STOP: self.tok.token_to_id("<|im_end|>")}
+            if args.name == "inkling-2-mini":
+                args.name = "dory-2.0-4b"
         elif self.qwen4:
             assets = Path(args.assets) if args.assets else gguf_assets(args.model)
             self.tmpl = load_gguf_template(assets / "chat_template.jinja")
@@ -1296,7 +1319,7 @@ class Server:
             self.tmpl = load_template(assets / "chat_template.jinja")
             self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
             self.ids = {s: self.tok.token_to_id(s) for s in (T_MODEL, T_THINK, T_TEXT, T_TOOL, T_END, T_STOP)}
-        self.eos_id = self.tok.token_to_id("</s>" if self.mistral5 else "<|endoftext|>")
+        self.eos_id = self.tok.token_to_id("</s>" if self.mistral5 or self.dory2 else "<|endoftext|>")
         lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
         dspark_path = getattr(args, "spec_dspark", None)
         dflash2_dir = None if getattr(args, "no_spec_dflash2", False) else getattr(args, "spec_dflash2", None)
@@ -1459,6 +1482,19 @@ class Server:
                 effort = {"none": "low", "minimal": "low", "off": "low", "medium": "high", "xhigh": "max"}.get(effort, effort)
             return self.tmpl.render(messages=messages, tools=tools, reasoning_effort=effort,
                                     add_generation_prompt=True, bos_token="<s>", eos_token="</s>")
+        if self.dory2:
+            messages = normalise_messages(body.get("messages", []))
+            for m in messages:  # the template takes plain strings
+                if isinstance(m["content"], list):
+                    if any(part.get("type") != "text" for part in m["content"]):
+                        raise ValueError("Dory 2.0 accepts text input")
+                    m["content"] = "".join(part["text"] for part in m["content"])
+            # thinking is on, off, or on with NVIDIA's "efficient" hint; the server's default effort (low) means the hint
+            thinking = effort not in ("none", "off", "minimal") and kw.get("enable_thinking") is not False
+            self._tl.thinking = thinking
+            return self.tmpl.render(messages=messages, tools=tools or [], add_generation_prompt=True, enable_thinking=thinking,
+                                    medium_effort=bool(kw.get("medium_effort", thinking and effort in ("low", "medium"))),
+                                    truncate_history_thinking=kw.get("truncate_history_thinking", True))
         if self.qwen4:
             if effort not in ("xhigh", "high", "low", "off"):
                 effort = {"none": "off", "minimal": "off", "medium": "high"}.get(effort, "low")
@@ -1523,7 +1559,7 @@ class Server:
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else self.rng
         if self.mistral5:
             parser = Mistral5Parser(self.tok)
-        elif self.qwen4:
+        elif self.qwen4 or self.dory2:
             parser = Qwen4Parser(self.tok, thinking)
         else:
             parser = OutputParser(self.tok, self.ids)
@@ -2010,9 +2046,12 @@ def main():
     ap.add_argument("--n-ctx", default="32768", help="context length; with --devices, one for all or one a card (a,b)")
     ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: the largest of 1024/512/256/128 that fits the free VRAM)")
     ap.add_argument("--kv-bits", default="8",
-                    help="K/V cache precision, 8 or 4 (Mistral 5 Nano uses 16-bit); with --devices, one for all or one a card")
+                    help="K/V cache precision, 8 or 4 (Mistral 5 Nano uses 16-bit, Dory 2.0 takes 8 or 16); with --devices, one for all or one a card")
     ap.add_argument("--stash-ram-gb", type=float, default=None,
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
+    ap.add_argument("--loops", type=int, default=None,
+                    help="Dory 2.0: how often each token runs through the model's middle layers, 1 to 4: more is slower "
+                         "and more accurate (default: ARCANGEL_DORY_LOOPS, else 2)")
     ap.add_argument("--mmproj", default=os.environ.get("ARCANGEL_MMPROJ") or None,
                     help="Qwen4's image projector GGUF (mmproj-*.gguf, projector type qwen3vl_merger): accept image_url parts "
                          "(base64 data: URLs) in chat requests; images take no VRAM of their own (default: ARCANGEL_MMPROJ)")

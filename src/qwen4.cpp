@@ -439,6 +439,16 @@ template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, in
             o.w[4 + k] = b[k];
         }
         o.s0 = o.s1 = h2f_bits(*(const uint16_t *) (rr.a + 2 * ib));
+    } else if constexpr (T == q::NVFP4R) {
+        // 32 values = two 16-value blocks: 8 low nibbles, then 8 high ones, a UE4M3 scale each
+        const uint32_t * wp = (const uint32_t *) (rr.p + 16 * ib);
+        fp4x8(wp[0], o.w[0], o.w[2]);
+        fp4x8(wp[1], o.w[1], o.w[3]);
+        fp4x8(wp[2], o.w[4], o.w[6]);
+        fp4x8(wp[3], o.w[5], o.w[7]);
+        const uint16_t sc = *(const uint16_t *) (rr.a + 2 * ib);
+        o.s0 = q::ue4m3((uint8_t) (sc & 0xFFu));
+        o.s1 = q::ue4m3((uint8_t) (sc >> 8));
     } else if constexpr (T == q::Q4_KR) {
         const int b = ib / 8, j = ib % 8, g = j / 2, sh = (j & 1) ? 4 : 0;
         const uint32_t * wp = (const uint32_t *) (rr.p + b * 128 + g * 32);
@@ -1220,7 +1230,8 @@ void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y,
     });
     const sycl::half * wh = (const sycl::half *) w.p;
     if (w.ktype != q::F16) {
-        dispatch_q8(w.ktype, [&](auto tag) { k_dequant<decltype(tag)::value>(q, w, rows, cols, g_dqw); });
+        if (w.ktype == q::NVFP4R) k_dequant<q::NVFP4R>(q, w, rows, cols, g_dqw);
+        else dispatch_q8(w.ktype, [&](auto tag) { k_dequant<decltype(tag)::value>(q, w, rows, cols, g_dqw); });
         wh = g_dqw;
     }
     using namespace oneapi::mkl;
@@ -1715,7 +1726,7 @@ void seg_fused(sycl::queue & q, const DenseSegment * segments, int n, int cols, 
     const size_t groups = std::min<size_t>(((size_t) total + RPG - 1) / RPG, cap);
     const int nb = cols / 32;
     const size_t rb = T == q::Q8_0R ? (size_t) cols : (size_t) cols / 2;
-    const size_t arb = T == q::Q8_0R ? (size_t) nb * 2 : (size_t) cols / 256 * 8;
+    const size_t arb = T == q::Q8_0R || T == q::NVFP4R ? (size_t) nb * 2 : (size_t) cols / 256 * 8;
     q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::int4, 1> sq((size_t) count * cols / 16, cgh);
         sycl::local_accessor<float, 1> sd((size_t) count * nb, cgh);
@@ -1780,7 +1791,7 @@ void seg_fused(sycl::queue & q, const DenseSegment * segments, int n, int cols, 
                 for (int j = 0; j < 8; ++j)
                     if (j < count) {
                         const float a = sycl::reduce_over_group(sg, acc[j], sycl::plus<float>());
-                        if (lane == 0) seg.y[(size_t) j * seg.rows + row] = a;
+                        if (lane == 0) seg.y[(size_t) j * seg.rows + row] = seg.alpha * a;
                     }
             }
         });
@@ -1800,8 +1811,71 @@ void ink::dense_multi(sycl::queue & q, uint32_t type, const DenseSegment * segme
     if (n < 1 || n > 8 || !dense_fused(cols, count)) throw std::runtime_error("dense_multi: unsupported shape");
     if (type == q::Q8_0R) seg_fused<q::Q8_0R>(q, segments, n, cols, x, count);
     else if (type == qwen4::IQ4_XSR) seg_fused<qwen4::IQ4_XSR>(q, segments, n, cols, x, count);
+    else if (type == q::NVFP4R) seg_fused<q::NVFP4R>(q, segments, n, cols, x, count);
     else throw std::runtime_error("dense_multi: unsupported format");
 }
+
+void ink::dense_matmul(sycl::queue & q, const W & m, const float * x, float * y, int count, float alpha) {
+    const int cols = (int) m.ne[0], rows = (int) m.ne[1];
+    qwen4::Wt w;
+    w.type = m.type;
+    w.ktype = m.ktype;
+    w.ne[0] = cols;
+    w.ne[1] = rows;
+    w.p = m.p;
+    w.row_bytes = m.row_bytes;
+    w.aux = m.aux;
+    w.arb = m.aux_row_bytes;
+    if (m.ktype == q::BF16) {
+        if (count < 8) {
+            qwen4::k_mv<q::BF16, true>(q, w.p, w.row_bytes, cols, rows, x, y, alpha, nullptr, 0, 0, 0, nullptr, count);
+            return;
+        }
+#ifdef INK_MKL
+        qwen4::mm_lib_bf16(q, w, x, count, y, (size_t) rows, alpha);
+#else
+        qwen4::k_mmf<q::BF16>(q, w, cols, rows, count, x, y, (size_t) rows, alpha);
+#endif
+        return;
+    }
+    if (m.ktype != q::Q8_0R && m.ktype != q::NVFP4R)
+        throw std::runtime_error("dense_matmul: no kernel for weight format " + std::to_string(m.type));
+    if (count < 8) {
+        const int step = std::clamp(32768 / cols, 1, 7);  // rows a launch holds in local memory (dense_fused)
+        for (int t = 0; t < count; t += step) {
+            const DenseSegment seg{w.p, w.aux, rows, y + (size_t) t * rows, alpha};
+            const float * xt = x + (size_t) t * cols;
+            if (m.ktype == q::Q8_0R) seg_fused<q::Q8_0R>(q, &seg, 1, cols, xt, std::min(step, count - t));
+            else seg_fused<q::NVFP4R>(q, &seg, 1, cols, xt, std::min(step, count - t));
+        }
+        return;
+    }
+#ifdef INK_MKL
+    if (count >= 256 && (size_t) rows * cols <= ((size_t) 64 << 20)) {
+        qwen4::mm_lib(q, w, x, count, y, (size_t) rows, alpha);
+        return;
+    }
+#endif
+    if (cols % qwen4::XK) throw std::runtime_error("dense_matmul: unsupported width");
+    qwen4::XArgs a;
+    a.w = w.p;
+    a.wa = w.aux;
+    a.rb = w.row_bytes;
+    a.arb = w.arb;
+    a.cols = cols;
+    a.rows = rows;
+    a.ntok = count;
+    a.x = x;
+    a.ldx = (size_t) cols;
+    a.y = y;
+    a.ldy = (size_t) rows;
+    a.alpha = alpha;
+    const int tiles = (count + qwen4::XT - 1) / qwen4::XT;
+    if (m.ktype == q::Q8_0R) qwen4::k_xmm<q::Q8_0R>(q, a, tiles);
+    else qwen4::k_xmm<q::NVFP4R>(q, a, tiles);
+}
+
+void ink::dense_scratch_free(sycl::queue & q) { qwen4::qscratch_free(q); }
 
 void ink::iq4r_matvec(sycl::queue & q, const uint8_t * nibbles, const uint8_t * meta, int cols, int rows, const float * x,
                       float * y, int count) {

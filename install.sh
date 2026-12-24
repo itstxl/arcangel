@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ArcAngel installer: a model (Inkling 2 Mini, Qwen4-35B-A3B or Mistral 5 Nano) on an Intel Arc card, as a local
+# ArcAngel installer: a model (Inkling 2 Mini, Qwen4-35B-A3B, Mistral 5 Nano or Dory 2.0) on an Intel Arc card, as a local
 # OpenAI-compatible server.
 #
 #   ./install.sh                  interactive: detects the card, asks before changing anything
@@ -62,6 +62,15 @@ NANO_Q4_REV=25d0e9572ce7fec24a70273d1b1e745f5f052290
 NANO_SERAPH_REPO=Enpora/NemoChonk-Nano-95B-A7B-ArcAngel-Seraph-Intel-Arc-GGUF
 NANO_SERAPH_REV=c729dd08e5215589b284df5633e4d1449ba33aae
 NANO_PREFIX=NemoChonk-Nano-95B-A7B-Preview
+# Dory 2.0: NVIDIA's NVFP4 checkpoint, packed here into one GGUF with the settings and tokenizer in the header of their
+# BF16 GGUF (tools/dory2_gguf.py). FILE BYTES SHA256
+DORY2_REPO=nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4
+DORY2_REV=f022d0a377748caa0442ee6b008d2b7f1113a7d2
+DORY2_META_REPO=nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF
+DORY2_META_REV=a08b6fd522cfca5b2a5d63cb075073da944125c9
+DORY2_FILES="model-00001-of-00002.safetensors 2482317492 39875ec0cc6e97bec5ed1a2834010f3366e7f97a02b4a072be1de9a9e7450376
+model-00002-of-00002.safetensors 1017344340 5a949eb7344ac73695a9db08d4d4e03df40419d15aed66b643b9ad689ae2d1e6"
+loops=""
 
 usage() {
   sed -n '2,/^set -euo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
@@ -81,12 +90,14 @@ Options:
   --model qwen4      install Qwen4-35B-A3B (unsloth/Qwen4-35B-A3B-GGUF) instead of Inkling 2 Mini; its experts
                      stay in system RAM (Q2: 12.8 GiB, Q4: 20.4 GiB) with a hot-expert cache on the card
   --model mistral5   install Mistral 5 Nano with tiered expert storage (preview)
+  --model dory2      install Nemotron-Labs Dory 2.0 4B (NVFP4, all in VRAM: 3.5 GB of weights)
+  --loops 1-4        Dory 2.0: runs of the middle layers per token; more is slower and more accurate (default: 2)
   --setup nano-xxs|nano-hybrid|nano-q2|nano-q4  Mistral recipes: IQ2_XXS, Seraph single-file hybrid (179 hot, CPU offload), IQ2_M or UD-Q4_K_XL
   --mixed-experts    use 2-bit cold MXFP4 experts with Mistral; ARCANGEL_MISTRAL5_PROFILE keeps the hot experts native
   --mtp              enable Mistral's MTP head (nano-q2 / nano-q4); download the separate head when using nano-q4
   --models-dir DIR   where to download models (default: $DATA/models)
   --ctx N            context length (default: the card's profile)
-  --kv-bits 4|8      K/V cache precision (default: the card's profile)
+  --kv-bits 4|8      K/V cache precision (default: the card's profile; Dory 2.0: 8 or 16)
   --port N           server port (default: 8082)
   --no-dflash2       skip the DFlash2 draft model (speculative decoding; ~1 GB download, 0.3 GB of VRAM)
   --no-deps          do not install packages, only check
@@ -107,13 +118,14 @@ while [ $# -gt 0 ]; do
     --docker) route=docker ;;
     --build-image) build_image=1 ;;
     --native) route=native ;;
-    --model) model_set=1; case $2 in qwen4|Qwen4) family=qwen4 ;; mistral5) family=mistral5 ;; inkling) family=inkling ;; *) model=$2 ;; esac; shift ;;
+    --model) model_set=1; case $2 in qwen4|Qwen4) family=qwen4 ;; mistral5) family=mistral5 ;; dory2) family=dory2 ;; inkling) family=inkling ;; *) model=$2 ;; esac; shift ;;
     --models-dir) models_dir=$2; shift ;;
     --ctx) ctx=$2; shift ;;
     --kv-bits) kv=$2; shift ;;
     --port) port=$2; shift ;;
     --mixed-experts) nano_mixed=1 ;;
     --mtp) nano_mtp=1 ;;
+    --loops) loops=$2; shift ;;
     --no-dflash2) dflash2=0 ;;
     --no-deps) deps=0 ;;
     --no-service) service=0 ;;
@@ -128,7 +140,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case ${model##*/} in Qwen4*|qwen4*) family=qwen4 ;; NemoChonk-Nano-*) family=mistral5 ;; esac
+case ${model##*/} in Qwen4*|qwen4*) family=qwen4 ;; NemoChonk-Nano-*) family=mistral5 ;; NVIDIA-Nemotron-Labs-Dory2*) family=dory2 ;; esac
 # --setup names one model's recipes: q2 / q4 are Qwen4's, vram / offload / dual Inkling's
 case $setup in nano-xxs|nano-hybrid|nano-q2|nano-q4) family=mistral5; model_set=1 ;; q2|q4) [ $model_set = 1 ] || family=qwen4; model_set=1 ;; vram|offload|dual) model_set=1 ;; esac
 
@@ -234,6 +246,40 @@ nano_files() {
   fi
   ok "$model"
 }
+dory2_files() {
+  local dir f bytes sha py meta
+  if [ -z "$model" ]; then
+    for dir in "$models_dir/Dory-2.0" "$models_dir" "$HOME/models"; do
+      [ -f "$dir/$gguf_name" ] && { model=$dir/$gguf_name; break; }
+    done
+  fi
+  if [ -z "$model" ]; then
+    dir=$models_dir/Dory-2.0
+    mkdir -p "$dir/checkpoint"
+    while read -r f bytes sha; do
+      nano_fetch "$DORY2_REPO" "$DORY2_REV" "$f" "$bytes" "$dir/checkpoint"
+      echo "$sha  $dir/checkpoint/$f" | sha256sum -c --status || die "SHA-256 checksum mismatch: $dir/checkpoint/$f (delete it and run install.sh again)"
+    done <<< "$DORY2_FILES"
+    meta=$dir/checkpoint/header.gguf
+    curl -fsSL --retry 5 -r 0-33554431 -o "$meta" \
+      "https://huggingface.co/$DORY2_META_REPO/resolve/$DORY2_META_REV/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf" ||
+      die "download failed: run install.sh again"
+    py=python3
+    if [ -x "$REPO/server/.venv/bin/python" ]; then py=$REPO/server/.venv/bin/python; fi
+    if ! "$py" -c 'import numpy' 2>/dev/null; then  # the Docker route: the host may have no numpy
+      python3 -m venv "$dir/checkpoint/venv" && "$dir/checkpoint/venv/bin/python" -m pip install -q --disable-pip-version-check numpy ||
+        die "packing the model needs python3 with numpy"
+      py=$dir/checkpoint/venv/bin/python
+    fi
+    echo "  packing the checkpoint into $dir/$gguf_name"
+    "$py" "$REPO/tools/dory2_gguf.py" "$dir/checkpoint" "$meta" "$dir/$gguf_name" | sed 's/^/  /' || die "could not pack the model"
+    rm -r "$dir/checkpoint"
+    model=$dir/$gguf_name
+  fi
+  [ -f "$model" ] || die "no such file: $model"
+  model=$(realpath "$model")
+  ok "$model"
+}
 ask() {  # ask "question" default(y/n) -> 0 for yes
   local a d=$2
   if [ $yes = 1 ]; then [ "$d" = y ]; return; fi
@@ -303,6 +349,7 @@ if [ -n "$detected" ] && [ "$(field "$detected" 2)" = lnl_m ]; then
   else detected=140v; fi
 fi
 
+[ -z "$loops" ] || [ $family = dory2 ] || die "--loops is for --model dory2"
 [ $build_only = 1 ] && [ -z "$card" ] && card=${detected:-b580}
 if [ -z "$card" ]; then
   if [ $yes = 1 ]; then
@@ -312,7 +359,8 @@ if [ -z "$card" ]; then
     echo
     i=0; ids=()
     while IFS=$'\t' read -r id chip vram quant kvb n status _ name _rest; do
-      if [ "$family" = mistral5 ]; then
+      if [ "$family" = dory2 ]; then n=131072 quant=NVFP4 kvb=8
+      elif [ "$family" = mistral5 ]; then
         read -r n status quant < <(nano_profiles | awk -v card="$id" '$1 == card {print $2,$3,$4}') || continue
         kvb=16
       fi
@@ -339,8 +387,9 @@ if [ $model_set = 0 ] && [ $yes = 0 ] && [ $build_only = 0 ] && [ "$(q4field "$c
   echo "    1) Inkling 2 Mini   (Thinking Machines Lab) all in VRAM; the fastest (B580: ~135 tok/s new code)"
   echo "    2) Qwen4-35B-A3B    (Qwen) experts in system RAM, needs 32 GB of RAM (B580: ~107 tok/s new code)"
   echo "    3) Mistral 5 Nano   (Mistral) experts in GPU memory, RAM and SSD (preview)"
+  echo "    4) Dory 2.0 4B      (NVIDIA) small and all in VRAM, 128k context (preview)"
   read -r -p "  Which model? [1] " pick
-  case ${pick:-1} in 1) family=inkling ;; 2) family=qwen4 ;; 3) family=mistral5 ;; *) die "no such choice: $pick" ;; esac
+  case ${pick:-1} in 1) family=inkling ;; 2) family=qwen4 ;; 3) family=mistral5 ;; 4) family=dory2 ;; *) die "no such choice: $pick" ;; esac
 fi
 # --dual: Inkling's two-card recipe is a setup of its own
 if [ $family = inkling ] && [ $tp = 1 ]; then
@@ -383,6 +432,15 @@ if [ $family = mistral5 ]; then
   esac
   [ -z "$model" ] || gguf_name=${model##*/}
   ok "$cname, Mistral 5 Nano $setup: $quant, $ctx context, 16-bit K/V cache"
+elif [ $family = dory2 ]; then
+  [ $tp = 0 ] && [ -z "$setup" ] || die "Dory 2.0 has one recipe, on one card: no --setup or --dual"
+  setup=nvfp4 quant=NVFP4 offload="" dflash2=0 ctx=${ctx:-131072} kv=${kv:-8} loops=${loops:-2}
+  gguf_name=NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4.gguf
+  [ -z "$model" ] || { gguf_name=${model##*/}; case $gguf_name in *BF16*) setup=bf16 quant=BF16 ;; esac; }
+  [[ $kv =~ ^(8|16)$ ]] || die "--kv-bits must be 8 or 16 for Dory 2.0"
+  [[ $loops =~ ^[1-4]$ ]] || die "--loops must be 1 to 4"
+  [[ $ctx =~ ^[0-9]+$ ]] && [ "$ctx" -ge 1024 ] || die "--ctx must be a number >= 1024"
+  ok "$cname, Dory 2.0 4B: $quant, $loops loops, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip"
 elif [ $family = qwen4 ]; then
   if [ "$setup" = dual ]; then tp=1; setup=""; fi
   [ "$(q4field "$card" 2)" != - ] && [ -n "$(q4field "$card" 2)" ] ||
@@ -541,6 +599,7 @@ elif [ -z "$route" ]; then
 fi
 case $family in
   mistral5) model_id=mistral-5-nano; display_name="Mistral 5 Nano"; [ "$route" != docker ] || build_image=1 ;;
+  dory2) model_id=dory-2.0-4b; display_name="Dory 2.0 4B"; [ "$route" != docker ] || build_image=1 ;;
   qwen4) model_id=qwen4-35b-a3b; display_name="Qwen4-35B-A3B" ;;
   *) model_id=inkling-2-mini; display_name="Inkling 2 Mini" ;;
 esac
@@ -555,7 +614,7 @@ fi
 if [ $yes = 0 ] && [ $build_only = 0 ]; then
   have_model=""
   if [ -n "$model" ]; then have_model=$model; elif [ "$family" = mistral5 ]; then have_model=$(nano_find "$gguf_name"); else
-    for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models" "$models_dir/Qwen4-35B-A3B" \
+    for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models" "$models_dir/Qwen4-35B-A3B" "$models_dir/Dory-2.0" \
              "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B"; do
       [ -f "$d/$gguf_name" ] && { have_model=$d/$gguf_name; break; }
     done
@@ -571,6 +630,9 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
   echo "  runs:      $([ "$route" = docker ] && echo "in Docker (compose.yaml, settings in $REPO/.env)" || echo natively)"
   if [ -n "$have_model" ]; then
     echo "  model:     use $have_model"
+  elif [ $family = dory2 ]; then
+    echo "  model:     download NVIDIA's NVFP4 checkpoint (3.5 GB) and pack it into $models_dir/Dory-2.0/$gguf_name"
+    echo "             (needs 7.1 GB free while packing; license: OpenMDW 1.1)"
   elif [ $family = mistral5 ]; then
     case $setup in
       nano-xxs) weights="IQ2_XXS (27.0 GiB)" ;;
@@ -865,6 +927,9 @@ fetch_asset() {  # NAME SHA
 if [ $family = mistral5 ]; then
   assets=""
   nano_files
+elif [ $family = dory2 ]; then
+  assets=""
+  dory2_files
 elif [ $family = qwen4 ]; then
   assets=""  # the server builds Qwen4's tokenizer and chat template from the GGUF
   if [ -z "$model" ]; then
@@ -949,7 +1014,9 @@ fi
 
 # check the formats and the card's memory against the model (reads the header, moves ~64 MiB through the GPU)
 export LD_LIBRARY_PATH=$ONEAPI_ROOT/compiler/latest/lib:$ONEAPI_ROOT/tbb/latest/lib:$ONEAPI_ROOT/umf/latest/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-if [ $family = mistral5 ]; then
+if [ $family = dory2 ]; then
+  echo "  Dory 2.0 checks the card's free memory when it starts."
+elif [ $family = mistral5 ]; then
   echo "  Nano allocates the expert cache from available VRAM at startup (RAM cache leaves 6 GiB available)."
 elif [ $family = qwen4 ]; then
   python3 - "$quant" "$ctx" "$kv" <<'PY' || true
@@ -1006,6 +1073,7 @@ $([ $family = inkling ] && echo "ARCANGEL_ASSETS=$assets" || echo "# The tokeniz
 $([ $family != mistral5 ] || printf '%s\n' "ARCANGEL_MISTRAL5_MIXED=$nano_mixed" "ARCANGEL_MTP=$nano_mtp")
 $([ "$setup" != nano-xxs ] || printf 'ARCANGEL_MISTRAL5_PROFILE=%q\n' "$REPO/profiles/nano-q4.routes")
 $([ "$setup" != nano-hybrid ] || printf 'ARCANGEL_MISTRAL5_CPU_EXPERTS=2\nARCANGEL_MISTRAL5_CPU_MXFP4=1\n')
+$([ -z "$loops" ] || echo "ARCANGEL_DORY_LOOPS=$loops")
 $([ -z "$nano_head" ] || printf 'ARCANGEL_MISTRAL5_MTP=%q\n' "$(dirname "$model")/$nano_head")
 ARCANGEL_CTX=$ctx
 ARCANGEL_KV_BITS=$kv
@@ -1065,6 +1133,8 @@ if [ "$route" = docker ]; then
 step "2/6 Model"
 if [ $family = mistral5 ]; then
   nano_files
+elif [ $family = dory2 ]; then
+  dory2_files
 elif [ $family = qwen4 ]; then
   if [ -z "$model" ]; then
     for d in "$models_dir/Qwen4-35B-A3B" "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B" "$models_dir" "$HOME/models"; do
@@ -1149,6 +1219,7 @@ else
   unset_env ARCANGEL_MISTRAL5_MTP
   unset_env ARCANGEL_MISTRAL5_MIXED
 fi
+if [ -n "$loops" ]; then set_env ARCANGEL_DORY_LOOPS "$loops"; else unset_env ARCANGEL_DORY_LOOPS; fi
 set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
 if [ $tp = 1 ]; then set_env ARCANGEL_TP 2; else unset_env ARCANGEL_TP; fi
 # Qwen4: the server writes the tokenizer and chat template it builds from the GGUF to $XDG_CACHE_HOME/arcangel
@@ -1280,6 +1351,8 @@ echo
 echo "${B}Done.${N} ArcAngel: $cname, $setup setup, $gguf_name, $((ctx / 1024))k context."
 if [ $family = mistral5 ]; then
   echo "  switch:      ./install.sh --model mistral5 --card $card --setup $([ "$setup" = nano-xxs ] && echo "$nano_quality" || echo nano-xxs)$([ "$route" = docker ] && echo " --docker")"
+elif [ $family = dory2 ]; then
+  echo "  loops:       ./install.sh --model dory2 --card $card --loops N (1 to 4; now $loops)$([ "$route" = docker ] && echo " --docker")"
 elif [ $family = qwen4 ]; then
   echo "  switch:      ./install.sh --model qwen4 --card $card --setup $([ $setup = q2 ] && echo q4 || echo q2)$([ $tp = 1 ] && echo " --dual")$([ "$route" = docker ] && echo " --docker")"
 else
