@@ -1,5 +1,55 @@
 # Performance notes
 
+## Mistral 5 Nano prompts past 16K tokens (2026-12-24, B580)
+
+Same machine, installer settings: 98,304-token capacity, MTP head loaded, 4 GiB of RAM left to the system. One cold prompt
+of code per length:
+
+| Prompt tokens | Hybrid 179 | IQ2_XXS |
+|---|---|---|
+| 100 | 100 tok/s | 146 tok/s |
+| 500 | 305-320 | 476 |
+| 2,000 | 860-970 | 1,384 |
+| 8,192 | 1,855-2,070 | 1,989 |
+| 32,768 | 1,485 | 1,614 |
+
+- Attention past 16,384 keys used to fall back to one work-group per query and key: an 8K chunk went from 5 s to 20 s, and
+  a 32K prompt read at 640 tok/s (IQ2_XXS). A group of 64 queries, each selecting 2,048 keys, only uses about 10,000-13,000
+  different ones there, so these are now gathered for oneMKL. Chunks take 5.3 s at 24K, 6.4 s at 40K and 8.7 s at 90K. A
+  90,112-token prompt reads in 74 s.
+- After a 20K prompt, the logits match the per-pair kernels (KL 1.5e-6, 1.0e-6 and 1.1e-3 at three positions, same top token).
+
+## Mistral 5 Nano decode: columns, fewer SSD waits and confident drafts (2026-12-24, B580)
+
+Ryzen 5 5600X in the power-saver profile, 31 GiB of DDR4, NVMe at PCIe 3.0 x4, automatic budgets (about 5.3 GiB of experts
+in VRAM and 20 GiB in RAM). Four fresh greedy answers (C, Python, Rust, prose), 200-250 tokens each.
+
+| tok/s | Hybrid 179 | IQ2_XXS |
+|---|---|---|
+| Plain | 55.5 | 69.1 |
+| MTP, adaptive up to 4 tokens | 63-66 | 83-87 |
+
+What each step brought, with one MTP token a check, normalised to 73% acceptance (runs vary by about 2%):
+
+| Step | Hybrid 179 | IQ2_XXS |
+|---|---|---|
+| Start of the day (4-bit dense format, tiled router, MTP fixes) | 46.0 | 74.3 |
+| Down matrices by columns: only 12-15% of a hidden vector is non-zero | 49.1 | 77.7 |
+| An expert read from the SSD runs in the file's layout and is turned to columns after its layer | 51.5 | |
+| Embedding left in the file, 640 MiB of VRAM headroom, shared allocations | 51.7 | |
+| Reads ahead of their layer stay pinned until it has run (the next read used to evict them) | 56.7 | |
+| Read ahead only the 8 likeliest experts a token | 58.8 | |
+
+- The GPU needs about 455 us a MoE layer. The CPU's experts (about 88 us each for a check of 2) hide behind that up to
+  four; a layer waits on the SSD for about 1 ms when a read was not foreseen.
+- Tried without a gain: guessing routes 2 or 3 layers ahead for the SSD (42% of its experts found, but the extra reads slow
+  the needed ones), evening out misses between layers, splitting reads into chunks (the drive takes 0.75 ms for 1.6 MB
+  either way), other replacement policies (replayed on recorded routes, all within 3% of the current one).
+- RAM still decides the Hybrid's speed: with 4 GiB instead of 6 left to the system (`ARCANGEL_MISTRAL5_RAM_MB=22134` here)
+  the same adaptive drafting went from 63.1 to 71.2 tok/s.
+- Quality on 1,920 positions of code and prose, decode path: mean loss 1.658 against 1.668 for the previous commit on
+  IQ2_XXS and 1.450 against 1.459 on Hybrid 179 (paired standard error 0.006). Prefill is unchanged (about 2,000 tok/s at 8K).
+
 ## Mistral 5 Nano decode: one expert cache, and a GPU queue that runs ahead (2026-12-23, B580)
 
 Ryzen 5 5600X, 31 GiB of DDR4, NVMe at PCIe 3.0 x4, power-saver profile. "Before" is commit `5a821f8`. Fresh code:

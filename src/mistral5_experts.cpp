@@ -31,6 +31,7 @@ size_t matrix_bytes(const GgufTensor & t, uint32_t format) {
     return (size_t) (t.ne[0] / block.elems) * t.ne[1] * block.bytes;
 }
 
+
 struct PackedExpert {
     // Every byte is filled by a GGUF read or conversion before publication.
     // Avoid zeroing a multi-megabyte buffer on every cache miss.
@@ -186,7 +187,7 @@ struct ExpertReaders::Impl {
         }
     }
 
-    std::future<PackedExpert> submit(Job job) {
+    std::future<PackedExpert> submit(Job job, bool urgent = false) {
         auto result = job.get_future();
         if (workers.empty()) {
             job();
@@ -194,7 +195,8 @@ struct ExpertReaders::Impl {
         }
         {
             std::lock_guard lock(mutex);
-            jobs.push_back(std::move(job));
+            if (urgent) jobs.push_front(std::move(job));
+            else jobs.push_back(std::move(job));
         }
         ready.notify_one();
         return result;
@@ -241,11 +243,29 @@ struct ExpertStore::Impl {
     std::vector<double> clock;  // tokens a layer has seen
     std::deque<Swap> swaps;
     std::map<Key, std::shared_future<void>> loading;  // in RAM once read; pinned until then
+    // Read, but still in the file's row layout: usable like that by the visit that waits for it, turned to columns after
+    // it. Such an expert stays in `loading`, so nothing copies it to the GPU meanwhile.
+    std::vector<char> raw;
+    std::vector<Key> guesses;  // reads ahead of their layer: pinned until its visit, or the next read would take their place
+    std::shared_future<void> turn(Key k);
+    ExpertReaders::Impl * readers = nullptr;
     uint8_t * lanes = nullptr;                        // VRAM for a visit's uploads
     static constexpr int lane_units = 8;
     uint8_t * scratch = nullptr;  // a VRAM frame the swaps go through
+    // Copies of RAM experts the next MoE layer will probably route to, on their way while this layer runs. Two banks:
+    // a layer's kernels are done with theirs when the layer after next gets its own.
+    struct Early { Key key; uint8_t * data; sycl::event done; };
+    std::vector<Early> early;
+    int early_bank = 0;
+    const int early_units;
+    // The first MoE layers' experts follow from the token more than from the context: they are sent when it is known.
+    const int seen_layers, seen_units = 28;
+    std::vector<int> seen_used = std::vector<int>(seen_layers);
+    static constexpr int early_most = 2;  // a token
 
-    Impl(sycl::queue & q, size_t unit_bytes, size_t device_bytes, size_t host_bytes) : queue(q), unit(unit_bytes) {
+    Impl(sycl::queue & q, size_t unit_bytes, size_t device_bytes, size_t host_bytes, int foreseen)
+        : queue(q), unit(unit_bytes), early_units(foreseen < 0 ? 0 : 16), seen_layers(std::max(foreseen, 0)) {
+        device_bytes -= std::min(device_bytes / 2, (size_t) spare_units() * unit);
         for (const int t : {ram, vram}) {
             auto & tier = tiers[t];
             const size_t frame = 2 * unit, n = (t == vram ? device_bytes : host_bytes) / frame;
@@ -262,15 +282,17 @@ struct ExpertStore::Impl {
             }
             tier.frames.assign(n, {-1, -1});
         }
-        scratch = sycl::malloc_device<uint8_t>((2 + lane_units) * unit, queue);
+        scratch = sycl::malloc_device<uint8_t>(spare_units() * unit, queue);
         if (scratch) lanes = scratch + 2 * unit;
         if (!scratch) {
             release();
             throw std::runtime_error("mistral5: cannot allocate the expert cache");
         }
     }
+    int spare_units() const { return 2 + lane_units + 2 * early_units + seen_layers * seen_units; }
     ~Impl() { release(); }
     void release() {
+        std::ranges::fill(raw, 0);  // the readers may be gone
         settle();
         queue.wait();
         for (auto & t : tiers) {
@@ -333,15 +355,20 @@ struct ExpertStore::Impl {
         while (!swaps.empty() && swaps.front().done.get_info<sycl::info::event::command_execution_status>() ==
                                      sycl::info::event_command_status::complete) swaps.pop_front();
         for (auto it = loading.begin(); it != loading.end();) {
-            if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) ++it;
+            const Key k = it->first;
+            if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready || (raw[k] && pinned[k] > 1)) ++it;
+            else if (raw[k]) it->second = turn(k), ++it;
             else --pinned[it->first], it = loading.erase(it);
         }
     }
     void settle() {
+        for (const Key k : guesses) --pinned[k];
+        guesses.clear();
         for (auto & s : swaps) s.done.wait_and_throw();
         swaps.clear();
         for (auto & [k, f] : loading) {
             f.wait();
+            if (raw[k]) turn(k).wait();
             --pinned[k];
         }
         loading.clear();
@@ -365,7 +392,7 @@ struct ExpertStore::Impl {
     }
 
     // Start reading an expert into RAM.
-    void load(ExpertReaders::Impl & readers, Key k);
+    void load(ExpertReaders::Impl & readers, Key k, bool urgent = false);
 
     // Trade a RAM frame (or unit) with a VRAM one, through the scratch frame, on the in-order copy queue.
     void trade(sycl::queue & copy, int from, int to, bool whole_frame) {
@@ -581,6 +608,7 @@ struct ExpertCache::Impl {
             s.where.push_back(-1);
             s.place.push_back(-1);
             s.pinned.push_back(0);
+            s.raw.push_back(0);
         }
         s.clock.push_back(0);
     }
@@ -619,9 +647,14 @@ struct ExpertCache::Impl {
         return weights_at(expert, pool.data + (size_t) slot * pool.slot_bytes);
     }
 
+    // A shared store keeps down matrices by columns: a hidden vector is mostly zeros.
+    uint32_t stored_down(uint32_t type) const {
+        return store && down.tensor->ne[0] % 4096 == 0 && down.tensor->ne[1] % 256 == 0 ? columns_of(type) : type;
+    }
+
     ExpertWeights weights_at(int expert, const uint8_t * base) const {
         const uint32_t up_type = format(*up.tensor, expert), down_type = format(*down.tensor, expert);
-        return {base, base + matrix_bytes(*up.tensor, up_type), up_type, down_type};
+        return {base, base + matrix_bytes(*up.tensor, up_type), up_type, stored_down(down_type)};
     }
 
     uint8_t * host_data(const Entry & e) { auto & h = hosts[e.hot ? 0 : 1]; return h.data + (size_t) e.hslot * h.slot_bytes; }
@@ -767,16 +800,40 @@ struct ExpertCache::Impl {
         return weights(id(e), pool, index);
     }
 
-    // An expert already stored at its final precision, straight into a pinned upload slot.
-    void read_into(int expert, uint8_t * dest) const {
+    // An expert already stored at its final precision, into a pinned upload slot.
+    void read_into(int expert, uint8_t * dest, bool as_stored = true) const {
         const bool cold = cold_up.tensor && !entries[expert].hot;
         const auto & u = cold ? cold_up : up, & d = cold ? cold_down : down;
         const size_t ub = matrix_bytes(*u.tensor, u.tensor->type), db = matrix_bytes(*d.tensor, d.tensor->type);
+        const bool turn = as_stored && stored_down(d.tensor->type) != d.tensor->type;
+        thread_local std::vector<uint8_t> rows;
+        if (turn) rows.resize(db);
         const std::array requests{
             GgufFile::Read{u.file, u.tensor->data + (size_t) (expert - (cold ? u.first : 0)) * ub, dest, ub, false},
-            GgufFile::Read{d.file, d.tensor->data + (size_t) (expert - (cold ? d.first : 0)) * db, dest + ub, db, false},
+            GgufFile::Read{d.file, d.tensor->data + (size_t) (expert - (cold ? d.first : 0)) * db, turn ? rows.data() : dest + ub, db, false},
         };
         GgufFile::read(requests);
+        if (turn) to_columns(d.tensor->type, rows.data(), dest + ub, (int) d.tensor->ne[0], (int) d.tensor->ne[1]);
+    }
+
+    bool turns(int expert) const {
+        const uint32_t type = (cold_up.tensor && !entries[expert].hot ? cold_down : down).tensor->type;
+        return stored_down(type) != type;
+    }
+    // Turn the down matrix of an expert read as in the file.
+    void turn(int expert, uint8_t * at) const {
+        const auto & t = *(cold_up.tensor && !entries[expert].hot ? cold_down : down).tensor;
+        const size_t db = matrix_bytes(t, t.type);
+        thread_local std::vector<uint8_t> rows;
+        rows.resize(db);
+        at += bytes(expert) - db;
+        std::memcpy(rows.data(), at, db);
+        to_columns(t.type, rows.data(), at, (int) t.ne[0], (int) t.ne[1]);
+    }
+    ExpertWeights as_read(int expert, const uint8_t * base) const {
+        auto w = weights_at(expert, base);
+        if (store->raw[key(expert)]) w.down_type = rows_of_columns(w.down_type);
+        return w;
     }
 
     ExpertWeights get(int expert, std::future<PackedExpert> & pending, ExpertReaders::Impl & r, ExpertStats & stats) {
@@ -1130,29 +1187,94 @@ ExpertCache::ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down
 ExpertCache::~ExpertCache() = default;
 
 bool ExpertCache::stored() const { return impl_->store; }
+uint32_t ExpertCache::stored_down(uint32_t type) const { return impl_->stored_down(type); }
 
-void ExpertStore::Impl::load(ExpertReaders::Impl & readers, Key k) {
+void ExpertStore::Impl::load(ExpertReaders::Impl & readers, Key k, bool urgent) {
     auto * dest = claim(k);
     ++pinned[k];
+    this->readers = &readers;
+    raw[k] = layers[k / experts]->turns(k % experts);
     auto done = std::make_shared<std::promise<void>>();
     loading.emplace(k, done->get_future().share());
     readers.submit(ExpertReaders::Impl::Job([c = layers[k / experts], id = k % experts, dest, done] {
         try {
-            c->read_into(id, dest);
+            c->read_into(id, dest, false);
             done->set_value();
         } catch (...) {
             done->set_exception(std::current_exception());
         }
         return PackedExpert{};
-    }));
+    }), urgent);
 }
 
-void ExpertCache::expect(ExpertReaders & readers, std::span<const int> experts) {
+std::shared_future<void> ExpertStore::Impl::turn(Key k) {
+    raw[k] = 0;
+    auto done = std::make_shared<std::promise<void>>();
+    readers->submit(ExpertReaders::Impl::Job([c = layers[k / experts], id = k % experts, at = at(ram, place[k]), done] {
+        c->turn(id, at);
+        done->set_value();
+        return PackedExpert{};
+    }));
+    return done->get_future().share();
+}
+
+void ExpertCache::fetch(ExpertReaders & readers, std::span<const int> experts, int most) {
+    auto & store = *impl_->store;
+    int room = most;
+    for (const auto & [k, f] : store.loading) room -= f.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    for (const int e : experts) {
+        if (room <= 0) break;
+        if (const int k = impl_->key(e); store.where[k] < 0) {
+            store.load(*readers.impl_, k), --room;
+            ++store.pinned[k];
+            store.guesses.push_back(k);
+        }
+    }
+}
+
+void ExpertCache::expect(ExpertReaders & readers, std::span<const int> experts, int tokens) {
     auto & store = *impl_->store;
     store.retire();
-    int room = 4 - (int) store.loading.size();
-    for (const int e : experts)
-        if (const int k = impl_->key(e); room > 0 && store.where[k] < 0) store.load(*readers.impl_, k), --room;
+    // Only the 8 likeliest a token are worth the SSD's time: wrong ones hold up the reads a layer waits for.
+    fetch(readers, experts.first(std::min<size_t>(experts.size(), 8 * tokens)), 4 * tokens);
+    store.early_bank ^= 1;
+    auto * bank = store.lanes + (store.lane_units + (size_t) store.early_bank * store.early_units) * store.unit;
+    auto & copy = readers.impl_->stream->copy;
+    int used = 0, left = store.early_most * tokens;
+    for (const int e : experts) {
+        const int k = impl_->key(e), units = 1 + store.big(k);
+        if (!left || used + units > store.early_units) break;
+        if (store.where[k] != ExpertStore::Impl::ram || store.loading.count(k) || units > 1) continue;
+        if (std::any_of(store.early.begin(), store.early.end(), [&](const auto & x) { return x.key == k; })) continue;
+        auto * dest = bank + (size_t) used * store.unit;
+        // Behind the swaps on the same queue, so a RAM place one of them fills is ready when this reads it.
+        store.early.push_back({k, dest, copy.memcpy(dest, impl_->ram_data(e), impl_->bytes(e))});
+        ++store.pinned[k];
+        used += units, --left;
+    }
+}
+
+int ExpertCache::foresee(ExpertReaders & readers, std::span<const int> experts, int most) {
+    auto & store = *impl_->store;
+    const int layer = impl_->layer_index;
+    if (layer >= store.seen_layers || store.lent) return 0;
+    store.retire();
+    if (std::none_of(store.early.begin(), store.early.end(), [&](const auto & x) { return x.key / store.experts == layer; }))
+        store.seen_used[layer] = 0;
+    auto * bank = store.lanes + (store.lane_units + 2 * (size_t) store.early_units + (size_t) layer * store.seen_units) * store.unit;
+    auto & copy = readers.impl_->stream->copy;
+    int sent = 0;
+    for (const int e : experts) {
+        const int k = impl_->key(e), units = 1 + store.big(k);
+        if (sent >= most || store.seen_used[layer] + units > store.seen_units) break;
+        if (store.where[k] != ExpertStore::Impl::ram || store.loading.count(k)) continue;
+        if (std::any_of(store.early.begin(), store.early.end(), [&](const auto & x) { return x.key == k; })) continue;
+        auto * dest = bank + (size_t) store.seen_used[layer] * store.unit;
+        store.early.push_back({k, dest, copy.memcpy(dest, impl_->ram_data(e), impl_->bytes(e))});
+        ++store.pinned[k];
+        store.seen_used[layer] += units, ++sent;
+    }
+    return sent;
 }
 
 ExpertCache::Visit ExpertCache::begin(ExpertReaders & readers, std::span<const ExpertTask> tasks, ExpertStats & stats) {
@@ -1160,13 +1282,44 @@ ExpertCache::Visit ExpertCache::begin(ExpertReaders & readers, std::span<const E
     auto & store = *cache.store;
     Visit visit;
     store.retire();
+    std::vector<ExpertStore::Impl::Early> early;
+    std::erase_if(store.early, [&](auto & x) {
+        if (x.key / store.experts != cache.layer_index) return false;
+        --store.pinned[x.key];
+        early.push_back(x);
+        return true;
+    });
+    int on_way = 0;
+    const auto coming = [](const auto & x) {
+        return x.done.template get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete;
+    };
+    {
+        // Copies still queued race the CPU: drop the last ones where it would be done sooner.
+        std::vector<char> wanted(store.experts);
+        int cpu = 0;
+        for (const auto & t : tasks) wanted[t.id] = 1, cpu += !cache.on_gpu(t.id);
+        for (const auto & x : early) if (wanted[x.key % store.experts]) --cpu;
+        for (const auto & x : early) on_way += coming(x);
+        while (on_way && (cpu + 1) * store.cpu_small < on_way * store.bus_small) {
+            cpu += wanted[early.back().key % store.experts];
+            early.pop_back(), --on_way;
+        }
+    }
+    const auto sent = [&](int id) {
+        return std::find_if(early.begin(), early.end(), [&](const auto & x) { return x.key == cache.key(id); });
+    };
     for (const auto & t : tasks) {
         ++store.pinned[cache.key(t.id)];
-        if (store.busy(cache.key(t.id))) store.settle();
+        if (sent(t.id) == early.end() && store.busy(cache.key(t.id))) store.settle();
     }
+    stats.guessed += early.size();
     for (size_t i = 0; i < tasks.size(); ++i) {
         const int id = tasks[i].id;
-        if (cache.on_gpu(id)) {
+        if (const auto x = sent(id); x != early.end()) {
+            ++stats.early;
+            visit.gpu.push_back({i, cache.weights_at(id, x->data)});
+            visit.uploaded = early.back().done;
+        } else if (cache.on_gpu(id)) {
             ++stats.gpu_hits;
             visit.gpu.push_back({i, cache.gpu_weights(id)});
         } else if (cache.in_ram(id) && !store.loading.count(cache.key(id))) {
@@ -1174,17 +1327,18 @@ ExpertCache::Visit ExpertCache::begin(ExpertReaders & readers, std::span<const E
             visit.ram.push_back({i, cache.weights_at(id, cache.ram_data(id))});
         } else {
             const int k = cache.key(id);
-            if (!store.loading.count(k)) ++stats.reads, store.load(*readers.impl_, k);
+            if (!store.loading.count(k)) ++stats.reads, store.load(*readers.impl_, k, true);
             else ++stats.prefetched;
-            visit.reads.push_back({i, cache.weights_at(id, cache.ram_data(id)), store.loading.at(k)});
+            visit.reads.push_back({i, cache.as_read(id, cache.ram_data(id)), store.loading.at(k)});
         }
     }
     // The bus and the CPU share the RAM experts so that both finish early. 2-bit experts are the CPU's slowest and the
     // bus's fastest. Swaps on the way keep the bus.
-    if (store.swaps.empty() && visit.ram.size() > 1) {
+    if (visit.ram.size() > 1) {
         const auto big = [&](const auto & r) { return store.big(cache.key(tasks[r.first].id)); };
         std::stable_partition(visit.ram.begin(), visit.ram.end(), big);
-        double cpu = 0, bus = 0;
+        double cpu = 0, bus = on_way * store.bus_small;
+        for (const auto & x : store.swaps) bus += 2 * (x.keys[2] < 0 && x.keys[3] < 0 ? store.bus_small : store.bus_big);
         for (const auto & r : visit.ram) cpu += big(r) ? store.cpu_big : store.cpu_small;
         auto & copy = readers.impl_->stream->copy;
         for (int unit = 0; visit.ram.size() > 1;) {
@@ -1216,12 +1370,13 @@ void ExpertCache::end(ExpertReaders & readers, std::span<const ExpertTask> tasks
         if (moved < 2 && !store.busy(k) && store.promote(copy, k)) ++moved, ++stats.admitted;
     }
     for (const auto & t : tasks) --store.pinned[cache.key(t.id)];
+    std::erase_if(store.guesses, [&](int k) { return k / store.experts == cache.layer_index && (--store.pinned[k], true); });
 }
 
 size_t ExpertStore::Impl::bytes(Key k) const { return layers[k / experts]->bytes(k % experts); }
 
-ExpertStore::ExpertStore(sycl::queue & queue, size_t unit, size_t device, size_t host)
-    : impl_(std::make_unique<Impl>(queue, unit, device, host)) {}
+ExpertStore::ExpertStore(sycl::queue & queue, size_t unit, size_t device, size_t host, int foreseen)
+    : impl_(std::make_unique<Impl>(queue, unit, device, host, foreseen)) {}
 ExpertStore::~ExpertStore() = default;
 bool ExpertStore::complete() const { return std::ranges::none_of(impl_->where, [](int8_t t) { return t < 0; }); }
 size_t ExpertStore::device_bytes() const { return impl_->tiers[Impl::vram].frames.size() * 2 * impl_->unit; }

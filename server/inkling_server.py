@@ -1538,7 +1538,7 @@ class Server:
         spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
-        mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "1"))
+        mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "4" if self.mistral5 else "1"))
         copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
         # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
         # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)

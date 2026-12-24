@@ -89,6 +89,8 @@ class Mistral5EngineTest(unittest.TestCase):
     def open_engine(self, context, chunk, skip=False):
         path = str(Path(os.environ["ARCANGEL_TEST_NANO"]).resolve())
         lib = Path(os.environ.get("ARCANGEL_TEST_LIB", "build/libinkling.so")).resolve()
+        # The tests count drafts: keep the ones the drafter is unsure of.
+        os.environ["ARCANGEL_MISTRAL5_DRAFT_SURE"] = "0"
         # Expert skipping (opt-in) approximates decode and short checks, not prompt processing: the consistency
         # checks route every expert.
         previous = os.environ.get("ARCANGEL_MISTRAL5_SKIP")
@@ -221,11 +223,14 @@ class Mistral5EngineTest(unittest.TestCase):
         engine, tok = self.open_engine(512, 64)
         if engine.max_sample_check <= 8:
             self.skipTest("long sampled checks unavailable")
-        tokens = tok.encode("<s>[INST]Count to forty.[/INST]", add_special_tokens=False).ids
+        # Code, which the model is sure of: on a repetitive prompt two identical runs drift apart by a KL of 0.08, as
+        # experts move between the GPU and the CPU.
+        text = (Path(__file__).parent.parent / "server/inkling_server.py").read_text()[15000:18000]
+        ids = tok.encode("<s>" + text, add_special_tokens=False).ids
+        tokens, batch = ids[:30], ids[30:70]
         engine.prefill(tokens, 0)
         pos = len(tokens)
         engine.check(engine.lib.ink_save(engine.h, 1, pos))
-        batch = (tokens * 8)[:40]
         rows = engine.verify(batch, pos).copy()
         self.assertEqual(rows.shape, (40, engine.n_vocab))
         self.assertTrue(np.isfinite(rows).all())
@@ -251,8 +256,7 @@ class Mistral5EngineTest(unittest.TestCase):
         if engine.has_mtp:
             self.assertEqual(replay_draft, engine.mtp_draft(int(engine.logits.argmax()), pos + 20, 1))
         reforwarded = engine.logits.copy()
-        # Both batched paths drift from token-at-a-time decoding (KL ~0.03 on this repetitive prompt).
-        # The replay must stay about as close to it as the full rerun.
+        # The replay must stay as close to token-at-a-time decoding as the full rerun.
         self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, 1)), pos)
         for i in range(20):
             engine.step(batch[i], pos + i)
@@ -262,8 +266,42 @@ class Mistral5EngineTest(unittest.TestCase):
                 return x - np.log(np.exp(x).sum())
             a, b = log_probs(values), log_probs(other)
             return float(np.sum(np.exp(a) * (a - b)))
-        self.assertLess(kl(engine.logits, replayed), kl(engine.logits, reforwarded) + 0.02)
-        self.assertLess(kl(reforwarded, replayed), 0.06)
+        self.assertLess(kl(engine.logits, replayed), kl(engine.logits, reforwarded) + 0.01)
+        self.assertLess(kl(reforwarded, replayed), 0.01)
+
+    def test_prefill_automatic_chunk(self):
+        # The engine picks its own chunk (0), and its buffers must hold a prompt that long.
+        engine, tok = self.open_engine(4096, 0)
+        self.assertGreater(engine.chunk, 256)
+        text = Path(__file__).read_text()
+        tokens = tok.encode("<s>" + text, add_special_tokens=False).ids[:1500]
+        engine.prefill(tokens, 0)
+        whole = engine.logits.copy()
+        self.assertTrue(np.isfinite(whole).all())
+        self.assertEqual(engine.check(engine.lib.ink_restore(engine.h, engine.SNAP_ZERO)), 0)
+        for at in range(0, len(tokens), 200):
+            engine.prefill(tokens[at:at + 200], at)
+        self.assertLess(self.divergence(whole, engine.logits), 0.1)
+
+    def test_prefill_key_windows(self):
+        # Past the workspace limit, attention gathers the selected keys and visits them in windows.
+        text = Path(__file__).read_text()
+        for kv8, limits in (("0", (3000, 700)), ("1", (700,))):  # one window for some tiles, then several for all
+            whole = None
+            for limit in (16384, *limits):
+                with self.subTest(limit=limit, kv8=kv8), unittest.mock.patch.dict(
+                        os.environ, ARCANGEL_MISTRAL5_GEMM_LIMIT=str(limit), ARCANGEL_MISTRAL5_KV8=kv8):
+                    engine, tok = self.open_engine(8192, 0)
+                    tokens = tok.encode("<s>" + text, add_special_tokens=False).ids[:5000]
+                    engine.prefill(tokens, 0)
+                    logits = engine.logits.copy()
+                    self.doCleanups()  # one engine at a time fits
+                    self.assertTrue(np.isfinite(logits).all())
+                    if whole is None:
+                        whole = logits
+                        continue
+                    self.assertLess(self.divergence(whole, logits), 0.01)
+                    self.assertEqual(whole.argmax(), logits.argmax())
 
     @unittest.skipUnless(os.environ.get("ARCANGEL_TEST_NANO_LONG"), "requires a long Nano prefill run")
     def test_prefill_chunk_replay(self):

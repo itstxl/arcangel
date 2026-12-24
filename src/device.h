@@ -53,6 +53,26 @@ private:
     std::vector<void *> ev_;
 };
 
+// A small buffer in VRAM that the CPU writes in place (mapped through the PCIe BAR), for tables the GPU reads right after
+// a HostEvents signal: a kernel's own read of pinned RAM waits behind the copy engine's traffic (~20 us). Never read it
+// from the CPU (uncached). Falls back to pinned RAM, where cpu() == gpu(), when it cannot be mapped.
+class HostWindow {
+public:
+    HostWindow(const sycl::queue & q, size_t bytes);
+    ~HostWindow();
+    HostWindow(const HostWindow &) = delete;
+    HostWindow & operator=(const HostWindow &) = delete;
+    template <typename T> T * cpu(size_t offset = 0) const { return reinterpret_cast<T *>(cpu_ + offset); }
+    template <typename T> T * gpu(size_t offset = 0) const { return reinterpret_cast<T *>(gpu_ + offset); }
+    bool mapped() const { return cpu_ != gpu_; }
+    static void flush();  // makes the writes so far visible before the signal that follows
+
+private:
+    sycl::context ctx_;
+    size_t bytes_;
+    char * cpu_ = nullptr, * gpu_ = nullptr;
+};
+
 // An in-order queue on the card's copy engine, or nullopt when there is none to be had. An ordinary queue runs copies
 // within VRAM on the compute engine, where they wait behind kernels held by a HostEvents event.
 std::optional<sycl::queue> make_copy_queue(const sycl::queue & q);

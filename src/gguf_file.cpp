@@ -298,6 +298,12 @@ void GgufFile::release(const uint8_t * p, size_t n) const {
     if (fd_ >= 0) posix_fadvise(fd_, (off_t) a, (off_t) (b - a), POSIX_FADV_DONTNEED);
 }
 
+void GgufFile::will_need(const uint8_t * p, size_t n) const {
+    if (!map_ || n == 0) return;
+    const size_t off = (size_t) (p - (const uint8_t *) map_), a = off / 4096 * 4096;
+    madvise((char *) map_ + a, off + n - a, MADV_WILLNEED);
+}
+
 const GgufValue * GgufFile::find(const std::string & key) const {
     auto it = meta_.find(key);
     return it == meta_.end() ? nullptr : &it->second;

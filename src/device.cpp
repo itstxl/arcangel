@@ -3,8 +3,11 @@
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -113,6 +116,80 @@ sycl::event HostEvents::arm(int i) {
 void HostEvents::signal(int i) {
     static const auto sig = (ze_event_fn) ze_sym("zeEventHostSignal");
     sig(ev_[i]);
+}
+
+namespace {
+struct ink_ze_export_desc {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC = 0x18
+    const void * pNext;
+    uint32_t flags;  // ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF = 2
+};
+struct ink_ze_device_mem_desc {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC = 0x15
+    const void * pNext;
+    uint32_t flags, ordinal;
+};
+struct ink_ze_export_fd {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD = 0x1a
+    const void * pNext;
+    uint32_t flags;
+    int fd;
+};
+struct ink_ze_mem_props {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES = 0x17
+    void * pNext;
+    uint32_t type;
+    uint64_t id, page_size;
+};
+using ze_alloc_device_fn = int (*)(ze_context_handle_t, const ink_ze_device_mem_desc *, size_t, size_t, ze_device_handle_t, void **);
+using ze_mem_props_fn = int (*)(ze_context_handle_t, const void *, ink_ze_mem_props *, ze_device_handle_t *);
+}  // namespace
+
+HostWindow::HostWindow(const sycl::queue & q, size_t bytes) : ctx_(q.get_context()), bytes_((bytes + 65535) / 65536 * 65536) {
+    static const auto alloc = (ze_alloc_device_fn) ze_sym("zeMemAllocDevice");
+    static const auto props = (ze_mem_props_fn) ze_sym("zeMemGetAllocProperties");
+    static const auto release = (ze_free_fn) ze_sym("zeMemFree");
+    const char * off = getenv("ARCANGEL_HOST_WINDOW");
+    if (alloc && props && release && !(off && atoi(off) == 0) && q.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        const ze_context_handle_t zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx_);
+        const ink_ze_export_desc ex{0x18, nullptr, 2};
+        const ink_ze_device_mem_desc desc{0x15, &ex, 0, 0};
+        void * p = nullptr;
+        if (alloc(zc, &desc, bytes_, 65536, sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device()), &p) == 0 && p) {
+            ink_ze_export_fd fd{0x1a, nullptr, 2, -1};
+            ink_ze_mem_props pr{0x17, &fd, 0, 0, 0};
+            if (props(zc, p, &pr, nullptr) == 0 && fd.fd >= 0) {
+                void * m = mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd.fd, 0);
+                close(fd.fd);
+                if (m != MAP_FAILED) {
+                    cpu_ = (char *) m;
+                    gpu_ = (char *) p;
+                    return;
+                }
+            }
+            release(zc, p);
+        }
+    }
+    cpu_ = gpu_ = sycl::malloc_host<char>(bytes_, ctx_);
+    if (!cpu_) throw std::runtime_error("cannot allocate pinned memory");
+}
+
+HostWindow::~HostWindow() {
+    if (!mapped()) {
+        sycl::free(cpu_, ctx_);
+        return;
+    }
+    munmap(cpu_, bytes_);
+    static const auto release = (ze_free_fn) ze_sym("zeMemFree");
+    release(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx_), gpu_);
+}
+
+void HostWindow::flush() {
+#if defined(__x86_64__)
+    __builtin_ia32_sfence();
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
 }
 
 namespace {

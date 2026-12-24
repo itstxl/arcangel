@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -136,5 +137,50 @@ int main() {
         for (int i = 0; i < latent; ++i) { err += std::pow(output[i] - runs * expect[i], 2); norm += std::pow(runs * expect[i], 2); }
         if (!(std::sqrt(err / norm) <= 0.04)) { std::fprintf(stderr, "Q2_K relative error %.5f\n", std::sqrt(err / norm)); return 1; }
     }
+    // Down matrices by columns give what the rows give, on mostly zero hidden vectors, for one and two tokens an expert.
+    for (const uint32_t type : {(uint32_t) q::IQ2_XXS, (uint32_t) q::MXFP4}) {
+        constexpr int small = 768, wide = 4096;
+        const auto shape = q::shape(type);
+        const size_t bytes = (size_t) small * wide / shape.elems * shape.bytes, row = (size_t) small / shape.elems * shape.bytes;
+        std::vector<uint8_t> u(bytes), d(bytes), turned(bytes);
+        for (auto * m : {&u, &d}) for (auto & b : *m) b = (uint8_t) rng();
+        for (size_t i = 0; i < bytes; i += shape.bytes) {
+            const bool dead = (i / row) % 4 != 0;  // three rows of four are zero
+            if (type == q::MXFP4) u[i] = dead ? 1 : 122, d[i] = 118 + rng() % 5;
+            else {
+                const uint16_t a = dead ? 0 : 0x2400, b = 0x1000 + rng() % 0x300;
+                std::memcpy(&u[i], &a, 2), std::memcpy(&d[i], &b, 2);
+            }
+        }
+        const uint32_t columns = mistral5::columns_of(type);
+        if (columns == type || mistral5::rows_of_columns(columns) != type) return 1;
+        mistral5::to_columns(type, d.data(), turned.data(), wide, small);
+        std::vector<float> x(2 * small), y(2 * small), z(2 * small);
+        for (auto & v : x) v = std::normal_distribution<float>()(rng);
+        std::vector<mistral5::CpuExperts::Job> jobs{{u.data(), d.data(), 2, {0, 1}, {.4f, .2f}, type, type},
+                                                    {u.data(), d.data(), 1, {1}, {.3f}, type, type}};
+        cpu.run(jobs.data(), 2, 2, x.data(), y.data(), small, wide);
+        for (auto & j : jobs) j.down = turned.data(), j.down_type = columns;
+        cpu.run(jobs.data(), 2, 2, x.data(), z.data(), small, wide);
+        err = norm = 0;
+        for (size_t i = 0; i < y.size(); ++i) err += std::pow(y[i] - z[i], 2), norm += y[i] * y[i];
+        if (!(norm > 0 && std::sqrt(err / norm) <= 1e-5)) {
+            std::fprintf(stderr, "type %u by columns: relative error %.2e\n", type, std::sqrt(err / norm));
+            return 1;
+        }
+    }
+    // The output head's exact rows.
+    std::vector<uint8_t> q8(3072 / 32 * 34);
+    std::vector<float> h(3072);
+    for (auto & b : q8) b = (uint8_t) rng();
+    for (size_t i = 1; i < q8.size(); i += 34) q8[i] = 0x2c + rng() % 4;
+    for (auto & v : h) v = std::normal_distribution<float>()(rng);
+    double dot = 0, size = 0;
+    for (int b = 0; b < 96; ++b) {
+        float w[32];
+        q::decode32(q::Q8_0, q8.data() + b * 34, 0, w);
+        for (int i = 0; i < 32; ++i) dot += (double) w[i] * h[32 * b + i], size += std::fabs((double) w[i] * h[32 * b + i]);
+    }
+    if (!(std::fabs(mistral5::q8_dot(q8.data(), h.data(), 3072) - dot) <= 1e-6 * size)) return 1;
     std::puts("Mistral CPU experts match scalar decoding");
 }

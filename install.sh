@@ -52,7 +52,7 @@ dflash2=1
 tp=0  # 1: the model split across two cards (tensor parallel, EXPERIMENTAL): Inkling's --setup dual, Qwen4's --dual
 family=inkling  # or qwen4 (--model qwen4, or picked from a menu when no --model is given)
 model_set=0
-nano_mtp=0 nano_mixed=0 nano_head=""
+nano_mtp="" nano_mixed=0 nano_head=""
 NANO_Q2_REPO=ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF
 NANO_Q2_REV=5b23cecc099385045e5a93341377e3996b42a536
 NANO_XXS_REPO=AtomicChat/NemoChonk-Nano-95B-A7B-GGUF
@@ -83,9 +83,9 @@ Options:
   --model mistral5   install Mistral 5 Nano with tiered expert storage (preview)
   --setup nano-xxs|nano-hybrid|nano-q2|nano-q4  Mistral recipes: IQ2_XXS, Seraph single-file hybrid (179 hot, CPU offload), IQ2_M or UD-Q4_K_XL
   --mixed-experts    use 2-bit cold MXFP4 experts with Mistral; ARCANGEL_MISTRAL5_PROFILE keeps the hot experts native
-  --mtp              enable Mistral's MTP head (nano-xxs / nano-q2 / nano-q4); nano-xxs and nano-q4 download the
-                     separate head (3.29 GiB). It pays off on IQ2_XXS only with ARCANGEL_MISTRAL5_SKIP (approximate)
-  --no-mtp           leave MTP off (the default)
+  --mtp              enable Mistral's MTP head, the default for nano-xxs and nano-hybrid. All but nano-q2 (which has
+                     its own) download the separate head (3.29 GiB)
+  --no-mtp           leave MTP off (the default for nano-q2 and nano-q4)
   --models-dir DIR   where to download models (default: $DATA/models)
   --ctx N            context length (default: the card's profile)
   --kv-bits 4|8      K/V cache precision (default: the card's profile)
@@ -230,7 +230,7 @@ nano_files() {
   fi
   [ -f "$model" ] || die "no such file: $model"
   model=$(realpath "$model")
-  if [ "$nano_mtp" = 1 ] && { [ "$setup" = nano-q4 ] || [ "$setup" = nano-xxs ]; }; then
+  if [ "$nano_mtp" = 1 ] && [ "$setup" != nano-q2 ]; then
     dir=$(dirname "$model")
     nano_head=mtp-$NANO_PREFIX-Q8_0.gguf
     nano_fetch "$NANO_Q4_REPO" "$NANO_Q4_REV" "$nano_head" 3530492736 "$dir"
@@ -377,7 +377,6 @@ if [ $family = mistral5 ]; then
       ;;
     nano-q2|q2) setup=nano-q2; quant=IQ2_M; gguf_name=$NANO_PREFIX-IQ2_M.gguf ;;
     nano-hybrid) quant="Seraph Hybrid 179"; gguf_name=$NANO_PREFIX-ArcAngel-Hybrid179.gguf
-      [ "$nano_mtp" != 1 ] || die "use nano-xxs, nano-q4 or nano-q2 for --mtp"
       [[ ${model##*/} != *-00001-of-00002.gguf ]] || die "nano-hybrid requires the single-file Seraph GGUF, not a Q4 shard" ;;
     nano-q4|q4) setup=nano-q4
       quant=UD-Q4_K_XL; gguf_name=$NANO_PREFIX-UD-Q4_K_XL-00001-of-00002.gguf
@@ -385,6 +384,8 @@ if [ $family = mistral5 ]; then
     *) die "with --model mistral5, --setup is nano-xxs, nano-hybrid, nano-q2 or nano-q4" ;;
   esac
   [ -z "$model" ] || gguf_name=${model##*/}
+  # measured to pay off on these two
+  case $setup in nano-xxs|nano-hybrid) nano_mtp=${nano_mtp:-1} ;; *) nano_mtp=${nano_mtp:-0} ;; esac
   ok "$cname, Mistral 5 Nano $setup: $quant, $ctx context, 16-bit K/V cache"
 elif [ $family = qwen4 ]; then
   if [ "$setup" = dual ]; then tp=1; setup=""; fi
@@ -572,7 +573,7 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
   echo "  setup:     $([ "$setup" = dual ] && echo "2x " || true)$cname, $setup: $quant, $((ctx / 1024))k context, $kv-bit K/V cache${offload:+, experts of layers $offload in RAM}$([ "$setup" = dual ] && echo ", split across both cards (EXPERIMENTAL)" || true)"
   fi
   echo "  runs:      $([ "$route" = docker ] && echo "in Docker (compose.yaml, settings in $REPO/.env)" || echo natively)"
-  if [ $family = mistral5 ] && [ "$nano_mtp" = 1 ] && { [ "$setup" = nano-q4 ] || [ "$setup" = nano-xxs ]; }; then
+  if [ $family = mistral5 ] && [ "$nano_mtp" = 1 ] && [ "$setup" != nano-q2 ]; then
     head_file=$(dirname "${have_model:-$models_dir/Mistral-5-Nano/x}")/mtp-$NANO_PREFIX-Q8_0.gguf
     if [ -f "$head_file" ]; then echo "  drafter:   use the MTP head $head_file"
     else echo "  drafter:   download the separate MTP head (3.29 GiB)"; fi
@@ -957,7 +958,7 @@ fi
 # check the formats and the card's memory against the model (reads the header, moves ~64 MiB through the GPU)
 export LD_LIBRARY_PATH=$ONEAPI_ROOT/compiler/latest/lib:$ONEAPI_ROOT/tbb/latest/lib:$ONEAPI_ROOT/umf/latest/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 if [ $family = mistral5 ]; then
-  echo "  Nano allocates the expert cache from available VRAM at startup (RAM cache leaves 6 GiB available)."
+  echo "  Nano allocates the expert cache from available VRAM at startup (RAM cache leaves 4 GiB available)."
 elif [ $family = qwen4 ]; then
   python3 - "$quant" "$ctx" "$kv" <<'PY' || true
 import sys

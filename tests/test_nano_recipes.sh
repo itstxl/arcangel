@@ -24,9 +24,14 @@ grep -Fq "8192 context" <<<"$result"
 grep -Fq "179 hot per layer with CPU offload" <<<"$result"
 grep -Fq "Seraph" <<<"$result"
 if plan b580 n --setup nano-hybrid --model /tmp/model-00001-of-00002.gguf; then exit 1; fi
-if plan b580 n --setup nano-hybrid --mtp; then exit 1; fi
-# MTP is opt-in; with --mtp, nano-xxs downloads the separate head.
-result=$(plan b580 n --setup nano-xxs)
+# MTP is the default where it pays off, with the separate head; --no-mtp and --mtp override it.
+for setup in nano-xxs nano-hybrid; do
+  result=$(plan b580 n --setup $setup)
+  grep -Fq "separate MTP head" <<<"$result"
+  result=$(plan b580 n --setup $setup --no-mtp)
+  if grep -Fq "MTP head" <<<"$result"; then exit 1; fi
+done
+result=$(plan b60 n --setup nano-q4)
 if grep -Fq "MTP head" <<<"$result"; then exit 1; fi
-result=$(plan b580 n --setup nano-xxs --mtp)
+result=$(plan b60 n --setup nano-q4 --mtp)
 grep -Fq "separate MTP head" <<<"$result"

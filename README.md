@@ -171,11 +171,13 @@ layer at Q4 and IQ2_XXS for the rest, with CPU offload on by default.
 
 | | IQ2_XXS (`--setup nano-xxs`) | Seraph (`--setup nano-hybrid`) |
 |---|---|---|
-| Model files | 27.0 GiB | 34.9 GiB (Seraph single-file hybrid) |
-| Prompt reading (1,024 tokens) | **424–447 tok/s** | 121 tok/s |
-| Prompt reading (4,096 tokens) | **526–538 tok/s** | not measured |
-| Fresh-code decode (three prompts) | **43.5 tok/s** | 19.4 tok/s |
-| Decoding, warm cache (earlier test) | **50 tok/s** | |
+| Model files | 27.0 GiB + 3.3 GiB MTP head | 34.9 GiB + 3.3 GiB MTP head |
+| Prompt reading (100 tokens) | 146–154 tok/s | 99–102 tok/s |
+| Prompt reading (2,000 tokens) | 1,225–1,384 tok/s | 857–970 tok/s |
+| Prompt reading (8,192 tokens) | **1,967–2,043 tok/s** | **1,855–2,072 tok/s** |
+| Prompt reading (32,768 tokens) | 1,614 tok/s | 1,485 tok/s |
+| Writing fresh text (four prompts, MTP) | **79 tok/s** | **66 tok/s** |
+| Writing after an 8K prompt | 61 tok/s | 55 tok/s |
 
 **Seraph coding quality:** on EvalPlus HumanEval, Seraph matched Q4 on the extended tests while its single model file
 is 70.2% of Q4's size. These are 164 Python tasks, not a measure of every coding workload.
@@ -188,15 +190,12 @@ is 70.2% of Q4's size. These are 164 Python tasks, not a measure of every coding
 Both used greedy decoding, low reasoning effort, 8,192 context and a 6,144-token output cap; four Seraph responses
 and three Q4 responses reached the cap. One task is 0.61 percentage points, so the base-score difference is small.
 
-The IQ2_XXS prefill measurements used the engine benchmark, 8K context for 1,024 tokens and 96K context with a
-12 GiB expert RAM cache for 4,096 tokens. Fresh-code decode used the chat server at 8K context with copy drafting off
-and approximately 14 GiB of expert RAM; it averaged C, Python and Rust prompts (192 tokens per prompt for IQ2_XXS,
-128 for Seraph). On a separate copy-heavy sampled rewrite, IQ2_XXS reached 110 tok/s with copy drafting and MTP
-enabled; this is not a fresh-code result. Measurements are separate runs on a shared B580.
-
-The earlier hybrid prefill measurement used 8K context capacity and automatic cache sizing. In a separate short-prompt test at the B580
-default 96K capacity, with a fixed 16 GiB expert RAM cache, MXFP4 CPU offload raised hybrid decoding from 12.9 to
-14.0 tok/s. Full-length 96K prompts are untested. Quality checks and profiles: [PERF.md](PERF.md).
+Speeds are measured in the engine with the installer's settings: 96K context capacity, MTP drafting on, automatic cache
+sizes, greedy decoding, on a Ryzen 5 5600X in its power-saver profile. Replies through the API run somewhat slower.
+Prompts are code read from scratch; fresh text averages C, Python, Rust and prose answers of 200 tokens each. The
+longest prompt tested, 90,112 tokens, reads at 1,224 tok/s on IQ2_XXS. Copy drafting makes replies that repeat the prompt
+faster still. The coding scores were measured on v1.3.0, before these speedups. More measurements and quality checks:
+[PERF.md](PERF.md).
 
 | GPU | Memory | Default | Quality | Context | Tested |
 |---|---|---|---|---|---|

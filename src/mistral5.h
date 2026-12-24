@@ -26,6 +26,7 @@ public:
     void greedy(const int32_t * tokens, int count, int pos, int32_t * out, bool check);
     void commit(int keep);
     std::vector<int32_t> draft(int32_t token, int pos, int count);
+    const std::vector<float> & confidence() const;  // the drafter's probability of each token of the last draft
     void save(int id, int pos);
     int restore(int id);
     void drop(int id);

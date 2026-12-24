@@ -250,6 +250,15 @@ int ink_alive(void * hp) {
     if (h->tp && h->tp->broken()) return 0;
     return 1;
 }
+// Mistral 5: the MTP drafter's probability of each token of its last draft; returns how many there are
+int ink_mistral5_confidence(void * hp, float * out, int n) {
+    auto * h = (Handle *) hp;
+    if (!h->mistral5) return 0;
+    const auto & c = h->mistral5->confidence();
+    std::copy_n(c.begin(), std::min((size_t) std::max(n, 0), c.size()), out);
+    return (int) c.size();
+}
+
 // Qwen4: k greedy MTP draft tokens after `token` at `pos` (the token the next check starts with); returns k
 int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) {
     return guarded([&] {

@@ -37,6 +37,7 @@ struct ExpertTask {
 
 struct ExpertStats {
     uint64_t gpu_hits = 0, host_hits = 0, reads = 0, cpu = 0, zero_copy = 0, admitted = 0, skipped = 0, prefetched = 0;
+    uint64_t guessed = 0, early = 0;  // experts copied to the GPU ahead of their layer, and those it used
     // Streamed prompt visits: their wall time, the time in them without a queued kernel / upload / read, and bytes moved.
     double stream_ms = 0, gpu_idle_ms = 0, copy_idle_ms = 0, read_idle_ms = 0;
     uint64_t read_bytes = 0, upload_bytes = 0;
@@ -89,6 +90,7 @@ public:
     ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, std::span<const uint64_t> profile, int hot_count,
                 ExpertTensor cold_up, ExpertTensor cold_down, int routes, class ExpertStore & store);
     bool stored() const;
+    uint32_t stored_down(uint32_t type) const;  // the format down matrices of a GGUF type are kept in
     ExpertCache(sycl::queue & queue, ExpertTensor up, ExpertTensor down, size_t device_bytes, size_t host_bytes,
                 std::span<const uint64_t> profile, int hot_count, bool mixed, ExpertTensor cold_up = {},
                 ExpertTensor cold_down = {}, size_t native_host_bytes = SIZE_MAX, int routes = 1);
@@ -121,7 +123,11 @@ public:
         std::optional<sycl::event> uploaded;  // `gpu` weights that are still on their way
     };
     // Start reading experts a later visit probably routes to.
-    void expect(ExpertReaders & readers, std::span<const int> experts);
+    void expect(ExpertReaders & readers, std::span<const int> experts, int tokens);
+    // Start reading those on the SSD, as long as fewer than `most` reads are on their way.
+    void fetch(ExpertReaders & readers, std::span<const int> experts, int most);
+    // Copy these RAM experts of one of the first layers to VRAM for its next visit; returns how many are on their way.
+    int foresee(ExpertReaders & readers, std::span<const int> experts, int most);
     Visit begin(ExpertReaders & readers, std::span<const ExpertTask> tasks, ExpertStats & stats);
     void end(ExpertReaders & readers, std::span<const ExpertTask> tasks, int tokens, ExpertStats & stats);
     void prefetch(std::span<const int32_t> experts);
@@ -148,7 +154,7 @@ private:
 // Experts are scored by their routes, halved every few hundred tokens; the lowest score a byte leaves first.
 class ExpertStore {
 public:
-    ExpertStore(sycl::queue & queue, size_t unit_bytes, size_t device_bytes, size_t host_bytes);
+    ExpertStore(sycl::queue & queue, size_t unit, size_t device_bytes, size_t host_bytes, int foreseen = 0);
     ~ExpertStore();
     // After every layer was added: place experts by their profiles, most routed in VRAM. Returns the bytes in RAM.
     size_t preload(ExpertReaders & readers);

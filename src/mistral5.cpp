@@ -6,6 +6,7 @@
 #include "mistral5_budget.h"
 #include "mistral5_cpu.h"
 #include "mistral5_experts.h"
+#include "mistral5_dense.h"
 #include "mistral5_kernels.h"
 #include "quant.h"
 #include "quant_tables.h"
@@ -72,6 +73,7 @@ struct Connection {
 };
 
 struct Layer {
+    const uint16_t * router_tiles = nullptr;
     Connection attn, ffn;
     Weight attn_norm, wq, wk, wv, wo;
     Weight gate, alpha, beta, decay, dt, conv, state_norm;
@@ -85,7 +87,7 @@ struct Layer {
     int ordinal = -1;  // among the recurrent trunk layers
     int mlp = 0, expert_hidden = 0, used = 0;
     float * history = nullptr, * state = nullptr;
-    float * saved_history = nullptr, * saved_state = nullptr;
+    float * histories = nullptr, * states = nullptr;  // the ring they move through (state_slots)
     sycl::half * keys = nullptr, * values = nullptr, * index_keys = nullptr;
     int8_t * keys8 = nullptr, * values8 = nullptr, * index_keys8 = nullptr;
     float * key_scales = nullptr, * value_scales = nullptr, * index_scales = nullptr;
@@ -93,19 +95,32 @@ struct Layer {
     std::vector<int32_t> predicted;  // ARCANGEL_MISTRAL5_PREDICT: routes guessed from an earlier residual
 };
 
+// The engine's weights and buffers. The driver backs every allocation with whole 2 MiB pages, which costs hundreds of
+// small ones a tenth of the card: they share blocks instead.
 struct Allocations {
+    static constexpr size_t page = size_t{2} << 20, block = 16 * page, grain = 4096;
+    struct Block { uint8_t * at; size_t left; };
     sycl::queue & queue;
     std::vector<void *> allocs;
+    std::vector<Block> blocks;
     explicit Allocations(sycl::queue & q) : queue(q) {}
     ~Allocations() {
         queue.wait();
         for (auto p : allocs) sycl::free(p, queue);
     }
     template <typename T> T * device(size_t count) {
-        auto p = sycl::malloc_device<T>(count, queue);
-        if (!p) throw std::runtime_error("mistral5: not enough GPU memory");
-        allocs.push_back(p);
-        return p;
+        const size_t bytes = (std::max(count * sizeof(T), size_t{1}) + grain - 1) / grain * grain;
+        auto b = std::find_if(blocks.begin(), blocks.end(), [&](const Block & x) { return x.left >= bytes; });
+        if (b == blocks.end()) {
+            const size_t size = bytes > block / 2 ? (bytes + page - 1) / page * page : block;
+            auto * p = sycl::aligned_alloc_device<uint8_t>(page, size, queue);
+            if (!p) throw std::runtime_error("mistral5: not enough GPU memory");
+            allocs.push_back(p);
+            b = blocks.insert(blocks.end(), {p, size});
+        }
+        auto * p = b->at;
+        b->at += bytes, b->left -= bytes;
+        return reinterpret_cast<T *>(p);
     }
     // Pinned host memory the GPU reads directly (zero-copy), e.g. the embedding table.
     template <typename T> T * host(size_t count) {
@@ -301,6 +316,11 @@ void open_shards(std::vector<std::unique_ptr<GgufFile>> & files, const std::stri
 }
 
 void mul(sycl::queue & q, const Weight & w, const float * x, float * y, int count) {
+    if (w.type == linear4_type) {
+        const DenseSegment seg{w.data, w.aux, w.rows, y};
+        linear4_multi(q, &seg, 1, w.cols, x, count);
+        return;
+    }
     if (w.type == iq4r_type && dense_fused(w.cols, count)) {
         const DenseSegment seg{w.data, w.aux, w.rows, y};
         return dense_multi(q, w.type, &seg, 1, w.cols, x, count);
@@ -312,6 +332,23 @@ void mul(sycl::queue & q, const Weight & w, const float * x, float * y, int coun
 
 // Matrices over one input: a single launch (one int8 rounding of x) when every one is Q8_0R, else one by one.
 void mul_many(sycl::queue & q, std::initializer_list<std::pair<const Weight *, float *>> list, const float * x, int count) {
+    {
+        DenseSegment fours[8];
+        Q8RSegment eights[8];
+        int n4 = 0, n8 = 0, cols = list.begin()->first->cols;
+        bool all = list.size() <= 8;
+        for (const auto & [w, y] : list) {
+            if (w->cols != cols) all = false;
+            else if (w->type == linear4_type) fours[n4 < 7 ? n4++ : 7] = {w->data, w->aux, w->rows, y};
+            else if (w->type == q::Q8_0R && w->aux) eights[n8 < 7 ? n8++ : 7] = {w->data, w->aux, w->rows, y};
+            else all = false;
+        }
+        if (all && n4) {
+            linear4_multi(q, fours, n4, cols, x, count);
+            if (n8) q8r_multi(q, eights, n8, cols, x, count);
+            return;
+        }
+    }
     {
         const Weight & w0 = *list.begin()->first;
         bool same = list.size() <= 8 && w0.type == iq4r_type && dense_fused(w0.cols, count);
@@ -398,8 +435,22 @@ struct Engine::Impl {
                                        (unsigned) setting("ARCANGEL_MISTRAL5_RELEASE_HITS", 3, 1 << 20),
                                        setting("ARCANGEL_MISTRAL5_CPU_MXFP4", 1, 1) != 0}};
     std::unique_ptr<ExpertStore> store;  // one expert cache for all trunk layers, instead of one each
+    std::unique_ptr<ExpertStore> store3;  // the MTP block's
+    std::unique_ptr<ExpertStore> store2;  // but the first ones, when their experts are larger: a unit of their own size
+    bool larger(const Layer & l) const { return store2 && (l.cold_up.tensor ? l.cold_down : l.expert_down).tensor->type != common_down; }
+    uint32_t common_down = 0;
     std::vector<Layer> layers;  // Drain the queue before freeing the readers' staging buffer.
     Weight embedding, output, draft_output, head_read, head_norm;
+    // A Q8_0 output head stays in the file, like the embedding. The GPU multiplies a 4-bit copy, and the host scores the
+    // best tokens again with their exact rows (rescore).
+    Weight exact_output;
+    static constexpr int short_cap = 512, short_keep = 64;
+    Pinned<int32_t> short_count, short_id;
+    Pinned<float> short_value, short_hidden;
+    void shortlist(const float * hidden, int count, float margin);  // of output_device's rows
+    int rescore(int row, float * logits);  // the best token; its and the other candidates' logits, unless null
+    int picks_at = 0, picks_left = 0;      // shortlisted, to be settled once the queue has drained
+    void settle_picks();
     int part = 0;  // rows the mixers, routers and FFNs process at once; a longer chunk runs in several parts
     int context, batch, width, vocab, depth, heads, head_dim, idx_dim, idx_heads, top_k, groups, latent, n_experts, n_used;
     int position = 0;
@@ -443,6 +494,10 @@ struct Engine::Impl {
     int gemm_limit = 0;
 #ifdef INK_MKL
     float * dense_keys = nullptr, * dense_values = nullptr, * dense_index = nullptr;
+    float * window_mass = nullptr;   // the largest score and the sum of weights so far, per query and head
+    int32_t * used_keys = nullptr;   // the positions any query of a tile selected, in order
+    int32_t * used_at = nullptr;     // and where in that list each position is
+    int32_t * used_count = nullptr;
 #endif
     Pinned<int32_t> input_rows, output_rows;
     std::vector<std::vector<uint64_t>> route_counts;
@@ -453,7 +508,7 @@ struct Engine::Impl {
     // Q8_0 unless ARCANGEL_MISTRAL5_HEAD4=1. Read before any load().
     // ARCANGEL_MISTRAL5_DENSE4=2: IQ4_XS instead, in the repacked layout with DP4A / XMX kernels (fast).
     int dense4 = setting("ARCANGEL_MISTRAL5_DENSE4", 2, 2);
-    bool head4 = setting("ARCANGEL_MISTRAL5_HEAD4", 0, 1);
+    bool head4 = setting("ARCANGEL_MISTRAL5_HEAD4", 1, 1);
     size_t dense_saved = 0;
     // Dense Q8_0 matrices in the Q8_0R layout, multiplied with int8 activations (DP4A).
     bool q8r = setting("ARCANGEL_MISTRAL5_Q8R", 1, 1);
@@ -503,7 +558,8 @@ struct Engine::Impl {
     ExpertStats stats;
     // ARCANGEL_MISTRAL5_HOSTPROF=1: per decoded token, wall time vs the host's time blocked on the GPU.
     struct HostProf {
-        bool on = setting("ARCANGEL_MISTRAL5_HOSTPROF", 0, 1) != 0;
+        int on = setting("ARCANGEL_MISTRAL5_HOSTPROF", 0, 8);
+        double wait = 0, reads0 = 0, cpu0 = 0, pre0 = 0, adm0 = 0, early0 = 0, guessed0 = 0;
         double blocked = 0, wall = 0, get0 = 0, route = 0, join = 0, cpu = 0;
         int tokens = 0;
     } hprof;
@@ -520,9 +576,13 @@ struct Engine::Impl {
     }
     std::vector<float> host_latent, host_parts;
 
+    // A check leaves the state after each of its tokens in a slot of its own; committing a prefix picks one.
+    static constexpr int state_slots = fast_check + 1;
+    int state_slot = 0;
     bool recording = false;
     float * saved_hidden = nullptr;
     void checkpoint(bool save, int prefix = 0);
+    void select_state(int slot);
 
     struct Snapshot {
         bool device = false;
@@ -555,12 +615,18 @@ struct Engine::Impl {
 
     Impl(sycl::queue &, const std::string &, int, int);
     Weight load(const std::string &, int, int, bool = false, bool = false, bool requant = true);
-    Weight load_host(const std::string &, int, int);
+    Weight mapped(const std::string &, int, int);
     ExpertTensor find(const std::string &, bool) const;
     void read_connection(float *, const Weight &, const Weight &, const float *, int);
     void write_connection(const Connection &, const float *, int);
     void write_read(const Connection &, const Weight &, const Weight &, int count);
-    void embed(int32_t, float *);
+    // The rows of some tokens in pinned memory, for kernels queued right after this. They are copied from the mapped
+    // file: the kernel's file cache holds the table, and can drop it when memory runs short.
+    const uint8_t * embed_rows(const int32_t * tokens, int count);
+    void embed(const int32_t * tokens, int count, float *);
+    Pinned<uint8_t> embed_ring;
+    int embed_half = 0, embed_at = 0;             // the ring's half in use, its next row
+    std::optional<sycl::event> embed_done[2];     // the kernels that read a half
     // A layer's work in submission order. Run at once, or kept as steps the expert streaming interleaves.
     using Steps = std::deque<std::function<void()>>;
     template <class F> static void step(Steps * steps, F && f) {
@@ -581,10 +647,27 @@ struct Engine::Impl {
     std::optional<sycl::event> route_event;
     // Decode on the shared store: the next MoE layer's routes guessed from this layer's residual (3 of 4 right).
     Pinned<float> guess_rank;
+    int guess_max = fast_check;
     bool guessing = setting("ARCANGEL_MISTRAL5_READ_AHEAD", 1, 1);
     int guessed = -1;
     sycl::event guess_event;
-    void guess_routes(int il);
+    void guess_routes(int il, int count);
+    // The first two MoE layers route by the token above all: each token's last routes there, to send its experts ahead.
+    static constexpr int seen_layers = 2;
+    std::array<int, seen_layers> seen_at{-1, -1};
+    std::vector<std::array<std::array<int16_t, 10>, seen_layers>> seen;
+    std::vector<int32_t> visit_tokens;
+    void foresee(std::vector<int32_t> tokens, int most) {
+        if (seen.empty()) return;
+        route_job.push([this, tokens = std::move(tokens), most] {
+            for (int i = 0; i < seen_layers; ++i) {
+                std::vector<int> likely;
+                for (int r = 0; r < 10; ++r)
+                    for (const auto t : tokens) if (seen[t][i][0] >= 0) likely.push_back(seen[t][i][r]);
+                if (!likely.empty()) layers[seen_at[i]].experts->foresee(readers, likely, most * (int) tokens.size());
+            }
+        });
+    }
     Pinned<float> host_rank;
     // With a shared store every call that does not decode streams: its CPU path takes fast_check tokens.
     int stream_from() const { return store ? fast_check + 1 : ExpertReaders::stream_tokens; }
@@ -613,13 +696,17 @@ struct Engine::Impl {
         int guessed;
     };
     std::unique_ptr<HostEvents> events;
-    std::optional<sycl::event> visited;  // the current layer's, until its expert kernels are queued
+    // What a queued layer reads once its events are signalled: expert pointers, mixture weights, the CPU's sum.
+    std::unique_ptr<HostWindow> window;
+    static constexpr size_t window_mix = 4096, window_sum = 8192;
+    // The current layer's, until its expert kernels are queued: its GPU experts may run; the CPU's results are in.
+    std::optional<sycl::event> visited, summed;
     bool runs_ahead(int count) const {
         return events && count <= fast_check && !prof.active && !timeline && !predict && !cpu_tokens;
     }
     Routed route_visit(Layer &, int, size_t, Steps * steps = nullptr, const Ahead * ahead = nullptr);
     void finish_ahead(Layer &, int);
-    void mix_experts(Layer &, int, const Routed &, const float * extra);
+    void mix_experts(Layer &, int, const Routed &, const float * extra, const float * weights = nullptr);
     void finish_experts(Layer &, int, const Routed &);
     struct RouteJob {
         std::mutex mutex;
@@ -728,11 +815,14 @@ struct Engine::Impl {
     double tl[10] = {};
     int tl_tokens = 0;
     void report_timeline();
-    void logit(const float *, std::vector<float> &, size_t);
+    void read_logits(const float * hidden, int count, float * out);
     // MTP drafts: the greedy token over the first ARCANGEL_MISTRAL5_DRAFT_VOCAB ids (default 65536: ~92% of the
     // tokens of code and prose; Tekken ids follow merge rank), argmax on the device.
     int draft_vocab = setting("ARCANGEL_MISTRAL5_DRAFT_VOCAB", 65536, 1 << 20);
     int32_t * draft_pick = nullptr;
+    // A draft the drafter doubts costs a check more than it brings: below 55% for the first token and 75% for the ones
+    // after it (all so far right) it is dropped, and only above 90% does another follow.
+    bool draft_sure_only = setting("ARCANGEL_MISTRAL5_DRAFT_SURE", 1, 1);
     bool greedy = false;
     // A long greedy check keeps each recurrent layer's input on the host. Committing a prefix then reruns only
     // the recurrent mixers over it, rather than the whole model with its experts.
@@ -742,6 +832,8 @@ struct Engine::Impl {
     std::unique_ptr<float, std::function<void(float *)>> replay;
     void replay_prefix(int keep);
     void pick_tokens(const float * hidden, int count, int offset);
+    float * draft_sure = nullptr;    // the drafter's probability of its pick
+    std::vector<float> confidence;   // of each token of the last draft
     int32_t draft_token(const float * hidden);
     void forward_chunk(const int32_t *, int, int, bool, bool);
     void load_profile(const std::string &, std::vector<std::vector<uint64_t>> &);
@@ -785,11 +877,13 @@ Weight Engine::Impl::load(const std::string & name, int cols, int rows, bool flo
     if (dense4 == 2 && requant && !floats && t.type == q::Q8_0 && cols % 256 == 0 && cols <= 16384 && !keep8()) {
         auto * staged = sycl::malloc_device<uint8_t>(t.n_bytes, queue);
         if (!staged) throw std::runtime_error("mistral5: not enough GPU memory to requantize " + name);
-        const size_t nib = (size_t) rows * cols / 2, meta = (size_t) rows * (cols / 256) * 8;
+        const bool linear = linear4_fits(rows, cols);
+        const size_t nib = (size_t) rows * cols / 2, meta = linear ? linear4_scales(rows, cols) : (size_t) rows * (cols / 256) * 8;
         auto * dest = memory.device<uint8_t>(nib + meta);
         try {
             queue.memcpy(staged, t.data, t.n_bytes);
-            requantize_q8_iq4xsr(queue, staged, dest, dest + nib, rows, cols);
+            if (linear) linear4_quantize(queue, staged, dest, dest + nib, rows, cols);
+            else requantize_q8_iq4xsr(queue, staged, dest, dest + nib, rows, cols);
             queue.wait_and_throw();
         } catch (...) {
             sycl::free(staged, queue);
@@ -798,7 +892,7 @@ Weight Engine::Impl::load(const std::string & name, int cols, int rows, bool flo
         sycl::free(staged, queue);
         file->release(t.data, t.n_bytes);
         dense_saved += t.n_bytes - (nib + meta);
-        Weight w{dest, iq4r_type, cols, rows, (size_t) cols / 2};
+        Weight w{dest, linear ? linear4_type : iq4r_type, cols, rows, (size_t) cols / 2};
         w.aux = dest + nib;
         return w;
     }
@@ -851,18 +945,14 @@ Weight Engine::Impl::load(const std::string & name, int cols, int rows, bool flo
     return {dest, t.type, cols, rows, (size_t) cols / shape.elems * shape.bytes};
 }
 
-// A table read one row at a time (the embedding): pinned host memory, read by the GPU over PCIe, so it takes no VRAM.
-Weight Engine::Impl::load_host(const std::string & name, int cols, int rows) {
+// A table read a few rows at a time (the embedding), left in the file.
+Weight Engine::Impl::mapped(const std::string & name, int cols, int rows) {
     [[maybe_unused]] const auto [file, tensor, first_] = find(name, false);
     if (!tensor || tensor->ne[0] != cols || tensor->ne[1] != rows || tensor->ne[2] != 1 || tensor->ne[3] != 1)
         throw std::runtime_error("mistral5: missing or invalid tensor " + name);
-    const auto & t = *tensor;
-    const auto shape = ink::q::shape(t.type);
-    if (!shape.elems) throw std::runtime_error("mistral5: unsupported weight format in " + name);
-    auto * dest = memory.host<uint8_t>(t.n_bytes);
-    std::memcpy(dest, t.data, t.n_bytes);
-    file->release(t.data, t.n_bytes);
-    return {dest, t.type, cols, rows, (size_t) cols / shape.elems * shape.bytes};
+    const auto shape = ink::q::shape(tensor->type);
+    if (!shape.elems || cols % shape.elems) throw std::runtime_error("mistral5: unsupported weight format in " + name);
+    return {const_cast<uint8_t *>(tensor->data), tensor->type, cols, rows, (size_t) cols / shape.elems * shape.bytes};
 }
 
 Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int chunk)
@@ -948,22 +1038,33 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         moe.push_back((int) up->ne[1]);
     }
     layers.resize(depth + use_mtp);
-    embedding = setting("ARCANGEL_MISTRAL5_EMBED_HOST", 1, 1) ? load_host("token_embd.weight", width, vocab)
-                                                              : load("token_embd.weight", width, vocab, false, false, false);
-    output = load("output.weight", width, vocab, false, false, head4);
+    embedding = mapped("token_embd.weight", width, vocab);
+    if (const auto * t = find("output.weight", false).tensor;
+        head4 && t && t->type == q::Q8_0 && linear4_fits(vocab, width) && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c")) {
+        exact_output = mapped("output.weight", width, vocab);
+        output = load("output.weight", width, vocab, false, false, true);
+        short_count.allocate(memory, head_tile);
+        short_id.allocate(memory, (size_t) head_tile * short_cap);
+        short_value.allocate(memory, (size_t) head_tile * short_cap);
+        short_hidden.allocate(memory, (size_t) head_tile * width);
+    } else output = load("output.weight", width, vocab, false, false, false);
+    if (output.type == linear4_type) draft_output = output;  // its first draft_vocab rows
+    else
     // A separate compact head changes draft guesses only. The target keeps its original head.
     if (use_mtp && setting("ARCANGEL_MISTRAL5_DRAFT4", 1, 1) && width % 256 == 0) {
         [[maybe_unused]] const auto [file, tensor, first_] = find("output.weight", false);
         if (tensor && tensor->type == q::Q8_0) {
             const int rows = std::min(vocab, std::max(1, draft_vocab));
             const size_t raw = (size_t) rows * width / 32 * 34;
-            const size_t nib = (size_t) rows * width / 2, meta = (size_t) rows * (width / 256) * 8;
+            const bool linear = linear4_fits(rows, width);
+            const size_t nib = (size_t) rows * width / 2, meta = linear ? linear4_scales(rows, width) : (size_t) rows * (width / 256) * 8;
             auto * staged = sycl::malloc_device<uint8_t>(raw, queue);
             if (!staged) throw std::runtime_error("mistral5: cannot allocate MTP draft head staging");
             auto * dest = memory.device<uint8_t>(nib + meta);
             try {
                 queue.memcpy(staged, tensor->data, raw);
-                requantize_q8_iq4xsr(queue, staged, dest, dest + nib, rows, width);
+                if (linear) linear4_quantize(queue, staged, dest, dest + nib, rows, width);
+                else requantize_q8_iq4xsr(queue, staged, dest, dest + nib, rows, width);
                 queue.wait_and_throw();
             } catch (...) {
                 sycl::free(staged, queue);
@@ -971,7 +1072,7 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
             }
             sycl::free(staged, queue);
             file->release(tensor->data, raw);
-            draft_output = {dest, iq4r_type, width, rows, (size_t) width / 2};
+            draft_output = {dest, linear ? linear4_type : iq4r_type, width, rows, (size_t) width / 2};
             draft_output.aux = dest + nib;
         }
     }
@@ -999,7 +1100,7 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         l.mlp = ffn[il];
         l.expert_hidden = moe[il];
         // Draft guesses route to one expert by default (0: the shared FFN only); the target checks every guess.
-        l.used = draft ? setting("ARCANGEL_MISTRAL5_MTP_EXPERTS", 1, n_used) : n_used;
+        l.used = draft ? setting("ARCANGEL_MISTRAL5_MTP_EXPERTS", 4, n_used) : n_used;
         l.attn_norm = w("attn_norm.weight", width, 1, true);
         if (!draft) l.attn = connection("hc_attn");
         if (l.recurrent) {
@@ -1014,12 +1115,8 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
             l.dt = w("ssm_dt.bias", groups, 1, true);
             l.conv = w("ssm_conv1d.weight", conv_width, channels, true);
             l.state_norm = w("ssm_norm.weight", val, 1, true);
-            l.history = memory.device<float>(history_len);
-            l.state = memory.device<float>(state_len);
-            if (use_mtp) {
-                l.saved_history = memory.device<float>(history_len * fast_check);
-                l.saved_state = memory.device<float>(state_len * fast_check);
-            }
+            l.histories = l.history = memory.device<float>(history_len * state_slots);
+            l.states = l.state = memory.device<float>(state_len * state_slots);
             queue.memset(l.history, 0, history_len * sizeof(float));
             queue.memset(l.state, 0, state_len * sizeof(float));
         } else {
@@ -1070,6 +1167,13 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
             if (find(prefix + "ffn_pre_exp_norm.weight", draft).tensor)
                 l.pre_exp_norm = w("ffn_pre_exp_norm.weight", width, 1, true);
             l.router = w("ffn_gate_inp.weight", width, n_experts);
+            if (const auto * host = find(prefix + "ffn_gate_inp.weight", draft).tensor;
+                host->type == q::F32 && router_fits(reinterpret_cast<const float *>(host->data), n_experts, width)) {
+                auto * packed = memory.device<uint16_t>((size_t) n_experts * width);
+                router_pack(queue, l.router.floats(), packed, n_experts, width);
+                queue.wait_and_throw();
+                l.router_tiles = packed;
+            }
             l.bias = w("exp_probs_b.bias", n_experts, 1, true);
             l.project_in = w("ffn_latent_down.weight", width, latent);
             l.project_out = w("ffn_latent_up.weight", latent, width);
@@ -1184,15 +1288,22 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         dense_index = memory.device<float>((size_t) gemm_limit * idx_dim);
         dense_keys = memory.device<float>(size);
         dense_values = memory.device<float>(size);
+        if (context > gemm_limit) {
+            window_mass = memory.device<float>((size_t) attn_tile * heads * 2);
+            used_keys = memory.device<int32_t>(context);
+            used_at = memory.device<int32_t>(context);
+            used_count = memory.host<int32_t>(1);
+        }
     }
 #endif
     attn_scores = memory.device<float>((size_t) attn_tile * heads * std::max(gemm_limit, std::min(top_k, context)));
     sized(wide, [&](size_t, size_t part) { return part * std::max({max_ff, val, heads * head_dim}); });
     output_device = memory.device<float>((size_t) std::min(batch, head_tile) * vocab);
     draft_pick = memory.host<int32_t>(max_copy);
+    draft_sure = memory.host<float>(1);
     sized(route_logits, [&](size_t, size_t part) { return part * n_experts; });
     predict_logits = memory.device<float>((size_t) n_experts);
-    guess_rank.allocate(memory, n_experts);
+    guess_rank.allocate(memory, (size_t) n_experts * fast_check);
     sized(latent_in, [&](size_t batch, size_t) { return batch * latent; });
     sized(latent_out, [&](size_t, size_t part) { return part * latent; });
     if (cpu_tokens) cpu_experts = 0;
@@ -1254,6 +1365,7 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         queue.memset(next_hidden, 0, (size_t) width * sizeof(float));
     }
     logits.resize(vocab);
+    embed_ring.allocate(memory, 2 * (size_t) std::max(batch, 256) * embedding.stride);
     host_routes.allocate(memory, (size_t) batch * n_experts);
     host_rank.allocate(memory, (size_t) batch * n_experts);
     if (cpu_tokens) {
@@ -1306,7 +1418,8 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     if (mixed && hot && !have_profile)
         throw std::runtime_error("mistral5: preserving hot expert precision requires ARCANGEL_MISTRAL5_PROFILE");
     const size_t free = describe(queue.get_device()).free_bytes;
-    const int auto_vram = free > 1024 * mib ? (int) ((free - 1024 * mib) / mib) : 256;
+    const size_t spare = 640 * mib;  // for the desktop and the driver
+    const int auto_vram = free > spare ? (int) ((free - spare) / mib) : 256;
     const size_t vram = (size_t) setting("ARCANGEL_MISTRAL5_GPU_MB", auto_vram, 131072) * mib;
     // Each layer's expert sizes: all native, or a hybrid's hot experts plus its cold file's.
     std::vector<ExpertSlots> slots(layers.size());
@@ -1319,29 +1432,48 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
             slots[i] = {native, (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / l.cold_up.tensor->ne[2],
                         (size_t) hot};
     }
-    // RAM tier: every expert when it fits, leaving 6 GiB of the memory available now to the rest of the system.
+    // RAM tier: every expert when it fits, leaving 4 GiB of the memory available now to the rest of the system.
     const auto every = expert_ram_all(slots, (size_t) n_experts);
     size_t all_experts = 0;
     for (const auto & b : every) all_experts += b[0] + b[1];
-    const size_t headroom = 6144 * mib, avail = available_memory();
+    const size_t headroom = 4096 * mib, avail = available_memory();
     const size_t auto_ram = std::clamp(std::min(all_experts + 64 * mib, avail > headroom ? avail - headroom : 0),
                                        2048 * mib, std::max(all_experts + 64 * mib, 2048 * mib));
     const size_t ram = (size_t) setting("ARCANGEL_MISTRAL5_RAM_MB", (int) (auto_ram / mib), 524288) * mib;
     if (shared) {
-        // A unit holds the common 2-bit expert and half an MXFP4 one.
-        size_t native = 0, small = SIZE_MAX;
-        for (int i = 0; i < depth; ++i) {
+        // A unit holds a layer's common 2-bit expert and half an MXFP4 one.
+        const auto one = [](const ExpertTensor & u, const ExpertTensor & d) {
+            return (u.tensor->n_bytes / u.tensor->ne[2] + d.tensor->n_bytes / d.tensor->ne[2] + 4095) / 4096 * 4096;
+        };
+        const auto common = [&](const Layer & l) { return l.cold_up.tensor ? one(l.cold_up, l.cold_down) : one(l.expert_up, l.expert_down); };
+        size_t native = 0, small = SIZE_MAX, large = 0;
+        int first = 0, n_moe = 0;
+        for (int i = 0; i < depth; ++i) if (layers[i].expert_hidden) {
             const auto & l = layers[i];
-            if (!l.expert_hidden) continue;
-            const auto one = [](const ExpertTensor & u, const ExpertTensor & d) {
-                return (u.tensor->n_bytes / u.tensor->ne[2] + d.tensor->n_bytes / d.tensor->ne[2] + 4095) / 4096 * 4096;
-            };
             native = std::max(native, one(l.expert_up, l.expert_down));
-            const bool cold = l.cold_up.tensor;
-            small = std::min(small, cold ? one(l.cold_up, l.cold_down) : one(l.expert_up, l.expert_down));
+            if (common(l) < small) small = common(l), common_down = (l.cold_up.tensor ? l.cold_down : l.expert_down).tensor->type;
         }
-        const size_t unit = std::max(small, (native + 1) / 2);
-        store = std::make_unique<ExpertStore>(queue, unit, vram / expert_layers * trunk_moe, ram / expert_layers * trunk_moe);
+        const auto unit_of = [&](size_t s) { return std::max(s, native > s ? (native + 1) / 2 : 0); };
+        const size_t unit = unit_of(small);
+        // The first MoE layers (two in every GGUF so far) may have larger 2-bit experts, which would take two units.
+        for (int i = 0; i < depth; ++i) if (layers[i].expert_hidden) {
+            if (common(layers[i]) > unit && first == n_moe) ++first, large = std::max(large, common(layers[i]));
+            ++n_moe;
+        }
+        size_t dev = vram / expert_layers * trunk_moe, host = ram / expert_layers * trunk_moe;
+        if (first && first <= seen_layers && first < n_moe) {
+            const size_t all = (size_t) first * n_experts * unit_of(large);
+            const size_t d2 = std::min(all, dev / 1000 * 150), h2 = std::min(all, host / 1000 * 100);
+            store2 = std::make_unique<ExpertStore>(queue, unit_of(large), d2, h2, first);
+            dev -= d2, host -= h2;
+        }
+        store = std::make_unique<ExpertStore>(queue, unit, dev, host);
+        if (use_mtp && layers.back().expert_hidden &&
+            CpuExperts::supports(layers.back().expert_up.tensor->type, layers.back().expert_down.tensor->type)) {
+            const auto & l = layers.back();
+            const size_t each = one(l.expert_up, l.expert_down), all = each * n_experts;
+            store3 = std::make_unique<ExpertStore>(queue, (each / 2 + 4095) / 4096 * 4096, std::min(all, vram / expert_layers), std::min(all, ram / 1000 * 90), -1);
+        }
         std::vector<size_t> sizes;
         for (const auto & b : borrowed) sizes.push_back(b.bytes);
         const auto lent = store->reserve(sizes);
@@ -1370,10 +1502,13 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         auto & l = layers[i];
         if (l.expert_hidden && store && (int) i < depth) {
             l.experts = std::make_unique<ExpertCache>(queue, l.expert_up, l.expert_down, profile[i], hot, l.cold_up, l.cold_down,
-                                                     l.used, *store);
+                                                     l.used, larger(l) ? *store2 : *store);
+        } else if (l.expert_hidden && store3) {
+            l.experts = std::make_unique<ExpertCache>(queue, l.expert_up, l.expert_down, profile[i], hot, l.cold_up, l.cold_down, l.used, *store3);
         } else if (l.expert_hidden) {
+            // The MTP block beside a store keeps its own format: its uploads go to a queue that only copies.
             l.experts = std::make_unique<ExpertCache>(queue, l.expert_up, l.expert_down, vram / expert_layers,
-                                                     host_budget[i], profile[i], hot, mixed, l.cold_up, l.cold_down,
+                                                     host_budget[i], profile[i], hot, mixed && !store, l.cold_up, l.cold_down,
                                                      native_host[i], l.used);
             expert_vram += l.experts->device_bytes();
             expert_ram += l.experts->host_bytes();
@@ -1383,8 +1518,8 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     if (!store)
         std::fprintf(stderr, "mistral5: RAM slots for %zu of %zu experts\n", ram_slots, (size_t) expert_layers * n_experts);
     if (store) {
-        expert_vram += store->device_bytes();
-        expert_ram += store->host_bytes();
+        expert_vram += store->device_bytes() + (store2 ? store2->device_bytes() : 0);
+        expert_ram += store->host_bytes() + (store2 ? store2->host_bytes() : 0);
     }
     queue.wait_and_throw();
     bool copy_engine = false;
@@ -1411,8 +1546,17 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
             const auto known = [](const ExpertTensor & t) { return !t.tensor || expert_kernel_supported(t.tensor->type); };
             return !l.expert_hidden || (l.expert_hidden % 32 == 0 && known(l.expert_up) && known(l.expert_down) && known(l.cold_up) && known(l.cold_down));
         })) {
-        events = std::make_unique<HostEvents>(queue, depth);
+        events = std::make_unique<HostEvents>(queue, 2 * depth);
+        static_assert(4 * fast_check * 10 * sizeof(void *) <= window_mix);
+        window = std::make_unique<HostWindow>(queue, window_sum + (size_t) fast_check * latent * sizeof(float));
         if (!events->ok()) events.reset();
+        if (events && n_used == 10 && store2) {
+            int n = 0;
+            for (int i = 0; i < depth && n < seen_layers; ++i) if (layers[i].experts) seen_at[n++] = i;
+            std::array<std::array<int16_t, 10>, seen_layers> none;
+            for (auto & x : none) x.fill(-1);
+            if (n == seen_layers) seen.assign(vocab, none);
+        }
     }
     if (early_route && async_route) route_job.worker = std::thread([this] { route_job.run(); });
     if (preload) {
@@ -1420,18 +1564,20 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
         size_t bytes = 0;
         for (auto & l : layers)
             if (l.experts && !l.experts->stored()) bytes += l.experts->preload(readers);
+        if (store3) bytes += store3->preload(readers);
+        if (store2) bytes += store2->preload(readers);
         if (store) bytes += store->preload(readers);
         std::fprintf(stderr, "mistral5: preloaded %zu MiB of experts into RAM in %.1f s\n", bytes / mib,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
+    files.front()->will_need(embedding.data, (size_t) vocab * embedding.stride);
+    if (exact_output.data) files.front()->will_need(exact_output.data, (size_t) vocab * exact_output.stride);
     std::fprintf(stderr, "mistral5: %d trunk layers, %zu MiB expert VRAM, %zu MiB pinned expert RAM, MTP %s%s",
                  depth, expert_vram / mib, expert_ram / mib, use_mtp ? "on" : "off", hot_file ? ", hybrid GGUF" : !cold_files.empty() ? ", cold experts from a second GGUF" : mixed ? ", 2-bit cold experts" : "");
     const int kv8_layers = std::count_if(layers.begin(), layers.end(), [](const auto & l) { return l.keys8 != nullptr; });
     if (kv8_layers) std::fprintf(stderr, ", 8-bit KV on %d attention layers", kv8_layers);
     if (draft_output.data) std::fprintf(stderr, ", 4-bit MTP output head");
     if (dense4) std::fprintf(stderr, ", 4-bit dense (-%zu MiB)", dense_saved / mib);
-    if (embedding.data && sycl::get_pointer_type(embedding.data, queue.get_context()) == sycl::usm::alloc::host)
-        std::fprintf(stderr, ", embedding in host memory");
     std::fprintf(stderr, "\n");
 }
 
@@ -1494,8 +1640,25 @@ void Engine::Impl::write_read(const Connection & c, const Weight & read, const W
     });
 }
 
-void Engine::Impl::embed(int32_t token, float * out) {
-    q::dequantize(queue, embedding.type, embedding.data + (size_t) token * embedding.stride, out, width);
+const uint8_t * Engine::Impl::embed_rows(const int32_t * tokens, int count) {
+    const int half = (int) (embed_ring.n / embedding.stride / 2);
+    if (count > half) throw std::runtime_error("mistral5: more tokens than a chunk");
+    if (embed_at + count > half) {
+        embed_done[embed_half] = queue.ext_oneapi_submit_barrier();
+        embed_half ^= 1, embed_at = 0;
+        if (embed_done[embed_half]) embed_done[embed_half]->wait_and_throw();
+    }
+    // A prompt's rows that left the file cache come back together instead of one fault at a time.
+    if (count > 8) for (int i = 0; i < count; ++i)
+        files.front()->will_need(embedding.data + (size_t) tokens[i] * embedding.stride, embedding.stride);
+    auto * rows = embed_ring.p + (size_t) (embed_half * half + std::exchange(embed_at, embed_at + count)) * embedding.stride;
+    for (int i = 0; i < count; ++i)
+        std::memcpy(rows + (size_t) i * embedding.stride, embedding.data + (size_t) tokens[i] * embedding.stride, embedding.stride);
+    return rows;
+}
+
+void Engine::Impl::embed(const int32_t * tokens, int count, float * out) {
+    q::dequantize(queue, embedding.type, embed_rows(tokens, count), out, (int64_t) count * width);
 }
 
 void Engine::Impl::project(const Weight & w, const float * src, float * dst, int count, int * prepared_cols) {
@@ -1506,7 +1669,8 @@ void Engine::Impl::project(const Weight & w, const float * src, float * dst, int
         auto * a = inputs, * b = panel;
         const auto * data = w.data, * aux = w.aux;
         const bool iq4 = w.type == iq4r_type;
-        queue.parallel_for(sycl::range<1>((size_t) m * n / 32), [=](sycl::id<1> i) {
+        if (w.type == linear4_type) linear4_unpack(queue, data, aux, b, m, n);
+        else queue.parallel_for(sycl::range<1>((size_t) m * n / 32), [=](sycl::id<1> i) {
             const size_t block = i[0];
             if (iq4) {
                 const auto & values = tables::kvalues_iq4nl;
@@ -1556,9 +1720,14 @@ void Engine::Impl::delta(Layer & l, int count, Steps * steps_out) {
              x, count, steps_out);
 
     auto * history = l.history;
-    auto * saved_history = recording ? l.saved_history : nullptr;
-    auto * saved_state = recording ? l.saved_state : nullptr;
-    const size_t h_stride = history_len, s_stride = state_len;
+    // Where each token's state goes: in place, or on through the ring.
+    const bool record = recording;
+    std::array<float *, fast_check> next_history{}, next_state{};
+    if (record) for (int t = 0; t < count; ++t) {
+        const size_t slot = (state_slot + 1 + t) % state_slots;
+        next_history[t] = l.histories + slot * history_len;
+        next_state[t] = l.states + slot * state_len;
+    }
     const auto * conv = l.conv.floats();
     auto * q = qkv_q, * k = qkv_k, * v = qkv_v;
     step(steps_out, [=, this] {
@@ -1579,12 +1748,12 @@ void Engine::Impl::delta(Layer & l, int count, Steps * steps_out) {
             a = b;
             b = d;
             d = e;
-            if (saved_history && t + 1 < count) {
-                auto * dst = saved_history + (t + 1) * h_stride + c * (conv_width - 1);
+            if (record) {
+                auto * dst = next_history[t] + c * (conv_width - 1);
                 dst[0] = a; dst[1] = b; dst[2] = d;
             }
         }
-        h[0] = a; h[1] = b; h[2] = d;
+        if (!record) { h[0] = a; h[1] = b; h[2] = d; }
     });
 
     queue.parallel_for(sycl::nd_range<1>((size_t) count * key * (steps + 1), key_width), [=](sycl::nd_item<1> it) {
@@ -1627,7 +1796,7 @@ void Engine::Impl::delta(Layer & l, int count, Steps * steps_out) {
                 }
                 float dot = 0;
                 for (int j = 0; j < elements; ++j) {
-                    if (saved_state && t + 1 < count) saved_state[(t + 1) * s_stride + state_idx + j * lanes] = s[j];
+                    if (record) next_state[t][state_idx + j * lanes] = s[j];
                     dot += s[j] * row[h * key_width + i + j * lanes];
                 }
                 const float sum = reduce(dot);
@@ -1636,7 +1805,7 @@ void Engine::Impl::delta(Layer & l, int count, Steps * steps_out) {
                     out[t * val + column] = sum * sycl::rsqrt((float) key_width) * z / (1.0f + sycl::exp(-z));
                 }
             }
-            for (int j = 0; j < elements; ++j) state[state_idx + j * lanes] = s[j];
+            if (!record) for (int j = 0; j < elements; ++j) state[state_idx + j * lanes] = s[j];
         });
     };
     const float epsilon = eps;
@@ -1664,6 +1833,7 @@ void Engine::Impl::delta(Layer & l, int count, Steps * steps_out) {
     });
     });
     step(steps_out, [=, this, &l] { project(l.wo, wide, y, count); });
+    if (record) l.history = next_history[count - 1], l.state = next_state[count - 1];
 }
 
 void Engine::Impl::attention(Layer & l, int count, int pos, bool cache_only) {
@@ -1716,18 +1886,40 @@ void Engine::Impl::attention(Layer & l, int count, int pos, bool cache_only) {
 #ifdef INK_MKL
     using namespace oneapi::mkl;
     const bool gemm = dense_keys && count >= 64 && pos < gemm_limit;
-    if (gemm) {
-        // Expand the already rounded KV cache once for all dense tiles in the chunk.
+    // Expands n keys of the already rounded KV cache to F32: the first ones, or those at the listed positions.
+    const auto expand_kv = [&](const int32_t * list, int n) {
         float * dk = dense_keys, * dv = dense_values;
-        queue.parallel_for(sycl::range<1>((size_t) std::min(pos + count, gemm_limit) * d), [=](sycl::id<1> i) {
-            dk[i] = kv8 ? (float) keys8[i] * ks[i[0] / 32] : (float) keys[i];
-            dv[i] = kv8 ? (float) values8[i] * vs[i[0] / 32] : (float) values[i];
+        queue.parallel_for(sycl::range<1>((size_t) n * d), [=](sycl::id<1> i) {
+            const size_t at = list ? (size_t) list[i[0] / d] * d + i[0] % d : i[0];
+            dk[i] = kv8 ? (float) keys8[at] * ks[at / 32] : (float) keys[at];
+            dv[i] = kv8 ? (float) values8[at] * vs[at / 32] : (float) values[at];
         });
-        if (pos + count > top_k) {
-            auto * di = dense_index;
-            queue.parallel_for(sycl::range<1>((size_t) std::min(pos + count, gemm_limit) * id),
-                               [=](sycl::id<1> i) { di[i] = kv8 ? (float) index_keys8[i] * is[i[0] / 32] : (float) index_keys[i]; });
-        }
+    };
+    const auto expand_index = [&](int first, int n) {
+        float * di = dense_index;
+        const size_t from = (size_t) first * id;
+        queue.parallel_for(sycl::range<1>((size_t) n * id), [=](sycl::id<1> i) {
+            const size_t at = from + i[0];
+            di[i] = kv8 ? (float) index_keys8[at] * is[at / 32] : (float) index_keys[at];
+        });
+    };
+    // Scores expanded keys first .. first + n for a tile's queries. Borrows the attention workspace for the heads.
+    const auto score_index = [&](int t, int nq, int last, int first, int n) {
+        blas::row_major::gemm(queue, transpose::nontrans, transpose::trans, nq * ih, n, id, 1.0f,
+                              iq + (size_t) t * ih * id, id, dense_index, id, 0.0f, scores, n);
+        queue.parallel_for(sycl::range<1>((size_t) nq * n), [=](sycl::id<1> i) {
+            const int row = i[0] / n, p = i[0] % n;
+            float sum = 0;
+            for (int j = 0; j < ih; ++j)
+                sum += sycl::fmax(0.0f, scores[(size_t) (row * ih + j) * n + p]) * iw[(t + row) * ih + j];
+            iscores[(size_t) row * last + first + p] = sum;
+        });
+    };
+    if (gemm) {
+        // Once for all dense tiles in the chunk.
+        const int n = std::min(pos + count, gemm_limit);
+        expand_kv(nullptr, n);
+        if (pos + count > top_k) expand_index(0, n);
     }
 #endif
     for (int t = 0; t < count;) {
@@ -1740,19 +1932,77 @@ void Engine::Impl::attention(Layer & l, int count, int pos, bool cache_only) {
         const bool rectangular = count >= 64 && last <= gemm_limit;
         const int stride = rectangular ? last : std::min(last, top_k);
         const int span = std::min(seen, top_k);
+#ifdef INK_MKL
+        if (sparse && count >= 64 && dense_keys && !rectangular) {
+            for (int first = 0; first < last; first += gemm_limit) {
+                const int n = std::min(gemm_limit, last - first);
+                expand_index(first, n);
+                score_index(t, nq, last, first, n);
+            }
+            select_attention_keys(queue, iscores, nq, last, seen, span, sel);
+            // Neighbouring queries mostly select the same keys, so only the union is gathered and scored.
+            auto * list = used_keys, * at = used_at, * total = used_count;
+            queue.fill(at, 0, last);
+            queue.parallel_for(sycl::range<1>((size_t) nq * span), [=](sycl::id<1> i) { at[sel[i[0]]] = 1; });
+            queue.parallel_for(sycl::nd_range<1>(wg, wg), [=](sycl::nd_item<1> it) {
+                const int lane = it.get_local_id(0), share = (last + wg - 1) / wg;
+                const int from = std::min(lane * share, last), to = std::min(from + share, last);
+                int n = 0;
+                for (int p = from; p < to; ++p) n += at[p];
+                int rank = sycl::exclusive_scan_over_group(it.get_group(), n, sycl::plus<int>());
+                if (lane == wg - 1) *total = rank + n;
+                for (int p = from; p < to; ++p)
+                    if (at[p]) list[rank] = p, at[p] = rank++;
+            }).wait();
+            const int used = *total;
+            queue.fill(iscores, 0.0f, (size_t) nq * used);
+            queue.parallel_for(sycl::range<1>((size_t) nq * span), [=](sycl::id<1> i) {
+                iscores[i[0] / span * used + at[sel[i[0]]]] = 1.0f;
+            });
+            // More keys than the workspace holds are visited in windows. The softmax runs on across them, rescaling
+            // the sum so far whenever a window brings a larger score.
+            auto * mass = window_mass;
+            auto * sums = attn + (size_t) t * h * d;
+            for (int first = 0; first < used; first += gemm_limit) {
+                const int n = std::min(gemm_limit, used - first);
+                expand_kv(list + first, n);
+                blas::row_major::gemm(queue, transpose::nontrans, transpose::trans, nq * h, n, d,
+                                      1.0f / std::sqrt((float) d), query + (size_t) t * h * d, d, dense_keys, d, 0.0f, scores, n);
+                queue.parallel_for(sycl::nd_range<1>((size_t) nq * h * wg, wg), [=](sycl::nd_item<1> it) {
+                    const int head = it.get_group(0), i = it.get_local_id(0);
+                    auto * s = scores + (size_t) head * n;
+                    const auto * chosen = iscores + (size_t) (head / h) * used + first;
+                    float top = -INFINITY;
+                    for (int p = i; p < n; p += wg)
+                        if (chosen[p]) top = sycl::fmax(top, s[p]);
+                    top = sycl::reduce_over_group(it.get_group(), top, sycl::maximum<float>());
+                    const float before = first ? mass[head * 2] : -INFINITY, best = sycl::fmax(before, top);
+                    float sum = 0;
+                    for (int p = i; p < n; p += wg) {
+                        s[p] = chosen[p] ? sycl::exp(s[p] - best) : 0.0f;
+                        sum += s[p];
+                    }
+                    sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+                    const float keep = before == best ? 1.0f : sycl::exp(before - best);
+                    if (first && keep != 1.0f)
+                        for (int c = i; c < d; c += wg) sums[(size_t) head * d + c] *= keep;
+                    sycl::group_barrier(it.get_group());
+                    if (i) return;
+                    mass[head * 2 + 1] = sum + (first ? mass[head * 2 + 1] * keep : 0.0f);
+                    mass[head * 2] = best;
+                });
+                blas::row_major::gemm(queue, transpose::nontrans, transpose::nontrans, nq * h, d, n,
+                                      1.0f, scores, n, dense_values, d, first ? 1.0f : 0.0f, sums, d);
+            }
+            queue.parallel_for(sycl::range<1>((size_t) nq * h * d), [=](sycl::id<1> i) { sums[i] /= mass[i[0] / d * 2 + 1]; });
+            t += nq;
+            continue;
+        }
+#endif
         if (sparse) {
 #ifdef INK_MKL
             if (rectangular) {
-                // Reuse the attention workspace for all indexer heads, then the selected-key mask.
-                blas::row_major::gemm(queue, transpose::nontrans, transpose::trans, nq * ih, last, id, 1.0f,
-                                      iq + (size_t) t * ih * id, id, dense_index, id, 0.0f, scores, last);
-                queue.parallel_for(sycl::range<1>((size_t) nq * last), [=](sycl::id<1> i) {
-                    const int row = i[0] / last, p = i[0] % last;
-                    float sum = 0;
-                    for (int j = 0; j < ih; ++j)
-                        sum += sycl::fmax(0.0f, scores[(row * ih + j) * last + p]) * iw[(t + row) * ih + j];
-                    iscores[i] = sum;
-                });
+                score_index(t, nq, last, 0, last);
             } else
 #endif
             queue.parallel_for(sycl::nd_range<1>((size_t) nq * last * id, id), [=](sycl::nd_item<1> it) {
@@ -1995,6 +2245,9 @@ Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il, 
             std::partial_sort(host_indices.begin(), host_indices.begin() + used, host_indices.begin() + n,
                               [=](int a, int b) { return row[a] == row[b] ? a < b : row[a] > row[b]; });
         }
+        if (!seen.empty() && t < (int) visit_tokens.size())
+            for (int i = 0; i < seen_layers; ++i)
+                if ((int) il == seen_at[i]) for (int r = 0; r < 10; ++r) seen[visit_tokens[t]][i][r] = (int16_t) host_indices[r];
         float sum = 0;
         for (int i = 0; i < used; ++i) {
             const int e = host_indices[i];
@@ -2087,14 +2340,20 @@ Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il, 
     if (stored) {
         auto visit = l.experts->begin(readers, work, stats);
         const int next = ahead ? ahead->guessed : guessed;
-        if (count == 1 && next > (int) il) {
+        if (next > (int) il) {
             // Ready a few microseconds after the routes.
             sycl::event(ahead ? *ahead->guess : guess_event).wait();
-            std::array<int, 512> order;
-            std::iota(order.begin(), order.end(), 0);
-            const auto * rank = guess_rank.data();
-            std::partial_sort(order.begin(), order.begin() + n_used, order.end(), [&](int a, int b) { return rank[a] > rank[b]; });
-            layers[next].experts->expect(readers, std::span(order).first(n_used));
+            std::array<std::array<int, 512>, fast_check> orders;
+            std::vector<int> likely;  // every token's best first
+            for (int t = 0; t < count; ++t) {
+                auto & order = orders[t];
+                std::iota(order.begin(), order.end(), 0);
+                const auto * rank = guess_rank.data() + (size_t) t * n_experts;
+                std::partial_sort(order.begin(), order.begin() + n_used, order.end(), [&](int a, int b) { return rank[a] > rank[b]; });
+            }
+            for (int i = 0; i < n_used; ++i)
+                for (int t = 0; t < count; ++t) likely.push_back(orders[t][i]);
+            layers[next].experts->expect(readers, likely, count);
         }
         std::fill_n(rank_weights.begin(), count * used, ExpertWeights{});
         for (const auto & [i, w] : visit.gpu)
@@ -2112,23 +2371,54 @@ Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il, 
             }
             jobs.push_back(job);
         };
+        // The GPU starts on its experts as soon as their copies have landed, whatever the CPU still has to do.
+        bool told = !ahead;
+        const std::function<void()> tell = [&] {
+            if (told || (visit.uploaded && visit.uploaded->get_info<sycl::info::event::command_execution_status>() !=
+                                               sycl::info::event_command_status::complete)) return;
+            told = true;
+            events->signal(ahead->signal);
+        };
         const auto run = [&] {
             if (jobs.empty()) return;
             const auto t0 = std::chrono::steady_clock::now();
-            cpu_pool->run(jobs.data(), (int) jobs.size(), count, cpu_x.data(), cpu_y.data(), m, ff, started);
+            cpu_pool->run(jobs.data(), (int) jobs.size(), count, cpu_x.data(), cpu_y.data(), m, ff, started, tell);
             if (hprof.on) hprof.cpu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             stats.cpu += jobs.size();
             started = true;
             jobs.clear();
         };
         for (const auto & [i, w] : visit.ram) add(i, w);
+        std::vector<CpuExperts::Job> late;
+        {
+            auto now = std::exchange(jobs, {});
+            for (auto & r : visit.reads) add(r.task, r.weights);
+            late = std::exchange(jobs, std::move(now));
+        }
+        if (ahead) {
+            // Pointers by format: the hot (or only) experts' up and down matrices a slot, then the cold ones'.
+            const int slots = count * used;
+            std::array<const uint8_t *, 4 * fast_check * 10> ptrs{};
+            for (int r = 0; r < slots; ++r) {
+                const auto & w = rank_weights[r];
+                if (!w.up) continue;
+                const bool cold = w.up_type != l.expert_up.tensor->type || rows_of_columns(w.down_type) != l.expert_down.tensor->type;
+                ptrs[(cold ? 2 : 0) * slots + r] = w.up;
+                ptrs[(cold ? 3 : 1) * slots + r] = w.down;
+            }
+            std::memcpy(window->cpu<char>(), ptrs.data(), (size_t) 4 * slots * sizeof(ptrs[0]));
+            std::memcpy(window->cpu<char>(window_mix), host_weights.data(), (size_t) slots * sizeof(float));
+            HostWindow::flush();
+            tell();
+        }
         try {
             run();
+            size_t next_late = 0;
             for (auto & r : visit.reads) {
                 const auto t0 = std::chrono::steady_clock::now();
                 r.ready.get();
                 stats.get_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                add(r.task, r.weights);
+                jobs.push_back(late[next_late++]);
                 run();
             }
         } catch (...) {
@@ -2136,19 +2426,14 @@ Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il, 
             throw;
         }
         if (ahead) {
-            // Pointers by format: the hot (or only) experts' up and down matrices a slot, then the cold ones'.
-            const int slots = count * used;
-            std::fill_n(host_ptrs.begin(), 4 * slots, nullptr);
-            for (int r = 0; r < slots; ++r) {
-                const auto & w = rank_weights[r];
-                if (!w.up) continue;
-                const bool cold = w.up_type != l.expert_up.tensor->type || w.down_type != l.expert_down.tensor->type;
-                host_ptrs[(cold ? 2 : 0) * slots + r] = w.up;
-                host_ptrs[(cold ? 3 : 1) * slots + r] = w.down;
+            if (started) std::memcpy(window->cpu<char>(window_sum), cpu_y.data(), (size_t) count * m * sizeof(float));
+            else std::memset(window->cpu<char>(window_sum), 0, (size_t) count * m * sizeof(float));
+            HostWindow::flush();
+            events->signal(depth + ahead->signal);
+            if (!told) {
+                visit.uploaded->wait_and_throw();
+                tell();
             }
-            if (!started) std::fill_n(cpu_y.begin(), (size_t) count * m, 0.0f);
-            if (visit.uploaded) visit.uploaded->wait_and_throw();
-            events->signal(ahead->signal);
         }
         l.experts->end(readers, work, count, stats);
         if (!deferred) queue.memcpy(route_weights, host_weights.data(), (size_t) count * used * sizeof(float));
@@ -2167,7 +2452,7 @@ Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il, 
     auto flush = [&] {
         if (!grouped) return;
         const auto [up, down] = format;
-        const auto us = q::shape(up), ds = q::shape(down);
+        const auto us = q::shape(up), ds = q::shape(rows_of_columns(down));
         gather_rows(queue, group, grouped, latent_in, expert_inputs, group_in, m);
         expert_tiles(queue, up, group, (size_t) m / us.elems * us.bytes, m, ff, group_in, group_hidden, true);
         for (int e = 0; e < group.size; ++e) group.entries[e].base += down_offset;
@@ -2210,7 +2495,7 @@ Engine::Impl::Routed Engine::Impl::route_visit(Layer & l, int count, size_t il, 
             for (int j = 0; j < task.count; ++j) rank_weights[output_rows[task.start + j]] = w;
             return;
         }
-        const auto up_shape = q::shape(w.up_type), down_shape = q::shape(w.down_type);
+        const auto up_shape = q::shape(w.up_type), down_shape = q::shape(rows_of_columns(w.down_type));
         const size_t up_row = (size_t) m / up_shape.elems * up_shape.bytes, down_row = (size_t) ff / down_shape.elems * down_shape.bytes;
         auto * hidden = expert_up;
         if (tiled) {
@@ -2305,10 +2590,10 @@ void Engine::Impl::finish_experts(Layer & l, int count, const Routed & r) {
 }
 
 // The experts' weighted outputs (and `extra`, the CPU's sum) back into the residual's update.
-void Engine::Impl::mix_experts(Layer & l, int count, const Routed & r, const float * extra) {
+void Engine::Impl::mix_experts(Layer & l, int count, const Routed & r, const float * extra, const float * weights) {
     const int used = l.used, m = latent;
     auto * sum = latent_out;
-    const auto * parts = expert_down, * mix = route_weights;
+    const auto * parts = expert_down, * mix = weights ? weights : route_weights;
     if (r.tiled) {
         const auto * out = group_out;
         const auto * row = expert_rows;
@@ -2343,15 +2628,20 @@ void Engine::Impl::finish_ahead(Layer & l, int count) {
     float * ld = count == 1 ? latent_d : chunk_d, * hd = count == 1 ? hidden_d : chunk_hd;
     quantize_blocks(queue, latent_in, count * m, lq, ld, false);
     queue.ext_oneapi_submit_barrier({*std::exchange(visited, std::nullopt)});
-    const auto * host_mix = host_weights.data(), * host_sum = cpu_y.data();
-    const auto * const * from = host_ptrs.data();
-    auto ** ptrs = expert_ptrs;
-    auto * mix = route_weights, * extra = cpu_out;
-    queue.parallel_for(sycl::range<1>((size_t) count * m), [=](sycl::id<1> i) {
-        extra[i] = host_sum[i];
-        if (i[0] < (size_t) 4 * slots) ptrs[i] = from[i];
-        if (i[0] < (size_t) slots) mix[i] = host_mix[i];
-    });
+    const auto * const * ptrs = window->gpu<const uint8_t *>();
+    const auto * mix = window->gpu<float>(window_mix);
+    if (!window->mapped()) {  // pinned RAM: read it once
+        const auto * const * from = ptrs;
+        const auto * host_mix = mix;
+        auto ** to = expert_ptrs;
+        auto * weights = route_weights;
+        queue.parallel_for(sycl::range<1>((size_t) 4 * slots), [=](sycl::id<1> i) {
+            to[i] = from[i];
+            if (i[0] < (size_t) slots) weights[i] = host_mix[i];
+        });
+        ptrs = to;
+        mix = weights;
+    }
     const auto rows = [](const ExpertTensor & t) { const auto sh = q::shape(t.tensor->type); return (size_t) t.tensor->ne[0] / sh.elems * sh.bytes; };
     const std::pair<const ExpertTensor *, const ExpertTensor *> formats[] = {{&l.expert_up, &l.expert_down}, {&l.cold_up, &l.cold_down}};
     for (int f = 0; f < 2; ++f)
@@ -2360,8 +2650,9 @@ void Engine::Impl::finish_ahead(Layer & l, int count) {
     quantize_blocks(queue, expert_up, slots * ff, hq, hd, true);
     for (int f = 0; f < 2; ++f)
         if (const auto * down = formats[f].second; down->tensor)
-            expert_matvec(queue, down->tensor->type, ptrs + (2 * f + 1) * slots, rows(*down), ff, m, slots, hq, hd, ff / 32, expert_down);
-    mix_experts(l, count, {}, extra);
+            expert_matvec(queue, l.experts->stored_down(down->tensor->type), ptrs + (2 * f + 1) * slots, rows(*down), ff, m, slots, hq, hd, ff / 32, expert_down);
+    queue.ext_oneapi_submit_barrier({*std::exchange(summed, std::nullopt)});
+    mix_experts(l, count, {}, window->gpu<float>(window_sum), mix);
 }
 
 void Engine::Impl::report_timeline() {
@@ -2408,27 +2699,31 @@ void Engine::Impl::report_timeline() {
     }
 }
 
-void Engine::Impl::guess_routes(int il) {
+void Engine::Impl::guess_routes(int il, int count) {
     guessed = -1;
     int next = il + 1;
     while (next < depth && !layers[next].experts) ++next;
     if (next >= depth || layers[next].router.type != q::F32) return;
     const auto & l = layers[next];
-    read_connection(temp, l.moe_read, l.pre_exp_norm, residual, 1);
+    read_connection(temp, l.moe_read, l.pre_exp_norm, residual, count);
     const auto * w = reinterpret_cast<const sycl::float4 *>(l.router.floats());
     const auto * input = reinterpret_cast<const sycl::float4 *>(temp);
     const auto * bias = l.bias.floats();
     auto * rank = guess_rank.data();
-    const int cols = width / 4;
+    const int cols = width / 4, n = n_experts;
     const bool logits_bias = logit_bias;
-    guess_event = queue.parallel_for(sycl::nd_range<1>((size_t) n_experts * wg, wg), [=](sycl::nd_item<1> it) {
-        const int e = it.get_group(0), lane = it.get_local_id(0);
-        float dot = 0;
-        for (int c = lane; c < cols; c += wg) dot += sycl::dot(w[e * cols + c], input[c]);
-        const float z = sycl::reduce_over_group(it.get_group(), dot, sycl::plus<float>());
-        if (lane == 0) rank[e] = (logits_bias ? z : 1.0f / (1.0f + sycl::exp(-z))) + bias[e];
-    });
     guessed = next;
+    if (l.router_tiles) {
+        guess_event = router_scores(queue, l.router_tiles, bias, temp, n, width, count, logits_bias, nullptr, rank);
+        return;
+    }
+    guess_event = queue.parallel_for(sycl::nd_range<1>((size_t) count * n * wg, wg), [=](sycl::nd_item<1> it) {
+        const int i = it.get_group(0), lane = it.get_local_id(0), e = i % n, t = i / n;
+        float dot = 0;
+        for (int c = lane; c < cols; c += wg) dot += sycl::dot(w[e * cols + c], input[t * cols + c]);
+        const float z = sycl::reduce_over_group(it.get_group(), dot, sycl::plus<float>());
+        if (lane == 0) rank[i] = (logits_bias ? z : 1.0f / (1.0f + sycl::exp(-z))) + bias[e];
+    });
 }
 
 void Engine::Impl::route_begin(Layer & l, int count, int at) {
@@ -2445,7 +2740,9 @@ void Engine::Impl::route_begin(Layer & l, int count, int at) {
         rank = host_rank.data();
     }
     sycl::event scores;
-    if (small) {
+    if (small && l.router_tiles) {
+        scores = router_scores(queue, l.router_tiles, bias, routed, n, width, count, logits_bias, raw, rank);
+    } else if (small) {
         // The router has only 512 rows. Give each row a full work-group and
         // calculate the selection score before writing the two routing tables.
         const int cols = width / 4;
@@ -2525,7 +2822,7 @@ void Engine::Impl::predict_routes(int il) {
 void Engine::Impl::run_experts(int m, int ff, int tokens, int used) {
     // Slot = token * used + rank (the mixture's order); slots of one format group run in one launch.
     const int slots = tokens * used;
-    const auto rb = [](uint32_t type, int cols) { const auto sh = q::shape(type); return (size_t) cols / sh.elems * sh.bytes; };
+    const auto rb = [](uint32_t type, int cols) { const auto sh = q::shape(rows_of_columns(type)); return (size_t) cols / sh.elems * sh.bytes; };
     // Group the slots by (up, down) format: hot and cold experts of a hybrid differ.
     std::vector<std::pair<uint32_t, uint32_t>> kinds;
     std::vector<int> starts;
@@ -2593,6 +2890,7 @@ int32_t Engine::Impl::draft_token(const float * hidden) {
     mul(queue, head, hidden, output_device, 1);
     const auto * v = output_device;
     auto * pick = draft_pick;
+    auto * sure = draft_sure;
     constexpr int threads = 1024;
     queue.parallel_for(sycl::nd_range<1>(threads, threads), [=](sycl::nd_item<1> it) {
         const int lane = (int) it.get_local_id(0);
@@ -2602,7 +2900,10 @@ int32_t Engine::Impl::draft_token(const float * hidden) {
             if (v[i] > best) best = v[i], at = i;
         const float top = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
         const int first = sycl::reduce_over_group(it.get_group(), best == top ? at : INT32_MAX, sycl::minimum<int>());
-        if (lane == 0) *pick = first;
+        float sum = 0;
+        for (int i = lane; i < rows; i += threads) sum += sycl::exp(v[i] - top);
+        sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        if (lane == 0) *pick = first, *sure = 1.0f / sum;
     });
     blocking([&] { queue.wait_and_throw(); });
     return *pick;
@@ -2614,7 +2915,16 @@ void Engine::Impl::pick_tokens(const float * hidden, int count, int offset) {
     const int rows = vocab;
     for (int at = 0; at < count; at += head_tile) {
         const int n = std::min(head_tile, count - at);
+        if (picks_left) {
+            blocking([&] { queue.wait_and_throw(); });
+            settle_picks();
+        }
         mul(queue, output, hidden + (size_t) at * width, output_device, n);
+        if (exact_output.data) {
+            shortlist(hidden + (size_t) at * width, n, 3.0f);
+            picks_at = offset + at, picks_left = n;
+            continue;
+        }
         const auto * values = output_device;
         auto * picks = draft_pick + offset + at;
         constexpr int threads = 1024;
@@ -2632,14 +2942,76 @@ void Engine::Impl::pick_tokens(const float * hidden, int count, int offset) {
     }
 }
 
-void Engine::Impl::logit(const float * input, std::vector<float> & log, size_t offset) {
-    mul(queue, output, input, output_device, 1);
-    blocking([&] { queue.memcpy(log.data() + offset, output_device, (size_t) vocab * sizeof(float)).wait_and_throw(); });
+// The tokens within a margin of each row's best, for the host.
+void Engine::Impl::shortlist(const float * hidden, int count, float margin) {
+    // By a kernel: a copy behind kernels that wait for the routing thread would hold up the engine it copies with.
+    auto * kept = short_hidden.data();
+    queue.parallel_for(sycl::range<1>((size_t) count * width), [=](sycl::id<1> i) { kept[i] = hidden[i]; });
+    const auto * values = output_device;
+    auto * found = short_count.data(), * ids = short_id.data();
+    auto * scores = short_value.data();
+    const int rows = vocab;
+    constexpr int threads = 1024, cap = short_cap;
+    queue.submit([&](sycl::handler & h) {
+        sycl::local_accessor<int, 1> at(1, h);
+        h.parallel_for(sycl::nd_range<1>((size_t) count * threads, threads), [=](sycl::nd_item<1> it) {
+            const int row = it.get_group(0), lane = it.get_local_id(0);
+            const auto * v = values + (size_t) row * rows;
+            float best = -INFINITY;
+            for (int i = lane; i < rows; i += threads) best = sycl::fmax(best, v[i]);
+            if (!lane) at[0] = 0;
+            sycl::group_barrier(it.get_group());
+            const float floor = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>()) - margin;
+            if (best >= floor)
+                for (int i = lane; i < rows; i += threads) {
+                    if (v[i] < floor) continue;
+                    const int n = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                                   sycl::access::address_space::local_space>(at[0]).fetch_add(1);
+                    if (n < cap) ids[row * cap + n] = i, scores[row * cap + n] = v[i];
+                }
+            sycl::group_barrier(it.get_group());
+            if (!lane) found[row] = at[0];
+        });
+    });
+}
+
+int Engine::Impl::rescore(int row, float * logits) {
+    const int n = std::min(short_count[row], short_cap);
+    if (n <= 0) return 0;  // not a number anywhere
+    const auto * id = short_id.data() + (size_t) row * short_cap;
+    const auto * value = short_value.data() + (size_t) row * short_cap;
+    if (n == 1 && !logits) return id[0];
+    std::array<int, short_cap> order;
+    std::iota(order.begin(), order.begin() + n, 0);
+    const int keep = std::min(n, short_keep);
+    std::partial_sort(order.begin(), order.begin() + keep, order.begin() + n,
+                      [&](int a, int b) { return value[a] != value[b] ? value[a] > value[b] : id[a] < id[b]; });
+    float best = -INFINITY;
+    int pick = id[order[0]];
+    for (int i = 0; i < keep; ++i) {
+        const int token = id[order[i]];
+        const float v = q8_dot(exact_output.data + (size_t) token * exact_output.stride, short_hidden.data() + (size_t) row * width, width);
+        if (v > best || (v == best && token < pick)) best = v, pick = token;
+        if (logits) logits[token] = v;
+    }
+    return pick;
+}
+
+void Engine::Impl::settle_picks() {
+    for (int i = 0; i < picks_left; ++i) draft_pick[picks_at + i] = rescore(i, nullptr);
+    picks_left = 0;
+}
+
+void Engine::Impl::read_logits(const float * hidden, int count, float * out) {
+    mul(queue, output, hidden, output_device, count);
+    if (exact_output.data) shortlist(hidden, count, 10.0f);
+    blocking([&] { queue.memcpy(out, output_device, (size_t) count * vocab * sizeof(float)).wait_and_throw(); });
+    if (exact_output.data) for (int i = 0; i < count; ++i) rescore(i, out + (size_t) i * vocab);
 }
 
 void Engine::Impl::mtp_embed(int32_t token, const float * hidden) {
     auto & l = layers.back();
-    embed(token, mtp_input);
+    embed(&token, 1, mtp_input);
     normalize(queue, mtp_input, mtp_input, l.mtp_enorm.floats(), nullptr, width, 1, eps);
     normalize(queue, hidden, mtp_input + width, l.mtp_hnorm.floats(), nullptr, width, 1, eps);
 }
@@ -2647,15 +3019,12 @@ void Engine::Impl::mtp_embed(int32_t token, const float * hidden) {
 void Engine::Impl::mtp_prepare(const int32_t * tokens, int count, int pos) {
     auto & l = layers.back();
     if (count == 1) {
-        embed(tokens[0], mtp_input);
+        embed(tokens, 1, mtp_input);
         normalize(queue, mtp_input, mtp_input, l.mtp_enorm.floats(), nullptr, width, 1, eps);
         normalize(queue, next_hidden, mtp_input + width, l.mtp_hnorm.floats(), nullptr, width, 1, eps);
     } else {
         // Gather all token embeddings in one launch and normalize both inputs together.
-        // indices is reused only after these kernels have completed on the in-order queue.
-        queue.memcpy(indices, tokens, (size_t) count * sizeof(int32_t));
-        const auto * token_ids = indices;
-        const auto * table = embedding.data;
+        const auto * table = embed_rows(tokens, count);
         const size_t stride = embedding.stride;
         const auto shape = q::shape(embedding.type);
         const uint32_t type = embedding.type;
@@ -2664,7 +3033,7 @@ void Engine::Impl::mtp_prepare(const int32_t * tokens, int count, int pos) {
         if (shape.elems == 1) {
             queue.parallel_for(sycl::range<1>((size_t) count * n), [=](sycl::id<1> i) {
                 const int row = i[0] / n, col = i[0] % n;
-                const auto * p = table + (size_t) token_ids[row] * stride + (size_t) col * shape.bytes;
+                const auto * p = table + (size_t) row * stride + (size_t) col * shape.bytes;
                 input[(size_t) row * 2 * n + col] = type == q::F32 ? sycl::bit_cast<float>(q::rd32(p))
                                                                   : type == q::F16 ? q::f16(p) : q::bf16(p);
             });
@@ -2672,7 +3041,7 @@ void Engine::Impl::mtp_prepare(const int32_t * tokens, int count, int pos) {
             queue.parallel_for(sycl::range<1>((size_t) count * n / 32), [=](sycl::id<1> i) {
                 const int row = i[0] / (n / 32), block32 = i[0] % (n / 32);
                 const int element = block32 * 32;
-                const auto * p = table + (size_t) token_ids[row] * stride + (size_t) (element / shape.elems) * shape.bytes;
+                const auto * p = table + (size_t) row * stride + (size_t) (element / shape.elems) * shape.bytes;
                 q::decode32(type, p, (element % shape.elems) / 32, input + (size_t) row * 2 * n + element);
             });
         }
@@ -2722,27 +3091,20 @@ void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, boo
         queue.wait_and_throw();
         prof.last = std::chrono::steady_clock::now();
     }
+    if (events && !runs_ahead(count)) route_job.drain();
+    if (!seen.empty()) {
+        visit_tokens.assign(tokens, tokens + count);
+        if (runs_ahead(count)) foresee(visit_tokens, 4);
+    }
     if (count >= lend_rows) borrow(count);
     if (streamable(count)) readers.pump();
-    if (count >= 128 && embedding.type == q::Q8_0 && width % 32 == 0) {
-        queue.memcpy(expert_inputs, tokens, (size_t) count * sizeof(int32_t));
-        const auto * ids = expert_inputs;
-        const auto * data = embedding.data;
-        const auto stride = embedding.stride;
-        const int cols = width;
-        auto * dst = x;
-        queue.parallel_for(sycl::range<1>((size_t) count * cols), [=](sycl::id<1> i) {
-            const int col = i[0] % cols;
-            const auto * block = data + (size_t) ids[i[0] / cols] * stride + (col / 32) * 34;
-            dst[i] = q::f16(block) * (int8_t) block[2 + col % 32];
-        });
-    } else for (int t = 0; t < count; ++t) embed(tokens[t], x + (size_t) t * width);
+    embed(tokens, count, x);
     auto * res = residual;
     auto * input = x;
     queue.parallel_for(sycl::range<1>((size_t) count * width), [=](sycl::id<1> i) {
         for (int j = 0; j < streams; ++j) res[i[0] * streams + j] = input[i];
     });
-    const bool guess = store && guessing && count == 1 && !store->complete();
+    const bool guess = store && guessing && count <= guess_max;
     const bool fuse = fuse_conn;
     bool prepared = false;
     for (int il = 0; il < depth; ++il) {
@@ -2763,16 +3125,18 @@ void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, boo
         if (early_route && l.experts && cpu_tokens < 1) {
             route_begin(l, count);
             guessed = -1;
-            if (guess) guess_routes(il);
+            if (guess) guess_routes(il, count);
             if (runs_ahead(count)) {
                 const Ahead ahead{il, *route_event, guessed > il ? std::optional(guess_event) : std::nullopt, guessed};
                 route_event.reset();
                 visited = events->arm(il);
+                summed = events->arm(depth + il);
                 route_job.push([this, &l, il, count, ahead] {
                     try {
                         route_visit(l, count, (size_t) il, nullptr, &ahead);
                     } catch (...) {
                         events->signal(il);  // the GPU goes on, its results are dropped
+                        events->signal(depth + il);
                         throw;
                     }
                 });
@@ -2811,37 +3175,36 @@ void Engine::Impl::forward_chunk(const int32_t * tokens, int count, int pos, boo
                 // Bound device memory while sharing each head read across a tile of rows.
                 for (int at = 0; at < count; at += head_tile) {
                     const int n = std::min(head_tile, count - at);
-                    mul(queue, output, hidden + (size_t) at * width, output_device, n);
-                    blocking([&] {
-                        queue.memcpy(logits.data() + (size_t) (pos + at - position) * vocab, output_device,
-                                     (size_t) n * vocab * sizeof(float)).wait_and_throw();
-                    });
+                    read_logits(hidden + (size_t) at * width, n, logits.data() + (size_t) (pos + at - position) * vocab);
                 }
             } else if (want_logits) {
                 for (int t = all_logits ? 0 : count - 1; t < count; ++t)
-                    logit(hidden + (size_t) t * width, logits, all_logits ? (size_t) (pos + t - position) * vocab : 0);
+                    read_logits(hidden + (size_t) t * width, 1, logits.data() + (all_logits ? (size_t) (pos + t - position) * vocab : 0));
             }
             if (use_mtp) mtp_prepare(tokens, count, pos);
         } else {
             read_connection(x, head_read, head_norm, residual + (size_t) (count - 1) * width * streams, 1);
             if (greedy) pick_tokens(x, 1, 0);
-            else logit(x, logits, 0);
+            else read_logits(x, 1, logits.data());
         }
     }
     blocking([&] { queue.wait_and_throw(); });
+    settle_picks();
     if (events) route_job.check();
     chunk_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hprof_start).count();
     if (timeline && count == 1) report_timeline();
-    if (hprof.on && count == 1) {
+    if (hprof.on == count) {
         hprof.wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hprof_start).count();
         if (++hprof.tokens == 32) {
             const double n = hprof.tokens;
             std::fprintf(stderr, "mistral5 host (ms/token): wall %.2f blocked %.2f (route waits %.2f) expert get %.2f -> host busy %.2f"
-                                 " | routing-thread joins %.2f, cpu experts %.2f\n",
+                                 " | routing-thread joins %.2f, cpu experts %.2f | reads %.1f ahead %.1f cpu %.1f admitted %.1f early %.1f of %.1f\n",
                          hprof.wall / n, hprof.blocked / n, hprof.route / n, (stats.get_ms - hprof.get0) / n,
-                         (hprof.wall - hprof.blocked - (stats.get_ms - hprof.get0)) / n, hprof.join / n, hprof.cpu / n);
+                         (hprof.wall - hprof.blocked - (stats.get_ms - hprof.get0)) / n, hprof.join / n, hprof.cpu / n,
+                         (stats.reads - hprof.reads0) / n, (stats.prefetched - hprof.pre0) / n, (stats.cpu - hprof.cpu0) / n, (stats.admitted - hprof.adm0) / n,
+                         (stats.early - hprof.early0) / n, (stats.guessed - hprof.guessed0) / n);
             hprof = HostProf{};
-            hprof.get0 = stats.get_ms;
+            hprof.get0 = stats.get_ms, hprof.reads0 = stats.reads, hprof.cpu0 = stats.cpu, hprof.pre0 = stats.prefetched, hprof.adm0 = stats.admitted, hprof.early0 = stats.early, hprof.guessed0 = stats.guessed;
         }
     }
     if (prof.active) {
@@ -2928,20 +3291,24 @@ void Engine::Impl::write_profile() {
     std::filesystem::rename(tmp, profile_output);
 }
 
-// Slot zero holds the pre-check state. Delta writes intermediate prefixes while
-// computing the check. KV entries beyond the committed position are overwritten.
+// Before a check: its tokens' states are to go through the ring. After it: the state after `prefix` of them is the
+// current one. KV entries beyond the committed position are overwritten.
 void Engine::Impl::checkpoint(bool save, int prefix) {
-    auto copy = [&](float * live, float * saved, size_t n) {
-        if (save) queue.memcpy(saved, live, n * sizeof(float));
-        else queue.memcpy(live, saved, n * sizeof(float));
-    };
+    recording = save;
+    if (save) {
+        if (use_mtp) queue.memcpy(saved_hidden, next_hidden, width * sizeof(float));
+        return;
+    }
+    select_state((state_slot + prefix) % state_slots);
+}
+
+void Engine::Impl::select_state(int slot) {
+    state_slot = slot;
     for (auto & l : layers) {
         if (!l.recurrent) continue;
-        copy(l.history, l.saved_history + prefix * history_len, history_len);
-        copy(l.state, l.saved_state + prefix * state_len, state_len);
+        l.history = l.histories + (size_t) slot * history_len;
+        l.state = l.states + (size_t) slot * state_len;
     }
-    copy(next_hidden, prefix ? mtp_hidden + (size_t) (prefix - 1) * width : saved_hidden, width);
-    if (!save) queue.wait_and_throw();
 }
 
 Engine::Impl::Snapshot Engine::Impl::capture() {
@@ -2966,6 +3333,7 @@ Engine::Impl::Snapshot Engine::Impl::capture() {
 }
 
 void Engine::Impl::apply(const Snapshot & snap) {
+    select_state(0);
     size_t at = 0;
     for (const auto & l : layers) {
         if (!l.recurrent) continue;
@@ -3004,6 +3372,8 @@ Engine::~Engine() = default;
 
 int Engine::vocab() const { return impl_->vocab; }
 int Engine::chunk() const { return impl_->batch; }
+const std::vector<float> & Engine::confidence() const { return impl_->confidence; }
+
 bool Engine::has_mtp() const { return impl_->use_mtp; }
 int Engine::kv_bits(bool mtp) const {
     const auto & e = *impl_;
@@ -3076,11 +3446,10 @@ const std::vector<float> & Engine::verify(const int32_t * tokens, int count, int
     e.check_bounds(tokens, count, pos);
     std::vector<int32_t> proposed(tokens, tokens + count);
     Impl::Snapshot base;
-    if (e.use_mtp && count <= fast_check && count <= e.batch) {
+    if (count <= fast_check && count <= e.batch) {
         base.device = true;
         base.pos = pos;
         e.checkpoint(true);
-        e.recording = true;
     } else {
         base = e.capture();
         if (count > fast_check && setting("ARCANGEL_MISTRAL5_REPLAY", 1, 1)) {
@@ -3123,9 +3492,11 @@ void Engine::commit(int keep) {
     auto & e = *impl_;
     if (!e.check_base || keep < 0 || (size_t) keep > e.check_tokens.size())
         throw std::runtime_error("mistral5: invalid commit length");
-    if (e.check_base->device && (size_t) keep != e.check_tokens.size()) {
+    if (e.check_base->device) {
         e.checkpoint(false, keep);
         e.position = e.check_base->pos + keep;
+        if (e.use_mtp && (size_t) keep != e.check_tokens.size())
+            e.queue.memcpy(e.next_hidden, keep ? e.mtp_hidden + (size_t) (keep - 1) * e.width : e.saved_hidden, (size_t) e.width * sizeof(float));
     } else if ((size_t) keep != e.check_tokens.size() && keep <= e.replay_count) {
         // The attention caches already hold the prefix. Only the recurrent states need it again.
         e.apply(*e.check_base);
@@ -3165,8 +3536,13 @@ std::vector<int32_t> Engine::draft(int32_t token, int pos, int count) {
     e.check_bounds(&token, 1, pos);
     e.invalidate(pos);
     std::vector<int32_t> result;
+    e.confidence.clear();
     auto & l = e.layers.back();
     const auto * hidden = e.next_hidden;
+    const auto seed = token;
+    float sure = 1;  // that every draft so far is right
+    e.guessed = -1;
+    e.foresee({token}, 2);
     for (int t = 0; t < count && pos + t < e.context; ++t) {
         e.mtp_embed(token, hidden);
         mul(e.queue, l.mtp_proj, e.mtp_input, e.draft_hidden, 1);
@@ -3186,10 +3562,15 @@ std::vector<int32_t> Engine::draft(int32_t token, int pos, int count) {
         normalize(e.queue, e.draft_hidden, e.x, l.ffn_norm.floats(), nullptr, e.width, 1, e.eps);
         if (!l.pre_exp_norm.data) e.queue.memcpy(e.routed, e.x, (size_t) e.width * sizeof(float));
         e.feed_forward(l, 1, e.depth);
+        if (t == 0) e.foresee({seed}, 8);  // behind the draft's own experts
         add(e.queue, e.draft_hidden, e.y, e.width);
         normalize(e.queue, e.draft_hidden, e.draft_hidden, l.mtp_final.floats(), nullptr, e.width, 1, e.eps);
         token = e.draft_token(e.draft_hidden);
+        sure *= *e.draft_sure;
+        if (e.draft_sure_only && sure < (t ? 0.75f : 0.55f)) break;
         result.push_back(token);
+        e.confidence.push_back(*e.draft_sure);
+        if (e.draft_sure_only && sure < 0.9f) break;
         hidden = e.draft_hidden;
     }
     return result;

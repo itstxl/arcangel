@@ -79,6 +79,8 @@ public:
     // model file otherwise fills the cache, and with a high vm.swappiness the kernel then swaps out other memory
     // (including offloaded experts) rather than dropping it.
     void release(const uint8_t * p, size_t n) const;
+    // Start reading a part of the mapped file into the page cache.
+    void will_need(const uint8_t * p, size_t n) const;
 
 private:
     void * map_ = nullptr;
