@@ -7,6 +7,8 @@
 
 namespace ink {
 
+struct W;
+
 // Multiply a packed GGML matrix by contiguous input rows. Indexing permits experts to read only the
 // tokens routed to them and to write directly to their positions in the routed batch.
 void packed_matvec(sycl::queue & q, uint32_t type, const uint8_t * w, size_t stride, int cols, int rows,
@@ -35,18 +37,26 @@ void q8r_multi(sycl::queue & q, const Q8RSegment * segments, int n, int cols, co
 // A dense matrix in IQ4_XS, repacked as qwen4's IQ4_XSR planes: 16 nibble bytes a 32-value block row after row, then
 // 8 bytes (d, scales_h, scales_l[4]) a 256-value superblock row after row. int8 activations; XMX from 8 tokens.
 constexpr uint32_t iq4r_type = 2023;
-// Matrices of one repacked format (Q8_0R: w = int8 rows, a = scales; IQ4_XSR: w = nibbles, a = meta) over the same
+// Matrices of one repacked format (Q8_0R: w = int8 rows, a = scales; IQ4_XSR: w = nibbles, a = meta;
+// NVFP4R: w = nibbles, a = scales) over the same
 // count input rows in one launch that also rounds the activations (no quantize kernel). Segment i writes token t's
 // rows at y + t * rows. dense_fused says whether the shape qualifies (count 1..8, below the XMX threshold).
 struct DenseSegment {
     const uint8_t * w = nullptr, * a = nullptr;
     int rows = 0;
     float * y = nullptr;
+    float alpha = 1.0f;
 };
 bool dense_fused(int cols, int count);
 void dense_multi(sycl::queue & q, uint32_t type, const DenseSegment * segments, int n, int cols, const float * x,
                  int count);
 void iq4r_matvec(sycl::queue & q, const uint8_t * nibbles, const uint8_t * meta, int cols, int rows, const float * x,
                  float * y, int count);
+
+// y[t] = alpha * w . x[t] for `count` contiguous rows, w as load_weight(repack) returns it in BF16, Q8_0R or NVFP4R.
+// Few rows: int8 activations for the packed formats, float for BF16. From 8 rows: XMX / oneMKL with f16 / bf16 ones.
+void dense_matmul(sycl::queue & q, const W & w, const float * x, float * y, int count, float alpha = 1.0f);
+// Frees the scratch dense_matmul keeps for a queue (an engine's destructor).
+void dense_scratch_free(sycl::queue & q);
 
 }

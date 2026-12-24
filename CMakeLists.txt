@@ -141,6 +141,10 @@ if(INK_LLAMA_TESTS)
   set_target_properties(gguf-retype PROPERTIES BUILD_RPATH ${INK_LLAMA_LIBDIR})
 endif()
 
+target_sources(inkcore PRIVATE src/dory2.cpp)
+add_executable(test-dory2 tests/test_dory2.cpp)
+target_link_libraries(test-dory2 PRIVATE inkcore)
+
 target_sources(inkcore PRIVATE src/mistral5.cpp src/mistral5_experts.cpp src/mistral5_cpu.cpp src/mistral5_kernels.cpp)
 # io_uring queues the two matrices of a cold expert together when the kernel permits it.
 # A direct pread path is also available, including in containers that block io_uring.
