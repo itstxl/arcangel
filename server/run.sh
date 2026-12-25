@@ -17,12 +17,20 @@ if [ -f "$oneapi/setvars.sh" ]; then
 fi
 export LD_LIBRARY_PATH=$oneapi/compiler/latest/lib:$oneapi/tbb/latest/lib:$oneapi/umf/latest/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
-model=${ARCANGEL_MODEL:-$INK_MODEL}
-if [ -z "$model" ]; then
-  echo "run.sh: no model: run install.sh, or set ARCANGEL_MODEL=/path/to/Inkling-2-Mini-UD-*.gguf" >&2
-  exit 1
+# router mode: several models, each with its own settings in the preset file (docs/usage.md, Several models)
+# The settings below are then every model's, where its section does not say otherwise.
+if [ -n "$ARCANGEL_MODELS_PRESET$ARCANGEL_MODELS_DIR" ]; then
+  for v in ARCANGEL_MODELS_PRESET ARCANGEL_MODELS_DIR ARCANGEL_MODELS_MAX ARCANGEL_MODELS_MIN_SECONDS ARCANGEL_DEFAULT_MODEL; do [ -n "${!v}" ] && export "$v"; done
+  args=()
+  ARCANGEL_DFLASH2=${ARCANGEL_DFLASH2:-off}  # Inkling's: not for every model unless asked for
+else
+  model=${ARCANGEL_MODEL:-$INK_MODEL}
+  if [ -z "$model" ]; then
+    echo "run.sh: no model: run install.sh, or set ARCANGEL_MODEL=/path/to/Inkling-2-Mini-UD-*.gguf" >&2
+    exit 1
+  fi
+  args=(--model "$model")
 fi
-args=(--model "$model")
 [ -n "$ARCANGEL_ASSETS" ] && args+=(--assets "$ARCANGEL_ASSETS")
 [ -n "$ARCANGEL_CTX" ] && args+=(--n-ctx "$ARCANGEL_CTX")
 [ -n "$ARCANGEL_KV_BITS" ] && args+=(--kv-bits "$ARCANGEL_KV_BITS")

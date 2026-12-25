@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """OpenAI-compatible server for ArcAngel, the engine in libinkling.so (Inkling 2 Mini, Qwen4-35B-A3B).
 
+    inkling_server.py --models-preset MODELS.ini | --models-dir FOLDER    (several models, see router.py)
     inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082] [--reasoning-effort low]
 
 Endpoints: GET /health, GET /stats, GET /metrics (Prometheus), GET /v1/models, POST /v1/chat/completions (streaming
@@ -35,6 +36,8 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import router  # noqa: E402
 
 # The release: stable releases are tagged vX.Y.Z on main; the nightly branch carries the next version with "-dev".
 __version__ = "1.3.0"
@@ -1998,9 +2001,13 @@ def parse_card_args(ap, args):
         os.environ["ARCANGEL_DEVICE"] = str(args.devices[0])
 
 
-def main():
+def parse_args(argv, where=None):
+    """The command line. where: whose arguments they are, for the error message (router mode checks every model's)."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", required=True)
+    if where:
+        ap.prog = f"{ap.prog}: {where}"
+    ap.add_argument("--model", required=True, help="the model's GGUF; without it, --models-dir or --models-preset start router mode")
+    router.add_router_args(ap)
     ap.add_argument("--lib", default=None, help="libinkling.so (default: ../build/libinkling.so)")
     ap.add_argument("--assets", default=None, help="directory with tokenizer.json and chat_template.jinja (default: next to this file)")
     ap.add_argument("--devices", default=os.environ.get("ARCANGEL_DEVICES") or None,
@@ -2044,11 +2051,24 @@ def main():
                     help="folder with the DFlash2 drafter (config.json + model.safetensors of incoai/Inkling-2-Mini-DFlash2); "
                          "combines with --spec-copy (copy matches first); default: ARCANGEL_DFLASH2")
     ap.add_argument("--no-spec-dflash2", action="store_true", help="do not use the DFlash2 drafter (overrides --spec-dflash2)")
-    ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
+    ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K") or 3), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
-    args = ap.parse_args()
-    exit_on_sigterm()
+    args = ap.parse_args(argv)
     parse_card_args(ap, args)
+    return args
+
+
+def main():
+    argv = sys.argv[1:]
+    ropts, rest = router.split_args(argv)
+    if (ropts.models_dir or ropts.models_preset) and not any(
+            a in ("-h", "--help", "--model") or a.startswith("--model=") for a in rest):
+        return router.main(ropts, rest, parse_args, gguf_arch, version_string(),
+                           [sys.executable, "-u", str(Path(__file__).resolve())])
+    args = parse_args(argv)
+    exit_on_sigterm()
+    if os.environ.pop("ARCANGEL_ROUTER_CHILD", None):
+        router.exit_with_router()
     server = Server(args)
     class Quiet(ThreadingHTTPServer):
         def handle_error(self, request, client_address):

@@ -21,6 +21,7 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_PORT` | API port (default 8082) |
 | `ARCANGEL_METRICS_PORT`, `ARCANGEL_METRICS_HOST` | a second listener that serves only Prometheus `/metrics` and `/health` (off by default; see [Monitoring](#monitoring)) |
 | `ARCANGEL_REASONING` | default reasoning effort: `low` (the model's own default, `high`, is slow); requests can pass `reasoning_effort` |
+| `ARCANGEL_MODELS_PRESET`, `ARCANGEL_MODELS_DIR`, `ARCANGEL_DEFAULT_MODEL`, `ARCANGEL_MODELS_MAX`, `ARCANGEL_MODELS_MIN_SECONDS` | several models at one address, instead of `ARCANGEL_MODEL`; see [Several models](#several-models-router-mode) |
 | `ARCANGEL_OFFLOAD` | offload setup: the layers whose experts stay in RAM |
 | `ARCANGEL_SPEC`, `ARCANGEL_SPEC_K` | speculative decoding: `copy` (the default) or the path of a DSpark GGUF; guesses per step (default 3) |
 | `ARCANGEL_OFFLOAD_SPEC` | `0` turns speculative decoding off in the offload setups (on by default) |
@@ -33,6 +34,56 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
 | `ARCANGEL_TP`, `ARCANGEL_TP_DEVS` | **experimental**: `ARCANGEL_TP=2` splits the model across two cards (the two discrete cards with the most memory, or `ARCANGEL_TP_DEVS=0,1`); see [Two cards](usage.md#two-cards-experimental) |
 | `ARCANGEL_DEVICES` | **experimental**, Qwen4: one engine on each listed card (e.g. `1,0`, the main card first), two requests at once, one copy of the experts in RAM; `ARCANGEL_CTX` / `ARCANGEL_KV_BITS` take one value or one a card; see [Two cards, two requests at once](#two-cards-two-requests-at-once-experimental-qwen4) |
+
+## Several models (router mode)
+
+Like `llama-server` without a model: start ArcAngel without `--model` and it offers several models at one address. A
+request picks one with its `"model"` field, and `GET /v1/models` lists them (`status.value`: `unloaded`, `loading`,
+`loaded` or `unloading`). One model is loaded at a time (`ARCANGEL_MODELS_MAX`), and a request for another one switches:
+
+1. The loaded model finishes its running requests and its process ends, which frees the card's memory and the pinned RAM.
+   Its prompt cache goes with it: when it is loaded again, conversations are read from the start.
+2. The new model loads, which takes as long as a start of the server, and the request runs. Clients need a timeout that
+   allows for that.
+
+A model stays loaded for at least 30 seconds (`ARCANGEL_MODELS_MIN_SECONDS`) before it makes room. Once a request for
+another model has waited that long, new requests for the loaded one queue behind it, so two busy clients alternate
+instead of switching at every request.
+
+The models come from a preset file (`ARCANGEL_MODELS_PRESET`, `--models-preset`), a folder (`ARCANGEL_MODELS_DIR`,
+`--models-dir`: every supported GGUF in it, named after its file), or both. The preset file has a section for each model:
+
+```ini
+[*]
+# for every model, also those found in the folder
+reasoning-effort = high
+
+[qwen4-35b-a3b]
+model = /models/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf
+alias = qwen4, default
+n-ctx = 262144
+kv-bits = 8
+
+[inkling-2-mini]
+model = /models/Inkling-2-Mini-UD-Q2_K_XL.gguf
+n-ctx = 65536
+ARCANGEL_SPEC = copy
+```
+
+A key is a command line option without its dashes (`true` for an option that takes no value, `false` to leave it out) or
+an environment variable in capitals (empty: unset for that model). A section wins over `[*]`, which wins over the
+router's own command line and environment (with `server/run.sh`: the settings above). Paths in options are relative to the
+preset file. The options are checked at start, and a changed file needs a restart.
+
+- `ARCANGEL_DEFAULT_MODEL` (`--default-model`) is loaded at start and serves requests that name no model. Without it they
+  go to the loaded one. An unknown name gets a 404 that lists the models.
+- If the model's file cannot be read (a drive that is not mounted), the request gets a 404 and the loaded model stays.
+- If a model fails to load, its request gets a 503; if one crashes, its running requests get a 502 or a cut stream. The
+  next request loads it again.
+- `POST /models/load` and `POST /models/unload` with `{"model": "..."}` do it by hand.
+- `/metrics` has the loaded models' metrics with a `model` label, and `arcangel_router_*`. A model's counters start again
+  at 0 when it is loaded again.
+- With `ARCANGEL_MODELS_MAX` over 1 the models must fit next to each other: give each its own `ARCANGEL_DEVICE`.
 
 ## Monitoring
 
