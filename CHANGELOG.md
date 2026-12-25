@@ -16,6 +16,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Router mode: several models at one address.** Without `--model`, `--models-preset FILE` or `--models-dir FOLDER` offers
+  several models, one loaded at a time, and a request's `"model"` picks one, like `llama-server`'s router mode.
+  [docs/usage.md](docs/usage.md#several-models-router-mode)
 - **`docker stop` ends the server at once.** It took Docker's whole grace period and then killed the server: in a container
   the server is process 1, for which the kernel ignores a SIGTERM without a handler. Also while the model loads.
 - **Qwen4: IsValorum's VAL-APEX MiniPlus V3 tensor formats run** (#51). `token_embd.weight` may be any format the
