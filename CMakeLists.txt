@@ -81,6 +81,15 @@ if(INK_SPV_DOT)
     target_link_options(inkcore PUBLIC "SHELL:-Xspirv-translator=${_t} -spirv-ext=+SPV_KHR_integer_dot_product")
   endforeach()
 endif()
+# Default OFF per Dec 2026 B50/B580 benchmarks: 8-9% slower prompt reading, decode gains within run-to-run noise.
+option(INK_AUTO_LARGE_GRF "Enable IGC auto-large-GRF mode for AOT GPU targets" OFF)
+if(INK_AUTO_LARGE_GRF AND INK_AOT)
+  string(REPLACE "," ";" _ink_grf_targets "${INK_AOT_TARGETS}")
+  list(TRANSFORM _ink_grf_targets PREPEND "intel_gpu_")
+  foreach(_t IN LISTS _ink_grf_targets)
+    target_link_options(inkcore PUBLIC "SHELL:-Xsycl-target-backend=${_t} \"-options -ze-intel-enable-auto-large-GRF-mode\"")
+  endforeach()
+endif()
 # Prompt GEMMs through oneMKL (2.7x faster prompt reading): on when oneMKL's SYCL BLAS is found (install.sh installs it;
 # -DINK_MKL=OFF builds without it). The library's directory goes into the run path, so it loads without setvars.sh.
 file(GLOB _ink_mkl_versions /opt/intel/oneapi/mkl/*/lib)  # without setvars.sh (e.g. the Docker build)

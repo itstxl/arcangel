@@ -28,12 +28,12 @@
 # the table is evicted).
 # Lunar Lake (integrated): none yet. The card's memory is the system's, so the cache would hold the experts twice.
 #
-#id	q2ctx	q2kv	q2status	q4ctx	q4kv	q4status	default
-b570	65536	4	untested	32768	4	untested	q2
-b580	98304	8	tested	98304	4	tested	q2
-b50	393216	8	untested	196608	8	untested	q2
-b60	1048576	8	untested	786432	8	untested	q4
-b70	1048576	8	untested	1048576	8	untested	q4
-140v	-	-	-	-	-	-	q2
-130v	-	-	-	-	-	-	q2
-lnl16	-	-	-	-	-	-	q2
+#id	q2ctx	q2kv	q2status	q4ctx	q4kv	q4status	default	q5ctx	q5kv	q5status
+b570	65536	4	untested	32768	4	untested	q2	32768	4	untested
+b580	98304	8	tested	98304	4	tested	q2	65536	4	untested
+b50	393216	8	untested	196608	8	untested	q2	131072	8	untested
+b60	1048576	8	untested	786432	8	untested	q4	524288	8	untested
+b70	1048576	8	untested	1048576	8	untested	q4	1048576	8	untested
+140v	-	-	-	-	-	-	q2	-	-	-
+130v	-	-	-	-	-	-	q2	-	-	-
+lnl16	-	-	-	-	-	-	q2	-	-	-

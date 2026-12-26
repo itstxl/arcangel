@@ -174,7 +174,7 @@ sycl::queue make_queue(bool profiling) {
     }
     const sycl::device & dev = gpus[pick];
     if (getenv("ARCANGEL_QUEUE_PROFILING")) profiling = true;  // timestamps for engine timeline diagnostics
-    if (profiling) return sycl::queue(dev, {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
+    if (profiling || getenv("Q4_KPROF")) return sycl::queue(dev, {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
     return sycl::queue(dev, sycl::property::queue::in_order{});
 }
 
