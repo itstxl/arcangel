@@ -12,7 +12,7 @@
 #   1. picks the card profile (cards.tsv) and the setup: "vram" (everything on the card: faster, smaller quant
 #      or context), "offload" (part of the experts in system RAM: better quant or more context, slower) or, with
 #      two of the same card, "dual" (EXPERIMENTAL: the model split across both cards); with --model qwen4 the
-#      recipe "q2" or "q4" (cards-qwen4.tsv), on one card or (--dual, EXPERIMENTAL) split across two
+#      recipe "q2", "q4" or "q5" (cards-qwen4.tsv), on one card or (--dual, EXPERIMENTAL) split across two
 #   2. checks the build tools and GPU runtime (on Arch-based systems it can install them with pacman)
 #   3. downloads the model from Hugging Face (unsloth/Inkling-2-Mini-GGUF) and the tokenizer and chat
 #      template (thinkingmachines/Inkling-2-Mini); Qwen4: both files of unsloth/Qwen4-35B-A3B-GGUF
@@ -71,7 +71,7 @@ Options:
   --card ID          card profile (see --list-cards); default: detected
   --setup vram|offload|dual  full-VRAM recipe (default), the offload recipe (needs ~32 GB of system RAM), or
                      the two-card recipe (EXPERIMENTAL: two of the same card, the model split across both)
-                     with --model qwen4: q2 or q4 (UD-Q2_K_XL / UD-Q4_K_XL, see cards-qwen4.tsv)
+                     with --model qwen4: q2, q4 or q5 (UD-Q2_K_XL / UD-Q4_K_XL / UD-Q5_K_XL, see cards-qwen4.tsv)
   --dual             with --model qwen4: split the recipe across two of the same card (EXPERIMENTAL; each card holds
                      half of every layer and caches twice the experts: faster decoding and prompt reading)
   --docker           run the engine in a container (compose.yaml), nothing but Docker installed on the host
@@ -129,8 +129,8 @@ while [ $# -gt 0 ]; do
 done
 
 case ${model##*/} in Qwen4*|qwen4*) family=qwen4 ;; NemoChonk-Nano-*) family=mistral5 ;; esac
-# --setup names one model's recipes: q2 / q4 are Qwen4's, vram / offload / dual Inkling's
-case $setup in nano-xxs|nano-hybrid|nano-q2|nano-q4) family=mistral5; model_set=1 ;; q2|q4) [ $model_set = 1 ] || family=qwen4; model_set=1 ;; vram|offload|dual) model_set=1 ;; esac
+# --setup names one model's recipes: q2 / q4 / q5 are Qwen4's, nano-* Mistral 5 Nano's, vram / offload / dual Inkling's
+case $setup in nano-xxs|nano-hybrid|nano-q2|nano-q4) family=mistral5; model_set=1 ;; q2|q4|q5) [ $model_set = 1 ] || family=qwen4; model_set=1 ;; vram|offload|dual) model_set=1 ;; esac
 
 # ------------------------------------------------------------------------------------------------------
 # helpers
@@ -164,12 +164,16 @@ qwen4_size() {  # FILE: its size on Hugging Face (0 when offline)
 }
 qwen4_files() {  # DIR: both files of the Qwen4 quant in DIR (downloads what is missing; the second file, the n-gram
   # table, is the same for every quant: an existing copy is linked instead of downloaded)
-  local dir=$1 f o sz
+  local dir=$1 f o sz sz2=0
   mkdir -p "$dir"
+  # this quant's shard-2 size (Q5's n-gram table is larger than Q2/Q4's 11520258240 bytes)
+  sz2=$(qwen4_size "$gguf2_name")
+  [ "$sz2" = 0 ] && case $quant in Q2_K_XL|Q4_K_XL) sz2=11520258240 ;; esac
   if [ ! -f "$dir/$gguf2_name" ]; then
     for o in "$dir"/Qwen4-35B-A3B-UD-*-00002-of-00002.gguf "$models_dir"/*/Qwen4-35B-A3B-UD-*-00002-of-00002.gguf \
              "$HOME"/.local/share/llama.cpp/models/*/Qwen4-35B-A3B-UD-*-00002-of-00002.gguf; do
-      [ -f "$o" ] && [ "$(stat -c %s "$o")" = 11520258240 ] || continue
+      [ "$sz2" != 0 ] || continue
+      [ -f "$o" ] && [ "$(stat -c %s "$o")" = "$sz2" ] || continue
       cp --reflink=auto "$o" "$dir/$gguf2_name" 2>/dev/null || ln -f "$o" "$dir/$gguf2_name" 2>/dev/null || continue
       ok "n-gram table: reused $o"
       break
@@ -262,12 +266,12 @@ if [ "${list:-0}" = 1 ] && [ $family = mistral5 ]; then
   exit 0
 fi
 if [ "${list:-0}" = 1 ] && [ $family = qwen4 ]; then
-  printf '%-6s %-22s  %-26s  %s\n' card name "Q2 (--setup q2)" "Q4 (--setup q4)"
-  while IFS=$'\t' read -r id q2c q2k q2s q4c q4k q4s _; do
+  printf '%-6s %-22s  %-26s  %-26s  %s\n' card name "Q2 (--setup q2)" "Q4 (--setup q4)" "Q5 (--setup q5)"
+  while IFS=$'\t' read -r id q2c q2k q2s q4c q4k q4s dft q5c q5k q5s; do
     name=$(field "$id" 9)
     if [ "$q2c" = - ]; then printf '%-6s %-22s  none yet (integrated GPU: its memory is the system'"'"'s)\n' "$id" "$name"; continue; fi
-    printf '%-6s %-22s  UD-Q2_K_XL %5dk %s-bit %-9s  UD-Q4_K_XL %5dk %s-bit %s\n' "$id" "$name" $((q2c / 1024)) "$q2k" "$q2s" \
-      $((q4c / 1024)) "$q4k" "$q4s"
+    printf '%-6s %-22s  UD-Q2_K_XL %5dk %s-bit %-9s  UD-Q4_K_XL %5dk %s-bit %-9s  UD-Q5_K_XL %5dk %s-bit %s\n' "$id" "$name" $((q2c / 1024)) "$q2k" "$q2s" \
+      $((q4c / 1024)) "$q4k" "$q4s" $((q5c / 1024)) "$q5k" "$q5s"
   done < <(q4profiles)
   echo "two of the same card: add --dual (EXPERIMENTAL: either recipe split across both cards, same context)"
   exit 0
@@ -393,6 +397,7 @@ elif [ $family = qwen4 ]; then
     case ${model##*/} in
       *Q2_K_XL*) [ -n "$setup" ] || setup=q2 ;;
       *Q4_K_XL*) [ -n "$setup" ] || setup=q4 ;;
+      *Q5_K_XL*) [ -n "$setup" ] || setup=q5 ;;
     esac
     [[ ${model##*/} == *-00001-of-00002.gguf ]] || die "--model: give the first file of the Qwen4 GGUF (*-00001-of-00002.gguf)"
     [ -f "${model%-00001-of-00002.gguf}-00002-of-00002.gguf" ] || die "--model: the second file (${model##*/} with -00002-of-00002) must be next to it"
@@ -406,10 +411,12 @@ elif [ $family = qwen4 ]; then
         $(( $(q4field "$card" 2) / 1024 )) "$(q4field "$card" 3)" "$(q4field "$card" 4)"
       printf '    2) Q4   UD-Q4_K_XL %5sk context, %s-bit cache   better quality, slower; 20.4 GiB of experts in RAM, 48 GB recommended (%s)\n' \
         $(( $(q4field "$card" 5) / 1024 )) "$(q4field "$card" 6)" "$(q4field "$card" 7)"
+      printf '    3) Q5   UD-Q5_K_XL %5sk context, %s-bit cache   better quality, slower; 25.6 GiB of experts in RAM, 48 GB recommended (%s)\n' \
+        $(( $(q4field "$card" 9) / 1024 )) "$(q4field "$card" 10)" "$(q4field "$card" 11)"
       echo   "            (this machine has ${mem_gib} GB)"
-      def=1; [ "$setup" = q4 ] && def=2
+      def=1; [ "$setup" = q4 ] && def=2; [ "$setup" = q5 ] && def=3
       read -r -p "  Which recipe? [$def] " pick
-      case ${pick:-$def} in 1) setup=q2 ;; 2) setup=q4 ;; *) die "no such choice: $pick" ;; esac
+      case ${pick:-$def} in 1) setup=q2 ;; 2) setup=q4 ;; 3) setup=q5 ;; *) die "no such choice: $pick" ;; esac
     fi
   fi
   if [ $tp = 0 ] && [ $yes = 0 ] && [ $build_only = 0 ] && [ "$card" = "$detected" ] && [ "$ndetected" -ge 2 ]; then
@@ -422,7 +429,8 @@ elif [ $family = qwen4 ]; then
   case $setup in
     q2|vram) setup=q2; quant=Q2_K_XL; ctx=${ctx:-$(q4field "$card" 2)}; kv=${kv:-$(q4field "$card" 3)}; status=$(q4field "$card" 4); need_ram=20 ;;
     q4) quant=Q4_K_XL; ctx=${ctx:-$(q4field "$card" 5)}; kv=${kv:-$(q4field "$card" 6)}; status=$(q4field "$card" 7); need_ram=28 ;;
-    *) die "with --model qwen4, --setup is q2 or q4" ;;
+    q5) quant=Q5_K_XL; ctx=${ctx:-$(q4field "$card" 9)}; kv=${kv:-$(q4field "$card" 10)}; status=$(q4field "$card" 11); need_ram=32 ;;
+    *) die "with --model qwen4, --setup is q2, q4 or q5" ;;
   esac
   [ "$mem_gib" -ge "$need_ram" ] || warn "the $setup recipe keeps its experts in pinned system RAM and wants >= $need_ram GB (this machine has ${mem_gib} GB)"
   offload="" dflash2=0
@@ -582,8 +590,14 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
     if [ "$nano_mtp" = 1 ] && [ "$setup" = nano-q4 ]; then echo "  drafter:   download the separate MTP head (3.29 GiB)"; fi
   elif [ $family = qwen4 ]; then
     sz=$(qwen4_size "$gguf_name")
+    sz2=$(qwen4_size "$gguf2_name")
+    [ "$sz2" = 0 ] && case $quant in Q2_K_XL|Q4_K_XL) sz2=11520258240 ;; esac
     echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) and the shared n-gram table"
-    echo "             (11.5 GB, reused if another Qwen4 quant has it) to $models_dir/Qwen4-35B-A3B"
+    if [ "$sz2" != 0 ]; then
+      echo "             ($(awk -v b="$sz2" 'BEGIN { printf "%.1f", b / 1e9 }') GB, reused if another Qwen4 quant has one of the same size) to $models_dir/Qwen4-35B-A3B"
+    else
+      echo "             (to $models_dir/Qwen4-35B-A3B)"
+    fi
   else
     sz=$(curl -fsSL "https://huggingface.co/api/models/$GGUF_REPO/tree/main" 2>/dev/null |
          python3 -c "import json,sys; print(next((f.get('size',0) for f in json.load(sys.stdin) if f['path']=='$gguf_name'),0))" 2>/dev/null || echo 0)
@@ -955,7 +969,7 @@ elif [ $family = qwen4 ]; then
   python3 - "$quant" "$ctx" "$kv" <<'PY' || true
 import sys
 quant, ctx, bits = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-w, slot = (2.32, 0.0514) if quant == "Q2_K_XL" else (2.64, 0.0799)
+w, slot = {"Q2_K_XL": (2.32, 0.0514), "Q4_K_XL": (2.64, 0.0799), "Q5_K_XL": (3.15, 0.0928)}.get(quant, (2.64, 0.0799))  # unknown quants (a custom --model): Q4's numbers
 kv = ctx * (13.9e3 if bits == 8 else 8.0e3) / 2**30
 print(f"  in VRAM: weights {w:.1f} GiB, {bits}-bit K/V cache {kv:.1f} GiB, buffers and margin ~1 GiB; the rest holds the hot-expert")
 print(f"  cache ({slot * 1024:.0f} MB a slot; the server log's 'hot-expert cache N of 256' line shows how many fit)")
