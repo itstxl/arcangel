@@ -2,6 +2,11 @@
 // with 2-D rotary positions, 2 x 2 merger. Reference: llama.cpp tools/mtmd/models/qwen3vl.cpp.
 #include "vision.h"
 
+#ifdef _WIN32
+#include "compat_win.h"
+#include <malloc.h>
+#endif
+
 #include <immintrin.h>
 
 #include <algorithm>
@@ -80,10 +85,19 @@ constexpr int NR = 16;  // columns a packed panel
 
 // 64-byte aligned floats: threads write neighbouring panels of a row without sharing cache lines
 struct Buf {
+#ifdef _WIN32
+    // MSVC has no std::aligned_alloc; panels stay 64-byte aligned so neighbouring threads
+    // never share a cache line. _aligned_free must pair with the allocator.
+    explicit Buf(size_t n) : p((float *) _aligned_malloc((n * sizeof(float) + 63) / 64 * 64, 64)) {
+        if (!p) throw std::bad_alloc();
+    }
+    ~Buf() { _aligned_free(p); }
+#else
     explicit Buf(size_t n) : p((float *) std::aligned_alloc(64, (n * sizeof(float) + 63) / 64 * 64)) {
         if (!p) throw std::bad_alloc();
     }
     ~Buf() { std::free(p); }
+#endif
     Buf(const Buf &) = delete;
     Buf & operator=(const Buf &) = delete;
     float * p;
