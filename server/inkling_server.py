@@ -228,6 +228,11 @@ class Engine:
             return False
 
     def prefill(self, toks, pos0):
+        if len(toks) >= 8192:
+            # ink_prefill is atomic from here (the engine chunks internally at --chunk), so long reads get a
+            # start announcement; the request line carries the finished rate. The old variant's in-place
+            # per-chunk \r progress died with its Python-side chunk loop in the nightly rewrite.
+            print(f"prefill: {len(toks)} tokens from pos {pos0} (engine-chunked)...", flush=True)
         arr = (ctypes.c_int32 * len(toks))(*toks)
         self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
 
@@ -1733,10 +1738,14 @@ class Server:
         if spec_steps:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         card = f"device {self.eng.device}: " if self.pool is not None else ""
-        pre_rate = processed / max(t1 - t0, 1e-9)
-        print(f"request: {card}prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s = {pre_rate:.0f} tok/s prefill), "
-              f"generated {n_gen} "
-              f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
+        stashed = len(toks) - processed
+        pre = f"prefill {processed} new in {t1 - t0:.2f} s ({processed / max(t1 - t0, 1e-9):.0f} tok/s"
+        pre += f"; {stashed} from stash)" if stashed else ")"
+        gen = f"gen {n_gen} in {timing['gen_s']:.2f} s ({timing['gen_tok_s']} tok/s"
+        if spec_steps:
+            gen += f"; spec {spec_accepted}/{spec_drafted} = {100 * spec_accepted // max(spec_drafted, 1)}%"
+        gen += ")"
+        print(f"request: {card}prompt {len(toks)} | {pre} | {gen} | finish {finish} | total {t2 - t0:.2f} s", flush=True)
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
             st["requests"] += 1
