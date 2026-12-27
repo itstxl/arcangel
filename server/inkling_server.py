@@ -1274,6 +1274,11 @@ class Server:
 
     def __init__(self, args):
         self.args = args
+        if os.name == "nt":
+            # Python 3.8+ ignores PATH for dependent DLLs: register the runtime dirs BEFORE any CDLL load --
+            # the vision encoder opens the lib here, ahead of Engine.__init__ (which registers them too).
+            for d in filter(None, os.environ.get("ARCANGEL_DLL_DIRS", "").split(os.pathsep)):
+                os.add_dll_directory(d)
         arch = gguf_arch(args.model)
         self.qwen4 = arch == "qwen4exp"
         self.mistral5 = arch == "nemochonk"
