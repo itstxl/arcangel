@@ -68,8 +68,8 @@ T_STOP = "<|content_model_end_sampling|>"
 class Engine:
     SNAP_PROMPT, SNAP_ZERO = 0, 9
 
-    def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None,
-                 handle=None, device=None):
+    def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, stash_mult=2.05,
+                 dspark_path=None, dflash2_dir=None, handle=None, device=None):
         """handle: an engine ink_open_shared already opened (one of several cards); device: its card, for the logs."""
         self.lib = ctypes.CDLL(str(lib_path))
         L = self.lib
@@ -197,15 +197,15 @@ class Engine:
         elif self.arch in (1, 2):
             self.STASH_MIN = 1 << 30
         if stash_ram_gb is None:
-            # Self-sizing: hold two max-context conversations in the pool, so two long conversations can
-            # alternate without either paying a full re-read. Derived from the engine's per-token stash
-            # cost, so the pool tracks n_ctx and kv-bits (4-bit KV halves both a conversation's cost and
-            # the pool). The 5% slack covers fixed per-stash overhead that stash_bpt does not price in
-            # (sliding-window slots, the logits copy beside each snapshot); overflow evicts oldest-first,
-            # so a slightly wrong estimate degrades into an extra re-read, never an error.
-            # Launchers can still pin the pool with --stash-ram-gb.
-            stash_ram_gb = 2.05 * n_ctx * self.stash_bpt / 2**30
-            print(f"stash: pool {stash_ram_gb:.2f} GiB = 2.05 x one max-context conversation "
+            # Self-sizing: hold stash_mult max-context conversations in the pool (default 2.05: two long
+            # conversations alternate without either paying a full re-read; the 5% slack covers fixed
+            # per-stash overhead that stash_bpt does not price in -- sliding-window slots, the logits copy
+            # beside each snapshot). Derived from the engine's per-token stash cost, so the pool tracks
+            # n_ctx and kv-bits (4-bit KV halves both a conversation's cost and the pool). Overflow evicts
+            # oldest-first, so a slightly wrong estimate degrades into an extra re-read, never an error.
+            # Launchers pick the pool with --stash-mult (relative) or pin it absolute with --stash-ram-gb.
+            stash_ram_gb = stash_mult * n_ctx * self.stash_bpt / 2**30
+            print(f"stash: pool {stash_ram_gb:.2f} GiB = {stash_mult:g} x one max-context conversation "
                   f"({n_ctx} tok x {self.stash_bpt} B/tok = {n_ctx * self.stash_bpt / 2**30:.2f} GiB); "
                   f"--stash-ram-gb overrides", flush=True)
         self.stash_budget = stash_ram_gb * 2**30
@@ -1363,7 +1363,8 @@ class Server:
             print(f"ArcAngel {self.version}: {len(devices)} engines ready in {time.time() - t0:.1f} s, one copy of the "
                   f"experts and the n-gram table in host RAM ({cards}), vocab {self.eng.n_vocab}", flush=True)
         else:
-            self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
+            self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb,
+                              stash_mult=args.stash_mult, dspark_path=dspark_path,
                               dflash2_dir=dflash2_dir)
             tp = os.environ.get("ARCANGEL_TP", "")
             tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
@@ -2022,7 +2023,12 @@ def main():
     ap.add_argument("--kv-bits", default="8",
                     help="K/V cache precision, 8 or 4 (Mistral 5 Nano uses 16-bit); with --devices, one for all or one a card")
     ap.add_argument("--stash-ram-gb", type=float, default=None,
-                    help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
+                    help="host RAM for stashed conversations, absolute (default: self-sized from --stash-mult; "
+                         "with --devices: a quarter of the machine's RAM, split between the cards)")
+    ap.add_argument("--stash-mult", type=float, default=2.05,
+                    help="when --stash-ram-gb is not given, the stash pool is this many times one max-context "
+                         "conversation (n_ctx x the engine's per-token stash cost); 2.05 holds two, 3.05 three "
+                         "(the startup line prints the resulting pool)")
     ap.add_argument("--mmproj", default=os.environ.get("ARCANGEL_MMPROJ") or None,
                     help="Qwen4's image projector GGUF (mmproj-*.gguf, projector type qwen3vl_merger): accept image_url parts "
                          "(base64 data: URLs) in chat requests; images take no VRAM of their own (default: ARCANGEL_MMPROJ)")
