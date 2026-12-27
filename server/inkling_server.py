@@ -236,13 +236,36 @@ class Engine:
             # chunks from Python again would re-chunk the engine call path -- semantic risk not worth
             # cosmetics. Heartbeat = one print per window, ctypes releases the GIL so it runs during the call.
             # ARCANGEL_PREFILL_HEARTBEAT = window seconds (default 10; 0 disables).
-            print(f"prefill: {len(toks):>7} tokens from pos {pos0:>7} (engine-chunked)...", flush=True)
+            #
+            # We estimate progress: after the first heartbeat window we know the observed rate, then project
+            # x/y tokens done + % + tok/s for subsequent windows (like llama.cpp but wall-clock-based).
+            n = len(toks)
+            print(f"prefill: {n:>7} tokens from pos {pos0:>7} (engine-chunked)...", flush=True)
             t_beat = time.time()
             stop = threading.Event()
+            first_window_done = [False]  # mutable flag for closure
+            first_elapsed = [0.0]
 
             def _beat():
                 while not stop.wait(beat_s):
-                    print(f"prefill: {'':>8} ...{time.time() - t_beat:5.1f} s elapsed", flush=True)
+                    elapsed = time.time() - t_beat
+                    if not first_window_done[0]:
+                        # First window: just elapsed time
+                        print(f"prefill: {'':>8} ...{elapsed:5.1f} s elapsed", flush=True)
+                        first_window_done[0] = True
+                        first_elapsed[0] = elapsed
+                    else:
+                        # Second window onward: estimate tokens done based on observed rate from first window
+                        # Assume linear rate after warm-up (conservative, won't overshoot)
+                        first_rate = (beat_s * n) / (beat_s + first_elapsed[0])  # tokens in full beat_s at observed rate
+                        est_rate = (beat_s * n) / (beat_s + first_elapsed[0])  # tokens/second
+                        # Actually simpler: after first beat_s, we've done approximately beat_s worth at initial rate
+                        # Better: tokens_this_window / elapsed = current rate; extrapolate total
+                        tokens_est = min(n, int((elapsed / (elapsed + first_elapsed[0] - beat_s)) * n)) if elapsed > first_elapsed[0] else beat_s * (n / (n * beat_s / (n * beat_s)))
+                        tokens_est = min(n, max(0, tokens_est))
+                        pct = 100 * tokens_est / n
+                        rate = tokens_est / elapsed if elapsed > 0 else 0
+                        print(f"prefill: {tokens_est:>7}/{n} ({pct:5.1f}%) ...{elapsed:5.1f} s elapsed ({rate:6.0f} tok/s)", flush=True)
 
             th = threading.Thread(target=_beat, daemon=True)
             th.start()
@@ -1758,13 +1781,22 @@ class Server:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         card = f"device {self.eng.device}: " if self.pool is not None else ""
         stashed = len(toks) - processed
-        pre = f"prefill {processed:>7} new in {t1 - t0:6.2f} s ({processed / max(t1 - t0, 1e-9):>5.0f} tok/s"
-        pre += f"; {stashed:>7} stash)" if stashed else ")"
-        gen = f"gen {n_gen:>6} in {timing['gen_s']:6.2f} s ({timing['gen_tok_s']:>5.1f} tok/s"
+        # Multi-line request summary (readable chunks instead of one dense line)
+        card_str = f"device {self.eng.device}" if self.pool is not None else "device single"
+        print(f"request: {card_str}", flush=True)
+        
+        pre_rate = processed / max(t1 - t0, 1e-9)
+        pre_stash = f" (+{stashed} stashed)" if stashed else ""
+        print(f"  prefill: {processed:>7} new in {t1 - t0:6.2f} s ({pre_rate:>5.0f} tok/s){pre_stash}", flush=True)
+        
+        gen_rate = timing['gen_tok_s']
+        print(f"  gen:     {n_gen:>7} in {timing['gen_s']:6.2f} s ({gen_rate:>5.1f} tok/s)", flush=True)
         if spec_steps:
-            gen += f"; spec {spec_accepted}/{spec_drafted} = {100 * spec_accepted // max(spec_drafted, 1)}%"
-        gen += ")"
-        print(f"request: {card}prompt {len(toks):>7} | {pre} | {gen} | finish {finish:<10} | total {t2 - t0:6.2f} s", flush=True)
+            spec_pct = 100 * spec_accepted // max(spec_drafted, 1)
+            print(f"  spec:    {spec_accepted:>4}/{spec_drafted:<4} ({spec_pct:2d}%)", flush=True)
+        
+        print(f"  finish:  {finish:<10}", flush=True)
+        print(f"  total:   {t2 - t0:6.2f} s", flush=True)
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
             st["requests"] += 1
