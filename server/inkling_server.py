@@ -228,7 +228,8 @@ class Engine:
             return False
 
     def prefill(self, toks, pos0):
-        if len(toks) >= 8192:
+        beat_s = float(os.environ.get("ARCANGEL_PREFILL_HEARTBEAT", "10") or 0)
+        if len(toks) >= 8192 and beat_s > 0:
             # ink_prefill is atomic from here (the engine chunks internally at --chunk), so long reads get a
             # start announcement + a wall-clock heartbeat while the call blocks. The old variant's in-place
             # per-chunk \r progress died with its Python-side chunk loop in the nightly rewrite; driving the
@@ -236,24 +237,23 @@ class Engine:
             # cosmetics. Heartbeat = one print per window, ctypes releases the GIL so it runs during the call.
             # ARCANGEL_PREFILL_HEARTBEAT = window seconds (default 10; 0 disables).
             print(f"prefill: {len(toks):>7} tokens from pos {pos0:>7} (engine-chunked)...", flush=True)
-            beat_s = float(os.environ.get("ARCANGEL_PREFILL_HEARTBEAT", "10") or 0)
-            stop = None
-            if beat_s > 0:
-                t_beat = time.time()
-                stop = threading.Event()
+            t_beat = time.time()
+            stop = threading.Event()
 
-                def _beat():
-                    while not stop.wait(beat_s):
-                        print(f"prefill: {'':>8} ...{time.time() - t_beat:5.1f} s elapsed", flush=True)
+            def _beat():
+                while not stop.wait(beat_s):
+                    print(f"prefill: {'':>8} ...{time.time() - t_beat:5.1f} s elapsed", flush=True)
 
-                th = threading.Thread(target=_beat, daemon=True)
-                th.start()
-        arr = (ctypes.c_int32 * len(toks))(*toks)
-        try:
-            self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
-        finally:
-            if stop is not None:
+            th = threading.Thread(target=_beat, daemon=True)
+            th.start()
+            arr = (ctypes.c_int32 * len(toks))(*toks)
+            try:
+                self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
+            finally:
                 stop.set()
+        else:
+            arr = (ctypes.c_int32 * len(toks))(*toks)
+            self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
 
     vision = None  # the image encoder (images.Encoder), set by enable_images
 
