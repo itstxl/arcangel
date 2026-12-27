@@ -242,7 +242,7 @@ class Engine:
 
             def _beat():
                 while not stop.wait(beat_s):
-                    print(f"prefill: {'':>8} ...{time.time() - t_beat:5.1f} s elapsed", flush=True)
+                    print(f"prefill: {'':>8} ...{time.time() - t_beat:5.2f} s elapsed", flush=True)
 
             th = threading.Thread(target=_beat, daemon=True)
             th.start()
@@ -1605,8 +1605,8 @@ class Server:
                     _avg = n_gen / max(_now - t_first, 1e-9)
                     _win = (n_gen - n_prog) / max(_now - t_prog, 1e-9)
                     _sp = f", spec {spec_accepted}/{spec_drafted}" if spec_steps else ""
-                    print(f"gen:     {n_gen:>7} tokens in {_now - t_first:6.1f} s = {_avg:>5.0f} tok/s avg, "
-                          f"tk{gen_prog_s:.0f}s {_win:>5.0f} tok/s{_sp}", flush=True)
+                    print(f"gen:     {n_gen:>7} tokens in {_now - t_first:6.2f} s = {_avg:>6.2f} tok/s avg, "
+                          f"tk{gen_prog_s:.0f}s {_win:>6.2f} tok/s{_sp}", flush=True)
                     t_prog, n_prog = _now, n_gen
             t = next_tok
             n_gen += 1
