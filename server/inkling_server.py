@@ -236,36 +236,13 @@ class Engine:
             # chunks from Python again would re-chunk the engine call path -- semantic risk not worth
             # cosmetics. Heartbeat = one print per window, ctypes releases the GIL so it runs during the call.
             # ARCANGEL_PREFILL_HEARTBEAT = window seconds (default 10; 0 disables).
-            #
-            # We estimate progress: after the first heartbeat window we know the observed rate, then project
-            # x/y tokens done + % + tok/s for subsequent windows (like llama.cpp but wall-clock-based).
-            n = len(toks)
-            print(f"prefill: {n:>7} tokens from pos {pos0:>7} (engine-chunked)...", flush=True)
+            print(f"prefill: {len(toks):>7} tokens from pos {pos0:>7} (engine-chunked)...", flush=True)
             t_beat = time.time()
             stop = threading.Event()
-            first_window_done = [False]  # mutable flag for closure
-            first_elapsed = [0.0]
 
             def _beat():
                 while not stop.wait(beat_s):
-                    elapsed = time.time() - t_beat
-                    if not first_window_done[0]:
-                        # First window: just elapsed time
-                        print(f"prefill: {'':>8} ...{elapsed:5.1f} s elapsed", flush=True)
-                        first_window_done[0] = True
-                        first_elapsed[0] = elapsed
-                    else:
-                        # Second window onward: estimate tokens done based on observed rate from first window
-                        # Assume linear rate after warm-up (conservative, won't overshoot)
-                        first_rate = (beat_s * n) / (beat_s + first_elapsed[0])  # tokens in full beat_s at observed rate
-                        est_rate = (beat_s * n) / (beat_s + first_elapsed[0])  # tokens/second
-                        # Actually simpler: after first beat_s, we've done approximately beat_s worth at initial rate
-                        # Better: tokens_this_window / elapsed = current rate; extrapolate total
-                        tokens_est = min(n, int((elapsed / (elapsed + first_elapsed[0] - beat_s)) * n)) if elapsed > first_elapsed[0] else beat_s * (n / (n * beat_s / (n * beat_s)))
-                        tokens_est = min(n, max(0, tokens_est))
-                        pct = 100 * tokens_est / n
-                        rate = tokens_est / elapsed if elapsed > 0 else 0
-                        print(f"prefill: {tokens_est:>7}/{n} ({pct:5.1f}%) ...{elapsed:5.1f} s elapsed ({rate:6.0f} tok/s)", flush=True)
+                    print(f"prefill: {'':>8} ...{time.time() - t_beat:5.1f} s elapsed", flush=True)
 
             th = threading.Thread(target=_beat, daemon=True)
             th.start()
