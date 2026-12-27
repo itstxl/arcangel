@@ -1719,7 +1719,9 @@ class Server:
         if spec_steps:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         card = f"device {self.eng.device}: " if self.pool is not None else ""
-        print(f"request: {card}prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
+        pre_rate = processed / max(t1 - t0, 1e-9)
+        print(f"request: {card}prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s = {pre_rate:.0f} tok/s prefill), "
+              f"generated {n_gen} "
               f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
