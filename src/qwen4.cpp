@@ -19,7 +19,11 @@
 #include <algorithm>
 #include <atomic>
 #include <immintrin.h>
+#ifdef _WIN32
+#include "compat_win.h"
+#else
 #include <sys/mman.h>
+#endif
 #include <chrono>
 #include <future>
 #include <mutex>

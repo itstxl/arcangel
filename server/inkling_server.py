@@ -71,6 +71,10 @@ class Engine:
     def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None,
                  handle=None, device=None):
         """handle: an engine ink_open_shared already opened (one of several cards); device: its card, for the logs."""
+        if os.name == "nt":
+            # Python 3.8+ ignores PATH for dependent DLLs: register the runtime dirs explicitly.
+            for d in filter(None, os.environ.get("ARCANGEL_DLL_DIRS", "").split(os.pathsep)):
+                os.add_dll_directory(d)
         self.lib = ctypes.CDLL(str(lib_path))
         L = self.lib
         L.ink_open.restype = ctypes.c_void_p

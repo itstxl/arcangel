@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include "compat_win.h"
+#endif
 #include <optional>
 #include <string>
 #include <stdexcept>
