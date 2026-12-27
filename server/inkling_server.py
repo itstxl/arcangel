@@ -1764,10 +1764,10 @@ class Server:
         
         pre_rate = processed / max(t1 - t0, 1e-9)
         pre_stash = f"  +{stashed} stash" if stashed else ""
-        print(f"  prefill: {processed:>7} tk  {t1 - t0:6.2f} s  {pre_rate:>6.0f} tk/s{pre_stash}", flush=True)
+        print(f"  prefill: {processed:>7} tk  {t1 - t0:6.2f} s  {pre_rate:>6.2f} tk/s{pre_stash}", flush=True)
         
         gen_rate = timing['gen_tok_s']
-        print(f"  gen:     {n_gen:>7} tk  {timing['gen_s']:6.2f} s  {gen_rate:>6.1f} tk/s", flush=True)
+        print(f"  gen:     {n_gen:>7} tk  {timing['gen_s']:6.2f} s  {gen_rate:>6.2f} tk/s", flush=True)
         tail = f"  finish: {finish}  total {t2 - t0:6.2f} s"
         if spec_steps:
             spec_pct = 100 * spec_accepted // max(spec_drafted, 1)
