@@ -1758,22 +1758,22 @@ class Server:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         card = f"device {self.eng.device}: " if self.pool is not None else ""
         stashed = len(toks) - processed
-        # Multi-line request summary (readable chunks instead of one dense line)
+        # Multi-line request summary (readable chunks, aligned columns)
         card_str = f"device {self.eng.device}" if self.pool is not None else "device single"
         print(f"request: {card_str}", flush=True)
         
         pre_rate = processed / max(t1 - t0, 1e-9)
-        pre_stash = f" (+{stashed} stashed)" if stashed else ""
-        print(f"  prefill: {processed:>7} new in {t1 - t0:6.2f} s ({pre_rate:>5.0f} tok/s){pre_stash}", flush=True)
+        pre_stash = f" plus {stashed} stashed" if stashed else ""
+        print(f"  prefill: {processed:>7} tokens  {t1 - t0:6.2f} s  {pre_rate:>5.0f} tok/s{pre_stash}", flush=True)
         
         gen_rate = timing['gen_tok_s']
-        print(f"  gen:     {n_gen:>7} in {timing['gen_s']:6.2f} s ({gen_rate:>5.1f} tok/s)", flush=True)
+        print(f"  gen:     {n_gen:>7} tokens  {timing['gen_s']:6.2f} s  {gen_rate:>5.1f} tok/s", flush=True)
         if spec_steps:
             spec_pct = 100 * spec_accepted // max(spec_drafted, 1)
-            print(f"  spec:    {spec_accepted:>4}/{spec_drafted:<4} ({spec_pct:2d}%)", flush=True)
+            spec_line = f"{spec_accepted:>4}/{spec_drafted:<4} ({spec_pct:2d}%)"
+            print(f"  spec:               {spec_line}", flush=True)
         
-        print(f"  finish:  {finish:<10}", flush=True)
-        print(f"  total:   {t2 - t0:6.2f} s", flush=True)
+        print(f"  finish:  {finish:<10}  total {t2 - t0:6.2f} s", flush=True)
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
             st["requests"] += 1
