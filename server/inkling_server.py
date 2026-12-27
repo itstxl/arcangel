@@ -1569,7 +1569,21 @@ class Server:
         # sampling on the GPU (temperature only): only token ids cross to the host
         gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and min_p == 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "commit": 0.0}
+        # Periodic wall-time progress (llama.cpp style): one line per window with the average tok/s since
+        # generation start and the last window's rate. Overhead = one print per window, never per token.
+        # ARCANGEL_GEN_PROGRESS = window seconds (default 3; 0 disables).
+        gen_prog_s = float(os.environ.get("ARCANGEL_GEN_PROGRESS", "3") or 0)
+        t_prog, n_prog = t_first, 0
         while n_gen < max_new:
+            if gen_prog_s > 0:
+                _now = time.time()
+                if _now - t_prog >= gen_prog_s:
+                    _avg = n_gen / max(_now - t_first, 1e-9)
+                    _win = (n_gen - n_prog) / max(_now - t_prog, 1e-9)
+                    _sp = f", spec {spec_accepted}/{spec_drafted}" if spec_steps else ""
+                    print(f"gen: {n_gen} tokens in {_now - t_first:.1f}s = {_avg:.0f} tok/s avg, "
+                          f"tk{gen_prog_s:.0f}s {_win:.0f} tok/s{_sp}", flush=True)
+                    t_prog, n_prog = _now, n_gen
             t = next_tok
             n_gen += 1
             gen.append(t)
