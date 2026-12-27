@@ -197,7 +197,17 @@ class Engine:
         elif self.arch in (1, 2):
             self.STASH_MIN = 1 << 30
         if stash_ram_gb is None:
-            stash_ram_gb = self.default_stash_gb(self.arch)
+            # Self-sizing: hold two max-context conversations in the pool, so two long conversations can
+            # alternate without either paying a full re-read. Derived from the engine's per-token stash
+            # cost, so the pool tracks n_ctx and kv-bits (4-bit KV halves both a conversation's cost and
+            # the pool). The 5% slack covers fixed per-stash overhead that stash_bpt does not price in
+            # (sliding-window slots, the logits copy beside each snapshot); overflow evicts oldest-first,
+            # so a slightly wrong estimate degrades into an extra re-read, never an error.
+            # Launchers can still pin the pool with --stash-ram-gb.
+            stash_ram_gb = 2.05 * n_ctx * self.stash_bpt / 2**30
+            print(f"stash: pool {stash_ram_gb:.2f} GiB = 2.05 x one max-context conversation "
+                  f"({n_ctx} tok x {self.stash_bpt} B/tok = {n_ctx * self.stash_bpt / 2**30:.2f} GiB); "
+                  f"--stash-ram-gb overrides", flush=True)
         self.stash_budget = stash_ram_gb * 2**30
         self.check(L.ink_save(self.h, self.SNAP_ZERO, 0))  # the empty state (zero convolution history)
 
