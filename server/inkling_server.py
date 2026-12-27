@@ -232,7 +232,7 @@ class Engine:
             # ink_prefill is atomic from here (the engine chunks internally at --chunk), so long reads get a
             # start announcement; the request line carries the finished rate. The old variant's in-place
             # per-chunk \r progress died with its Python-side chunk loop in the nightly rewrite.
-            print(f"prefill: {len(toks)} tokens from pos {pos0} (engine-chunked)...", flush=True)
+            print(f"prefill: {len(toks):>7} tokens from pos {pos0:>7} (engine-chunked)...", flush=True)
         arr = (ctypes.c_int32 * len(toks))(*toks)
         self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
 
@@ -1586,8 +1586,8 @@ class Server:
                     _avg = n_gen / max(_now - t_first, 1e-9)
                     _win = (n_gen - n_prog) / max(_now - t_prog, 1e-9)
                     _sp = f", spec {spec_accepted}/{spec_drafted}" if spec_steps else ""
-                    print(f"gen: {n_gen} tokens in {_now - t_first:.1f}s = {_avg:.0f} tok/s avg, "
-                          f"tk{gen_prog_s:.0f}s {_win:.0f} tok/s{_sp}", flush=True)
+                    print(f"gen:     {n_gen:>7} tokens in {_now - t_first:6.1f} s = {_avg:>5.0f} tok/s avg, "
+                          f"tk{gen_prog_s:.0f}s {_win:>5.0f} tok/s{_sp}", flush=True)
                     t_prog, n_prog = _now, n_gen
             t = next_tok
             n_gen += 1
@@ -1739,13 +1739,13 @@ class Server:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         card = f"device {self.eng.device}: " if self.pool is not None else ""
         stashed = len(toks) - processed
-        pre = f"prefill {processed} new in {t1 - t0:.2f} s ({processed / max(t1 - t0, 1e-9):.0f} tok/s"
-        pre += f"; {stashed} from stash)" if stashed else ")"
-        gen = f"gen {n_gen} in {timing['gen_s']:.2f} s ({timing['gen_tok_s']} tok/s"
+        pre = f"prefill {processed:>7} new in {t1 - t0:6.2f} s ({processed / max(t1 - t0, 1e-9):>5.0f} tok/s"
+        pre += f"; {stashed:>7} stash)" if stashed else ")"
+        gen = f"gen {n_gen:>6} in {timing['gen_s']:6.2f} s ({timing['gen_tok_s']:>5.1f} tok/s"
         if spec_steps:
             gen += f"; spec {spec_accepted}/{spec_drafted} = {100 * spec_accepted // max(spec_drafted, 1)}%"
         gen += ")"
-        print(f"request: {card}prompt {len(toks)} | {pre} | {gen} | finish {finish} | total {t2 - t0:.2f} s", flush=True)
+        print(f"request: {card}prompt {len(toks):>7} | {pre} | {gen} | finish {finish:<10} | total {t2 - t0:6.2f} s", flush=True)
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
             st["requests"] += 1
