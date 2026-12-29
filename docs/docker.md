@@ -55,6 +55,23 @@ recipe keys (`MODELS_DIR`, `MODEL`, `N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_
    answers. Keep `HOST` unset (or `127.0.0.1`): the API does not authenticate requests. An exported shell
    variable takes precedence over `.env`.
 
+**What the container may do.** Compose runs it as your user with no capabilities and no way to gain privileges, a
+read-only root file system, the models mounted read-only, and one render node. The only writable place is `/tmp`, in
+memory (at most 1 GB) and empty after a restart: the tokenizer built from a Qwen4 or Mistral 5 GGUF and the GPU
+driver's compiler cache go there. Anything else the server should write (an `ARCANGEL_TRACE` file, say) needs a path
+in `/tmp` or a writable volume. With plain `docker run`, pass the same limits:
+
+```
+docker run --rm --read-only --tmpfs /tmp:mode=1777,size=1g --cap-drop ALL --security-opt no-new-privileges=true \
+  --pids-limit 4096 --ulimit memlock=-1 --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c %g /dev/dri/renderD128)" --device /dev/dri/renderD128 \
+  -v ~/models:/models:ro -p 127.0.0.1:8082:8082 \
+  ghcr.io/itstxl/arcangel:nightly --model /models/Inkling-2-Mini-UD-Q2_K_XL.gguf --n-ctx 98304 --kv-bits 4
+```
+
+The image has no `curl` or `pip`, and no setuid programs. Its Python packages are pinned by checksum in
+[server/requirements-image.txt](../server/requirements-image.txt): a change to `server/requirements.txt` goes there too.
+
 **Develop with Compose Watch.** With `.env` set up and Docker Compose, build the checkout and watch for edits:
 
 ```fish
