@@ -16,6 +16,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Docker: a smaller target.** The image no longer has `curl`, `pip`, an HTTP client or setuid programs, and its Python
+  packages are pinned by checksum. Compose runs it with a read-only root file system: the server writes to `/tmp` only,
+  in memory. A file you had it write elsewhere needs a writable volume (docs/docker.md). Published images carry an SBOM.
 - **`docker stop` ends the server at once.** It took Docker's whole grace period and then killed the server: in a container
   the server is process 1, for which the kernel ignores a SIGTERM without a handler. Also while the model loads.
 - **Qwen4: IsValorum's VAL-APEX MiniPlus V3 tensor formats run** (#51). `token_embd.weight` may be any format the

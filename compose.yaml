@@ -29,6 +29,10 @@ services:
       - '${RENDER_NODE:-/dev/dri/renderD128}:${RENDER_NODE:-/dev/dri/renderD128}:rw'
     cap_drop: [ALL]
     security_opt: [no-new-privileges=true]
+    # The server writes only to /tmp: the tokenizer it builds from a GGUF, and the GPU driver's compiler cache.
+    read_only: true
+    tmpfs: ['/tmp:mode=1777,size=1g']
+    pids_limit: 4096
     # Offloaded experts use several GiB of pinned host RAM.
     ulimits:
       memlock:
