@@ -57,6 +57,7 @@ void *ink_open_card(const char *p, int ctx, int chunk, int kv, void *mem, long l
 }
 void ink_close(void *h) {}
 int ink_free_mb(void *h) { return 1000; }
+int ink_cache_slots(void *h) { return 65; }
 int ink_n_vocab(void *h) { return V; }
 int ink_chunk(void *h) { return 512; }
 int ink_max_check(void *h) { return 8; }

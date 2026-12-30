@@ -219,6 +219,12 @@ class CardLib:
                 pass
         return self.free
 
+    def _ink_cache_slots(self, h):
+        try:
+            return self.call("cache_slots")
+        except CardLost:
+            return -1
+
     def _ink_n_vocab(self, h):
         return self.nv
 
@@ -338,7 +344,7 @@ def _library(path):
     L = ctypes.CDLL(path)
     vp, i, ll, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong, ctypes.c_float
     sig = {"error": ([], ctypes.c_char_p), "pool_bytes": ([ctypes.c_char_p], ll), "close": ([vp], None),
-           "open_card": ([ctypes.c_char_p, i, i, i, vp, ll, i], vp), "free_mb": ([vp], i), "n_vocab": ([vp], i),
+           "open_card": ([ctypes.c_char_p, i, i, i, vp, ll, i], vp), "free_mb": ([vp], i), "cache_slots": ([vp], i), "n_vocab": ([vp], i),
            "chunk": ([vp], i), "max_check": ([vp], i), "stash_bytes_per_token": ([vp], ll), "kv_layout": ([vp, vp], i),
            "prefill": ([vp, vp, i, i, vp], i), "step": ([vp, i, i, vp], i), "step_argmax": ([vp, i, i], i),
            "step_sample": ([vp, i, i, f, ctypes.c_uint64], i), "verify": ([vp, vp, i, i, vp], i),

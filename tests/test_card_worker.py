@@ -325,19 +325,23 @@ def test_a_prompt_no_other_card_fits_gives_up_after_a_while(server):
         s.acquire_card(list(range(500)))
 
 
-def test_sleep_gives_the_shared_memory_back_and_wake_opens_every_card(server, fault):
+def test_sleep_gives_the_shared_memory_back_and_wake_opens_every_card(server, fault, capsys):
     s = server()
     ask(s, range(1, 300))
     old = pids(s)
     s.last_active = 0
     assert s.maybe_sleep(1)
     assert s.experts.fd is None and all(e.lib.proc is None for e in s.engines)
+    assert s.full_slots == [65, 65]  # each card's expert cache, what the wake is compared with
     for p in old.values():
         assert not os.path.exists(f"/proc/{p}")
     s.down = {1: 5.0}  # lost just before the sleep
+    s.full_slots = [650, 65]
     with s.resident():
         _, used = ask(s, range(1, 300))
     right(used[1], 299)
+    out = capsys.readouterr().out
+    assert out.count("WARNING") == 1 and "device 1: the expert cache holds 65 experts per layer, 650 before" in out
     assert not s.down and all(e.lib.proc is not None for e in s.engines)
 
 
