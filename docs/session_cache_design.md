@@ -110,7 +110,7 @@ live conversation is flushed only when it is about to be lost, or periodically:
    reply again.
 2. **Sleep.** In `Server._sleep`, before `release()`. RAM stashes are already on disk: they were flushed when they
    were stashed.
-3. **Shutdown.** On SIGTERM: a handler that waits for the running request's turn (the engine lock), flushes, then
+3. **Shutdown.** On SIGTERM or Ctrl+C (SIGINT): a handler that waits for the running request's turn (the engine lock), flushes, then
    exits. Docker sends SIGTERM and kills after the grace period, so the compose file gets `stop_grace_period: 60s`.
 4. **Checkpoint.** If the live conversation has grown by more than `--session-checkpoint-tokens` (default 16k) since
    its last flush, it is flushed after the request ends. This protects against crashes (GPU resets) at a bounded
@@ -242,7 +242,7 @@ Metrics:
      - crash recovery: a torn segment, or a missing meta
      - a layout mismatch being dropped
 3. **Hook it in.**
-   - Flush points: switch, sleep, SIGTERM, checkpoint.
+   - Flush points: switch, sleep, SIGTERM / SIGINT, checkpoint.
    - The load candidate in `load_prompt`.
    - The flags, `run.sh`, the compose example, docs, logs and metrics.
 4. **End to end on the cards.**

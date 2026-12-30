@@ -66,8 +66,8 @@ instead of being read again (minutes at long context):
 - when a conversation's last part changes (an edit, or an agent that rewrites its last turn) and one of its
   last two saves ends before the change.
 
-It saves a conversation when the server switches away from it, before a sleep, on a clean stop (SIGTERM: give
-Docker time, e.g. `stop_grace_period: 60s`), and every 16k new tokens (`ARCANGEL_SESSION_CHECKPOINT_TOKENS`) in case
+It saves a conversation when the server switches away from it, before a sleep, on a clean stop (Ctrl+C, or
+SIGTERM: give Docker time, e.g. `stop_grace_period: 60s`; a second Ctrl+C quits without waiting), and every 16k new tokens (`ARCANGEL_SESSION_CHECKPOINT_TOKENS`) in case
 of a crash. A save only appends what is new since the last one. Only conversations of 20,000+ tokens are saved
 (`ARCANGEL_SESSION_CACHE_MIN_TOKENS`), and a second version of a saved conversation (an agent's fork for a summary,
 say) only once it has 16,384 tokens of its own. `ARCANGEL_SESSION_CACHE_GB` (default 50) caps the folder, and the least

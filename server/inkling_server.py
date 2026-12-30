@@ -1775,6 +1775,7 @@ class Server:
     # pinned host RAM, go back to the system); the next chat completion opens them again first. /health, /metrics,
     # /stats, /v1/models and /tokenize neither wake the server nor count as activity.
     asleep = False
+    closing = False  # shutdown() has begun (or Ctrl+C asked for it): new requests get 503
     active = 0  # chat completions inside resident() (queued ones included): the server never sleeps under them
     full_slots = None  # each engine's cache_slots() before the first sleep, what a wake is compared with
     residency = None  # the condition guarding asleep / active / last_active (None: tests building a bare Server)
@@ -1933,7 +1934,7 @@ class Server:
             e.save_to_disk(why)
 
     def shutdown(self, wait_s=45.0):
-        """SIGTERM: take every engine (letting the running requests finish, up to wait_s), save the live
+        """SIGTERM, Ctrl+C: take every engine (letting the running requests finish, up to wait_s), save the live
         conversations to the session cache, and exit. Requests arriving meanwhile get 503."""
         self.closing = True
         deadline = time.time() + wait_s
@@ -2719,12 +2720,17 @@ def main():
         threading.Thread(target=mhttpd.serve_forever, name="metrics", daemon=True).start()
         print(f"metrics on http://{mhost}:{args.metrics_port}/metrics", flush=True)
 
-    def on_term(signum, frame):  # docker stop / systemctl stop: save the live conversations first (session cache)
-        print("shutdown: SIGTERM", flush=True)
+    def on_term(signum, frame):  # docker stop / systemctl stop / Ctrl+C: save the live conversations first (session cache)
+        if signum == signal.SIGINT:
+            if server.closing:  # Ctrl+C again: do not wait for the running request or the save
+                os._exit(130)
+            server.closing = True
+        print(f"shutdown: {signal.Signals(signum).name}", flush=True)
         threading.Thread(target=server.shutdown, name="shutdown", daemon=True).start()
 
-    if server.cache is not None:  # without it, SIGTERM goes on ending the server at once
+    if server.cache is not None:  # without it, both signals go on ending the server at once
         signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
         release_sigterm()
     if args.sleep_idle_seconds > 0:
         server.sleep_watchdog(args.sleep_idle_seconds)

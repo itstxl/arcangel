@@ -1002,6 +1002,51 @@ def test_sigterm_ends_the_server_at_once(loading):
         p.kill()
 
 
+SAVE_MAIN = """
+import sys, threading, types
+sys.path.insert(0, {server!r})
+import inkling_server as srv
+
+class Server(srv.Server):
+    def __init__(self, args):
+        self.cache, self.lock = object(), threading.Lock()
+        self.engines = [types.SimpleNamespace(save_to_disk=lambda why: print("saved:", why, flush=True))]
+        if {busy}:
+            self.lock.acquire()  # a request that does not end
+
+srv.Server = Server
+srv.make_handler = lambda *a, **k: None
+sys.argv = ["server", "--model", "m", "--port", "0"]
+srv.main()
+"""
+
+
+@pytest.mark.parametrize("sig, busy", [("SIGINT", False), ("SIGTERM", False), ("SIGINT", True)])
+def test_a_stop_saves_the_conversations_with_the_session_cache(sig, busy):
+    """docker stop and Ctrl+C save first; a second Ctrl+C does not wait for the running request."""
+    import signal
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ARCANGEL_")}
+    p = subprocess.Popen([sys.executable, "-c", SAVE_MAIN.format(server=str(Path(srv.__file__).parent), busy=busy)],
+                         stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        for line in p.stdout:
+            if line.startswith("listening"):
+                break
+        time.sleep(0.3)
+        p.send_signal(getattr(signal, sig))
+        if busy:
+            assert p.stdout.readline() == "shutdown: SIGINT\n"
+            time.sleep(0.2)
+            assert p.poll() is None  # waiting for the request
+            p.send_signal(signal.SIGINT)
+        out, _ = p.communicate(timeout=5)
+        assert p.returncode == (130 if busy else 0)
+        assert ("saved: shutting down" in out) == (not busy)
+    finally:
+        p.kill()
+
+
 def _generate(e, n=5):
     e.tokens = e.tokens + [42] * n
     e.read = list(e.tokens)
