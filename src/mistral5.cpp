@@ -1418,8 +1418,10 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     if (mixed && hot && !have_profile)
         throw std::runtime_error("mistral5: preserving hot expert precision requires ARCANGEL_MISTRAL5_PROFILE");
     const size_t free = describe(queue.get_device()).free_bytes;
-    const size_t spare = 640 * mib;  // for the desktop and the driver
-    const int auto_vram = free > spare ? (int) ((free - spare) / mib) : 256;
+    const size_t stream_mb = can_stream && batch >= 128 ? setting("ARCANGEL_MISTRAL5_STREAM_MB", 256, 4096) : 0;
+    const int auto_vram = expert_gpu_mb(free / mib, stream_mb);
+    if (!auto_vram && !getenv("ARCANGEL_MISTRAL5_GPU_MB"))
+        throw std::runtime_error("mistral5: insufficient free VRAM for desktop headroom; close GPU applications or lower the context");
     const size_t vram = (size_t) setting("ARCANGEL_MISTRAL5_GPU_MB", auto_vram, 131072) * mib;
     // Each layer's expert sizes: all native, or a hybrid's hot experts plus its cold file's.
     std::vector<ExpertSlots> slots(layers.size());
@@ -1534,14 +1536,15 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     }
     const bool preload = setting("ARCANGEL_MISTRAL5_PRELOAD", 1, 1);
     if (can_stream && batch >= 128) {
-        const size_t bytes = (size_t) setting("ARCANGEL_MISTRAL5_STREAM_MB", 256, 4096) * mib;
+        const size_t bytes = stream_mb * mib;
         const size_t host = (size_t) setting("ARCANGEL_MISTRAL5_STREAM_HOST_MB", 128, 4096) * mib;
         readers.stream_buffers(&*copy_q, memory.device<uint8_t>(bytes), bytes, memory.host<uint8_t>(host), host,
                                setting("ARCANGEL_MISTRAL5_STREAM_BANKS", 8, 64));
         streaming = true;
     }
+    // Opt in only: under eviction, GPU waits on the host can block the very submission needed to release them.
     // Swaps within VRAM must not wait behind the kernels that wait for them: only with the copy engine's own queue.
-    if (copy_engine && async_route && latent % 32 == 0 && latent >= 4 * n_used && setting("ARCANGEL_MISTRAL5_AHEAD", 1, 1) &&
+    if (copy_engine && async_route && latent % 32 == 0 && latent >= 4 * n_used && setting("ARCANGEL_MISTRAL5_AHEAD", 0, 1) &&
         std::all_of(layers.begin(), layers.begin() + depth, [&](const Layer & l) {
             const auto known = [](const ExpertTensor & t) { return !t.tensor || expert_kernel_supported(t.tensor->type); };
             return !l.expert_hidden || (l.expert_hidden % 32 == 0 && known(l.expert_up) && known(l.expert_down) && known(l.cold_up) && known(l.cold_down));

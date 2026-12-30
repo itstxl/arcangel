@@ -16,6 +16,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Mistral 5 Nano throughput on the B580.** The streaming API writes **45.9 tok/s on Seraph** and **51.3 tok/s
+  on IQ2_XXS**. Both read roughly 8K tokens in four seconds and 32K in 22 seconds. On the previous nightly,
+  Seraph wrote about 15 tok/s and took 76 seconds for the same 7,952-token prompt on a busier desktop.
+  Shared expert caching, streamed uploads, faster sparse attention past 16K and adaptive MTP drafts contribute.
+- Nano budgets 2 GiB for the desktop in addition to streaming buffers and uses registered host memory for the
+  shared expert cache on Level Zero. GPU run-ahead is opt-in. Avoid concurrent workloads that fill VRAM on a
+  display GPU. Extreme memory pressure can still cause driver resets. See [Nano tuning](docs/mistral5.md).
 - **`docker stop` ends the server at once.** It took Docker's whole grace period and then killed the server: in a container
   the server is process 1, for which the kernel ignores a SIGTERM without a handler. Also while the model loads.
 - **Qwen4: IsValorum's VAL-APEX MiniPlus V3 tensor formats run** (#51). `token_embd.weight` may be any format the
@@ -48,16 +55,11 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   (`qwen3vl_merger`) and `/v1/chat/completions` then takes `image_url` parts with base64 `data:` URLs, several per
   request. Images are encoded on the card in memory borrowed from the expert cache for that moment (or on the CPU); follow-up turns do not encode them
   again. Without the option nothing changes. See [docs/vision.md](docs/vision.md) (#50, #53, by ndragon798).
-- Mistral 5 Nano decodes faster again on a B580 with 31 GiB of RAM: Hybrid 179 from 49 to 55 tok/s and IQ2_XXS from 58 to 69, or 63-66 and 83-87 with the MTP head. MTP now drafts up to 4 tokens, only as far as the drafter is confident, and helps on both models. The expert down matrices are stored by columns so that zero activations' weights are never read, dense weights use a faster 4-bit format, and the embedding and the exact output head no longer hold RAM or VRAM. See [Nano tuning](docs/mistral5.md).
-- Mistral 5 Nano no longer slows down sharply on prompts past 16K tokens: a 32K prompt reads at about 1,500-1,600 tok/s on a B580 instead of 640.
 - The installer turns the MTP head on for `nano-xxs` and `nano-hybrid` (3.29 GiB more to download, `--no-mtp` to skip it). Nano's expert RAM cache now leaves 4 GiB available to the system instead of 6.
 - Fixed a crash with Hybrid 179 and an MTP head, and a hang with MTP while the GPU queue ran ahead.
-- Mistral 5 Nano decodes fresh code much faster on a B580 with 31 GiB of RAM: Hybrid 179 from 21 to 49 tok/s and IQ2_XXS from 47 to 58. After an 8K prompt, Hybrid 179 goes from 15 to 45 and IQ2_XXS from 31 to 49. All layers share one expert cache, the CPU runs experts from RAM, and the GPU queue no longer waits for the host between layers. Prompts past 16K tokens read about 40 to 55% faster. See [Nano tuning](docs/mistral5.md).
-- Faster Mistral 5 Nano decode: the hyper-connection kernels use full-width work-groups, about 8% on IQ2_XXS fresh code (41 to 45 tok/s on a B580), with unchanged output.
 - Experimental Nano expert skipping (`ARCANGEL_MISTRAL5_SKIP`, off by default): decode drops light routed experts that are not on the GPU. IQ2_XXS reached 53 tok/s plain and 59 with MTP, Hybrid 179 28 instead of 18, but Hybrid 179 passed 20 of 30 Python tests instead of 26. See [Nano tuning](docs/mistral5.md).
 - `./install.sh --setup nano-xxs --mtp` downloads the standalone MTP head (3.29 GiB). MTP drafts now default to a 4-bit draft head, an 8-bit MTP KV cache and four routed experts.
 - Nano can compute RAM-resident experts on the CPU while waiting for other experts to load from disk during decode.
-- Mistral 5 Nano reads long prompts about twice as fast on IQ2_XXS and Hybrid 179 (8,192 tokens on a B580): FP16 XMX expert kernels, experts streamed ahead across layers and 8,192-token chunks. Prompts of 32 to 128 tokens read about 15 to 35% faster.
 - Faster Mistral 5 Nano prefill on IQ2_XXS and Hybrid 179. The engine groups expert work, overlaps weight transfers and selects sparse attention keys on the GPU. Larger automatic chunks and FP16 dense projections can change generated tokens. See [Nano tuning](docs/mistral5.md) for controls.
 
 ## v1.3.0

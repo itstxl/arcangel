@@ -10,6 +10,14 @@
 
 namespace ink::mistral5 {
 
+// MiB. The stream buffers are allocated after the cache. Keep another 2 GiB for
+// desktop allocations. A missing device counter retains the small legacy fallback.
+inline constexpr size_t expert_gpu_mb(size_t free_mb, size_t stream_mb) {
+    if (!free_mb) return 256;
+    const size_t reserve = 2048 + stream_mb;
+    return free_mb >= reserve + 256 ? free_mb - reserve : 0;
+}
+
 // One MoE layer's expert slot sizes: the `hot` most routed experts take `hot_bytes` (native precision), the rest
 // `cold_bytes` (a hybrid's 2-bit cold experts). A uniform layer has hot = all experts. A non-expert layer has
 // hot_bytes = 0.

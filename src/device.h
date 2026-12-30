@@ -88,4 +88,11 @@ std::vector<int> auto_prompt_chunks(const sycl::device & dev);
 void * host_alloc_uncached(const sycl::context & ctx, size_t bytes, unsigned flags = 2);
 void host_free_raw(const sycl::context & ctx, void * p);
 
+// Large host memory that only copies touch on the GPU side: ordinary huge pages, registered with the driver. What
+// sycl::malloc_host returns counts towards the kernel's cap on GPU-visible system memory (ttm.pages_limit, half the RAM
+// by default). The kernel does not refuse more than that: it pages it all out once any program's VRAM is evicted, and
+// the GPU stands still until it is back, which the driver takes for a hang after 5 s. nullptr when out of memory.
+uint8_t * host_alloc_large(const sycl::queue & q, size_t bytes);
+void host_free_large(const sycl::queue & q, uint8_t * p);
+
 }  // namespace ink

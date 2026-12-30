@@ -1,5 +1,28 @@
 # Performance notes
 
+## Mistral 5 Nano streaming API (2026-12-30, Arc B580, 31 GiB RAM)
+
+Local release build, 98,304 context, 16-bit target KV, automatic caches, 8,192-token chunks, MTP and copy drafting
+enabled, run-ahead off. ComfyUI stopped. Each prompt is a different excerpt of source code after a warm-up.
+Rates below divide all prompt tokens by wall time to first streamed text, including HTTP overhead.
+
+| IQ2_XXS tokens | tok/s | Seraph tokens | tok/s |
+|---:|---:|---:|---:|
+| 132 | 152 | 130 | 97 |
+| 2,065 | 1,007 | 2,063 | 702 |
+| 7,954 | 1,993 | 7,952 | 1,956 |
+| 7,294 | 1,943 | 7,292 | 1,852 |
+| 31,888 | 1,485 | 31,886 | 1,454 |
+
+Fresh writing in tok/s (C, Python, Rust, prose, greedy, up to 220 tokens per reply, excluding first token):
+IQ2_XXS 56.3, 53.5, 53.9, 43.6 (harmonic mean 51.3), Seraph 43.2, 49.2, 51.4, 41.3 (45.9).
+After the two roughly 8K prompts, IQ2_XXS wrote at 38.6 and 46.4 tok/s and Seraph at 36.2 and 37.9.
+
+The earlier Seraph server log on b3ac902 recorded 76.24 s for the same 7,952 tokens and about 15 tok/s on
+the four fresh prompts. That run had less free memory, 512-token chunks and MTP off. The comparison includes
+the changed defaults and system load. Earlier engine measurements below used different cache sizes and scheduling.
+No deliberate VRAM pressure was applied in the December 30 runs.
+
 ## Mistral 5 Nano prompts past 16K tokens (2026-12-24, B580)
 
 Same machine, installer settings: 98,304-token capacity, MTP head loaded, 4 GiB of RAM left to the system. One cold prompt

@@ -14,6 +14,11 @@
 using namespace ink;
 
 int main() {
+    static_assert(mistral5::expert_gpu_mb(0, 256) == 256);
+    static_assert(mistral5::expert_gpu_mb(2559, 256) == 0);
+    static_assert(mistral5::expert_gpu_mb(2560, 256) == 256);
+    static_assert(mistral5::expert_gpu_mb(5632, 256) == 3328);
+    static_assert(mistral5::expert_gpu_mb(5632, 0) == 3584);
     // A broad layer benefits from extra slots more than a single hot expert.
     // Keep an unprofiled layer's share, skip dense layers, never round up.
     const std::vector<size_t> slots{10, 0, 10, 20};

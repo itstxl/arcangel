@@ -1,6 +1,7 @@
 #include <chrono>
 #include "mistral5_experts.h"
 #include "mistral5_cpu.h"
+#include "device.h"
 
 #include "quant.h"
 
@@ -272,7 +273,7 @@ struct ExpertStore::Impl {
             tier.per_chunk = chunk_bytes / frame;
             for (size_t left = n; left; left -= std::min(left, tier.per_chunk)) {
                 const size_t bytes = std::min(left, tier.per_chunk) * frame;
-                auto * data = t == vram ? sycl::malloc_device<uint8_t>(bytes, queue) : sycl::malloc_host<uint8_t>(bytes, queue);
+                auto * data = t == vram ? sycl::malloc_device<uint8_t>(bytes, queue) : host_alloc_large(queue, bytes);
                 if (!data) {
                     release();
                     throw std::runtime_error(t == ram ? "mistral5: cannot pin the expert RAM cache (lower ARCANGEL_MISTRAL5_RAM_MB)"
@@ -295,9 +296,12 @@ struct ExpertStore::Impl {
         std::ranges::fill(raw, 0);  // the readers may be gone
         settle();
         queue.wait();
-        for (auto & t : tiers) {
-            for (auto * c : t.chunks) sycl::free(c, queue);
-            t.chunks.clear();
+        for (const int t : {ram, vram}) {
+            for (auto * c : tiers[t].chunks) {
+                if (t == ram) host_free_large(queue, c);
+                else sycl::free(c, queue);
+            }
+            tiers[t].chunks.clear();
         }
         if (scratch) sycl::free(scratch, queue);
         scratch = nullptr;
@@ -1120,6 +1124,7 @@ struct ExpertStream {
             bank.consumed = mark();
         };
         bool idle = (bool) idle_work;
+        auto moved = std::chrono::steady_clock::now();
         while (to_run) {
             const auto t = Clock::now();
             while (!queued.empty() && done(queued.front())) queued.pop_front();
@@ -1145,7 +1150,12 @@ struct ExpertStream {
                 else break;
                 progress = true;
             }
-            if (!progress) std::this_thread::sleep_for(std::chrono::microseconds(20));
+            const auto now = std::chrono::steady_clock::now();
+            if (progress) moved = now;
+            else if (now - moved > std::chrono::seconds(10)) {  // throws if the device was lost
+                cache.queue.wait_and_throw();
+                moved = now;
+            } else std::this_thread::sleep_for(std::chrono::microseconds(20));
         }
         // Guesses still on their way for this layer are of no use any more.
         for (auto & b : banks) if (b.cache == &cache && !b.running) {

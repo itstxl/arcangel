@@ -160,8 +160,9 @@ each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt re
 
 A 95B-parameter mixture of experts (512 experts, 10 per token, ~7B active) with hybrid attention (Gated DeltaProduct
 and sparse attention); text preview. ArcAngel caches experts on the card and in system RAM and reads the rest from
-SSD, with the CPU computing some of the misses; on a B580, IQ2_XXS measured ~43.5 tok/s on fresh code and
-526–538 tok/s reading a 4,096-token prompt in separate tests.
+SSD, with the CPU computing some of the misses. On an Arc B580, the streaming API now writes **51.3 tok/s on
+IQ2_XXS and 45.9 tok/s on Seraph**. Both read about 8,000 tokens in four seconds. Seraph previously wrote about
+15 tok/s and took 76 seconds to read the same prompt on a busier desktop.
 
 <details>
 <summary><b>Performance and recipes</b></summary>
@@ -172,12 +173,12 @@ layer at Q4 and IQ2_XXS for the rest, with CPU offload on by default.
 | | IQ2_XXS (`--setup nano-xxs`) | Seraph (`--setup nano-hybrid`) |
 |---|---|---|
 | Model files | 27.0 GiB + 3.3 GiB MTP head | 34.9 GiB + 3.3 GiB MTP head |
-| Prompt reading (100 tokens) | 146–154 tok/s | 99–102 tok/s |
-| Prompt reading (2,000 tokens) | 1,225–1,384 tok/s | 857–970 tok/s |
-| Prompt reading (8,192 tokens) | **1,967–2,043 tok/s** | **1,855–2,072 tok/s** |
-| Prompt reading (32,768 tokens) | 1,614 tok/s | 1,485 tok/s |
-| Writing fresh text (four prompts, MTP) | **79 tok/s** | **66 tok/s** |
-| Writing after an 8K prompt | 61 tok/s | 55 tok/s |
+| Prompt reading (~130 tokens) | 152 tok/s | 97 tok/s |
+| Prompt reading (~2,060 tokens) | 1,007 tok/s | 702 tok/s |
+| Prompt reading (~7,950 tokens) | **1,993 tok/s** | **1,956 tok/s** |
+| Prompt reading (~31,890 tokens) | 1,485 tok/s | 1,454 tok/s |
+| Writing fresh text (four prompts, MTP) | **51.3 tok/s** | **45.9 tok/s** |
+| Writing after ~7,950 tokens | 38.6 tok/s | 36.2 tok/s |
 
 **Seraph coding quality:** on EvalPlus HumanEval, Seraph matched Q4 on the extended tests while its single model file
 is 70.2% of Q4's size. These are 164 Python tasks, not a measure of every coding workload.
@@ -190,11 +191,11 @@ is 70.2% of Q4's size. These are 164 Python tasks, not a measure of every coding
 Both used greedy decoding, low reasoning effort, 8,192 context and a 6,144-token output cap; four Seraph responses
 and three Q4 responses reached the cap. One task is 0.61 percentage points, so the base-score difference is small.
 
-Speeds are measured in the engine with the installer's settings: 96K context capacity, MTP drafting on, automatic cache
-sizes, greedy decoding, on a Ryzen 5 5600X in its power-saver profile. Replies through the API run somewhat slower.
-Prompts are code read from scratch; fresh text averages C, Python, Rust and prose answers of 200 tokens each. The
-longest prompt tested, 90,112 tokens, reads at 1,224 tok/s on IQ2_XXS. Copy drafting makes replies that repeat the prompt
-faster still. The coding scores were measured on v1.3.0, before these speedups. More measurements and quality checks:
+Measured through the local streaming chat API on a Ryzen 5 5600X with 98,304 tokens of context, automatic cache
+sizes, MTP and copy drafting, and greedy decoding. Prompt speed includes time to first text. Fresh writing uses the
+harmonic mean of C, Python, Rust and prose replies, capped at 220 tokens each. Other GPU workloads can reduce the
+automatic chunk size and throughput. Avoid filling VRAM while Nano is running on a display GPU, as the driver can reset.
+The coding scores were measured on v1.3.0, before these speedups. More measurements and quality checks:
 [PERF.md](PERF.md).
 
 | GPU | Memory | Default | Quality | Context | Tested |

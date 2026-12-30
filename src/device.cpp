@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -51,6 +54,55 @@ void host_free_raw(const sycl::context & ctx, void * p) {
     static const auto release = (ze_free_fn) ze_sym("zeMemFree");
     if (!alloc || !release) sycl::free(p, ctx);  // it came from sycl::malloc_host
     else release(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), p);
+}
+
+namespace {
+std::mutex large_mutex;
+std::map<const uint8_t *, size_t> large;  // host_alloc_large's own mappings
+}  // namespace
+
+uint8_t * host_alloc_large(const sycl::queue & q, size_t bytes) {
+    static const char * own = getenv("ARCANGEL_HOST_PAGES");
+    constexpr size_t page = size_t{2} << 20;
+    if ((own && atoi(own) == 0) || q.get_backend() != sycl::backend::ext_oneapi_level_zero)
+        return sycl::malloc_host<uint8_t>(bytes, q);
+    bytes = (bytes + page - 1) / page * page;
+    // Aligned, so that huge pages back all of it: the driver maps those with single entries.
+    void * map = mmap(nullptr, bytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (map == MAP_FAILED) return nullptr;
+    auto * start = (uint8_t *) map, * p = (uint8_t *) (((uintptr_t) map + page - 1) / page * page);
+    if (p > start) munmap(start, p - start);
+    if (start + page > p) munmap(p + bytes, start + page - p);
+    madvise(p, bytes, MADV_HUGEPAGE);
+    madvise(p, bytes, MADV_DONTFORK);
+    if (madvise(p, bytes, MADV_POPULATE_WRITE) != 0 && errno != EINVAL) {  // EINVAL: before Linux 5.14
+        munmap(p, bytes);
+        return nullptr;
+    }
+    try {
+        sycl::ext::oneapi::experimental::prepare_for_device_copy(p, bytes, q);
+    } catch (const sycl::exception &) {
+        munmap(p, bytes);
+        return sycl::malloc_host<uint8_t>(bytes, q);
+    }
+    std::lock_guard lock(large_mutex);
+    large[p] = bytes;
+    return p;
+}
+
+void host_free_large(const sycl::queue & q, uint8_t * p) {
+    if (!p) return;
+    size_t bytes = 0;
+    {
+        std::lock_guard lock(large_mutex);
+        if (const auto it = large.find(p); it != large.end()) bytes = it->second, large.erase(it);
+    }
+    if (!bytes) return sycl::free(p, q);
+    try {
+        sycl::ext::oneapi::experimental::release_from_device_copy(p, q);
+    } catch (const sycl::exception &) {
+    }
+    munmap(p, bytes);
 }
 
 namespace {
