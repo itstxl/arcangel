@@ -13,6 +13,7 @@
 #include "tp_engine.h"
 #include "vision.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -48,7 +49,22 @@ sycl::context shared_context(const std::vector<sycl::device> & dv) {
     return ctxs->back().second;
 }
 
+// The experts' shared memory, imported into this process's context (ink_open_card)
+struct Imported {
+    sycl::context ctx;
+    std::vector<void *> ps;
+    explicit Imported(const sycl::context & c) : ctx(c) {}
+    void add(void * p, size_t bytes) {
+        ink::host_import(ctx, p, bytes);
+        ps.push_back(p);
+    }
+    ~Imported() {
+        for (void * p : ps) ink::host_free_raw(ctx, p);
+    }
+};
+
 struct Handle {
+    std::unique_ptr<Imported> imported;  // declared first: the model and engine below read it
     std::shared_ptr<Shared> shared;  // ink_open_shared (declared first: outlives the model and engine below)
     std::unique_ptr<ink::GgufFile> file;
     sycl::queue q;
@@ -220,6 +236,43 @@ int ink_open_shared(const char * path, int n, const int * devs, const int * n_ct
     });
 }
 
+// One card of several, each in a process of its own (server/card_worker.py): a card the driver lost cannot be used again
+// by the process that lost it, but a new process can. The experts lie in memory the processes share: mem, ink_pool_bytes
+// long, from the caller (page-aligned); filled: 0 for the first process, which loads them, 1 once that one is open.
+// The process must see only its own card (ZE_AFFINITY_MASK). Returns a normal engine handle, or null (ink_error).
+long long ink_pool_bytes(const char * path) {
+    long long n = -1;
+    guarded([&] {
+        n = (long long) ink::qwen4::Model::pool_bytes(path);
+        return 0;
+    });
+    return n;
+}
+
+void * ink_open_card(const char * path, int n_ctx, int prompt_chunk, int kv_bits, void * mem, long long bytes, int filled) {
+    void * out = nullptr;
+    guarded([&] {
+        const std::vector<sycl::device> gpus = ink::level_zero_gpus();
+        if (gpus.size() != 1) throw std::runtime_error("ink_open_card: the process must see one card (ZE_AFFINITY_MASK), it sees " +
+                                                       std::to_string(gpus.size()));
+        auto h = std::make_unique<Handle>();
+        h->q = ink::make_queue();
+        ink::qwen4::HostPool pool;
+        pool.base = (uint8_t *) mem;
+        pool.bytes = (size_t) bytes;
+        pool.filled = filled != 0;
+        h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path, 0, 1, nullptr, &pool);
+        // imported once loaded (writing imported memory is slow), weight by weight (the driver refuses one 13 GiB piece,
+        // and a copy never crosses from one import into the next)
+        h->imported = std::make_unique<Imported>(h->q.get_context());
+        for (const auto & [p, n] : pool.parts) h->imported->add(p, n);
+        h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
+        out = h.release();
+        return 0;
+    });
+    return out;
+}
+
 void ink_close(void * hp) { delete (Handle *) hp; }
 
 int ink_n_vocab(void * hp) {
@@ -272,6 +325,11 @@ int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) 
 }
 // free device memory now (MiB), the whole card's (other processes included)
 int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_device()).free_bytes >> 20); }
+// Qwen4: experts per layer the hot-expert cache holds, sized from the free memory when the engine opened; -1: other models
+int ink_cache_slots(void * hp) {
+    const auto * h = (Handle *) hp;
+    return h && h->q4 ? h->q4->cache_slots() : -1;
+}
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
@@ -781,6 +839,25 @@ int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * 
         auto * h = (Handle *) hp;
         if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
         h->q4->state_load(id, toks, n, src);
+        return 0;
+    });
+}
+// images: the rotary positions a state blob leaves out (Runner::state_rope). out holds 1 + 3 * pool ints (ink_kv_layout
+// out[4]); returns how many were written. Set them after ink_state_load.
+int ink_state_rope(void * hp, int id, int32_t * out) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        const auto r = h->q4->state_rope(id);
+        std::copy(r.begin(), r.end(), out);
+        return (int) r.size();
+    });
+}
+int ink_state_set_rope(void * hp, int id, const int32_t * r, int n) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_set_rope(id, std::vector<int32_t>(r, r + n));
         return 0;
     });
 }

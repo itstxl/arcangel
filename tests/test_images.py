@@ -226,7 +226,7 @@ def test_one_image_is_encoded_at_a_time():
     e = encoder()
     e.h, e.lock, e.lib, e.cache = 1, threading.Lock(), SimpleNamespace(ink_image_encode=ink_image_encode), images.OrderedDict()
     ims = [images.Image(np.asarray(solid((i, 0, 0))), 32) for i in range(2)]
-    ts = [threading.Thread(target=e.rows, args=(im, k)) for k, im in enumerate(ims)]
+    ts = [threading.Thread(target=e.rows, args=(im, SimpleNamespace(lib=e.lib, h=k))) for k, im in enumerate(ims)]
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert worst == [1, 1]
@@ -252,6 +252,30 @@ def test_what_the_engine_gets():
     assert got["rows"] == list(range(16)) and got["rope"] == lay.rope[1:].ravel().tolist() and got["next"] == lay.next
     e.prefill_images(toks, 5, lay)  # from inside the image: its remaining rows
     assert got["rows"] == list(range((5 - 3) * 4, 16)) and got["at"] == [0, 1]
+
+
+def test_a_conversation_with_images_goes_to_disk_when_the_library_can():
+    im = images.Image(np.asarray(solid("red")), 32)
+    t = srv.disk_tokens([5, im.id, 7])
+    assert t.dtype == np.int64 and t.tolist() == [5, im.id, 7]
+    e = srv.Engine.__new__(srv.Engine)
+    e.h, e.tokens, e.prompt_len, e.device = 1, [5, im.id, 7], 3, None
+    saved = []
+    e.cache = SimpleNamespace(min_tokens=1, metrics=None, save=lambda eng, toks, why, card: saved.append(toks.tolist()))
+    e.lib = SimpleNamespace()  # an older library: no ink_state_rope
+    e.save_to_disk("test")
+    assert saved == []
+    e.lib.ink_state_rope = None
+    e.save_to_disk("test")
+    assert saved == [[5, im.id, 7]]
+
+
+def test_a_saved_image_is_the_pad_token_to_the_engine():
+    e = srv.Engine.__new__(srv.Engine)
+    e.h, e.image_id, e.check, got = 1, PAD, lambda rc: rc, []
+    e.lib = SimpleNamespace(ink_state_load=lambda h, snap, t, n, src: got.append(t[:n]) or 0)
+    e.state_load(8, np.array([5, -(2**61), -(2**61), 7]), np.zeros(8, np.uint8))
+    assert got == [[5, PAD, PAD, 7]]
 
 
 def test_copy_drafts_stop_at_an_image():
@@ -323,3 +347,20 @@ def test_http_without_mmproj_the_request_goes_on_as_it_came(post):
     body = user(part("http://example.com/x.png"))
     assert post(body)[0] == 200
     assert post.server.seen == [(body, None)]
+
+
+def test_a_card_process_opens_the_projector_itself():
+    """A card in its own process (card_worker.CardLib) gets the projector's path, and encodes through its own library."""
+    calls = []
+    lib = SimpleNamespace(open_images=lambda path, threads, side: calls.append(("open", path, threads, side)) or 1,
+                          ink_image_init=lambda h, n: calls.append(("init", h, n)) or 0,
+                          ink_image_encode=lambda h, v, rgb, w, hh, out: calls.append(("encode", h, w, hh)) or 1,
+                          ink_prefill_images=lambda *a: 0, ink_error=lambda: b"")
+    e = encoder()
+    e.h, e.path, e.threads, e.lock, e.cache = 99, "/m/mmproj.gguf", 4, threading.Lock(), images.OrderedDict()
+    eng = SimpleNamespace(lib=lib, h=7, check=lambda rc: rc)
+    e.attach(eng)
+    assert calls == [("open", "/m/mmproj.gguf", 4, 32), ("init", 7, 4)]
+    e.rows(images.Image(np.asarray(solid("red")), 32), eng)
+    assert calls[-1] == ("encode", 7, 128, 96)
+
