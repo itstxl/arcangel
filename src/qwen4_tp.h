@@ -10,6 +10,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <functional>
@@ -36,6 +37,7 @@ public:
     void image_init(int n_embd) override;
     const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) override;
     int batch_cap() const override { return eng_[0]->batch_cap(); }
+    int cache_slots() const override { return std::min(eng_[0]->cache_slots(), eng_[1]->cache_slots()); }
     const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) override;
     std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) override;
     void commit(int keep) override;

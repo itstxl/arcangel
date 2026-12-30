@@ -122,6 +122,7 @@ public:
     // here (no such memory, or a small image, which the CPU encodes as fast), encode on the CPU
     virtual bool encode_image(vision::Encoder &, const uint8_t *, int, int, float *) { return false; }
     virtual int batch_cap() const = 0;
+    virtual int cache_slots() const = 0;  // experts per layer the hot-expert cache holds in VRAM (sized at open)
     virtual const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) = 0;
     virtual std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) = 0;
     virtual void commit(int keep) = 0;
@@ -200,6 +201,7 @@ public:
     bool encode_image(vision::Encoder & e, const uint8_t * rgb, int w, int h, float * out) override;
     const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) override;
     int batch_cap() const override { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
+    int cache_slots() const override { return slots_; }
 
     // Speculative decoding with the MTP block (greedy). verify(): tokens[0..n) (n <= spec_max()) at pos0 through the
     // trunk, logits after every one ([n][vocab]); the recurrent state after each token is kept so commit(keep) can

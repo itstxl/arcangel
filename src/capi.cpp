@@ -272,6 +272,11 @@ int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) 
 }
 // free device memory now (MiB), the whole card's (other processes included)
 int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_device()).free_bytes >> 20); }
+// Qwen4: experts per layer the hot-expert cache holds, sized from the free memory when the engine opened; -1: other models
+int ink_cache_slots(void * hp) {
+    const auto * h = (Handle *) hp;
+    return h && h->q4 ? h->q4->cache_slots() : -1;
+}
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
