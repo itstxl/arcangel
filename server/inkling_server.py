@@ -51,6 +51,24 @@ def version_string():
         sha = branch = None
     return f"{__version__} ({branch} {sha})" if sha else __version__
 
+
+def model_disk_gib(path):
+    """On-disk footprint of the model: one file, or all shards of a split GGUF (the path names a shard)."""
+    try:
+        base = re.sub(r"(-\d{5}-of-\d{5})(\.gguf)?$", "", path)
+        files = [path]
+        if base != path:
+            d = os.path.dirname(base) or "."
+            prefix = os.path.basename(base) + "-"
+            shards = sorted(f for f in os.listdir(d)
+                            if f.startswith(prefix) and re.search(r"-\d{5}-of-\d{5}(\.gguf)?$", f))
+            if shards:
+                files = [os.path.join(d, f) for f in shards]
+        return sum(os.path.getsize(f) for f in files) / 2**30
+    except OSError:
+        return 0.0
+
+
 TEMPLATE_SHA256 = (HERE / "chat_template.sha256").read_text(encoding="ascii").strip()
 
 # special tokens of the Inkling 2 vocabulary
@@ -1351,9 +1369,19 @@ class Server:
 
             self.vision = images.Encoder(ctypes.CDLL(str(lib)), mmproj, args.image_max_tokens,
                                          int(os.environ.get("ARCANGEL_IMAGE_THREADS", "0") or 0))
+        self.version = version_string()
+        # Startup header, most significant first: identity and the model being loaded, then the engine's
+        # own status lines as it opens, then the ready line, then the listen line last. The ready line
+        # keeps the effective options because the engine may adjust them at open; the header above shows
+        # what was asked for.
+        name_note = f", serving as {args.name}" if getattr(args, "name", None) else ""
+        chunk_note = f", prompt chunk {args.chunk}" if args.chunk else ""
+        print(f"ArcAngel {self.version}: starting, model {args.model} ({model_disk_gib(args.model):.1f} GiB on disk)"
+              f"{name_note}, context {args.n_ctx}, {args.kv_bits}-bit KV cache{chunk_note}", flush=True)
+        if self.vision is not None:
+            print(f"images: on ({Path(mmproj).name}, up to {self.vision.max_tokens} tokens an image)", flush=True)
         t0 = time.time()
         devices = list(getattr(args, "devices", None) or [])
-        self.version = version_string()
         if len(devices) > 1:
             if not self.qwen4:
                 raise ValueError("--devices: several cards in one process are for Qwen4 models")
@@ -1387,7 +1415,6 @@ class Server:
             for e in self.engines:
                 e.image_id = self.tok.token_to_id("<|image_pad|>")
                 e.enable_images(self.vision)
-            print(f"images: on ({Path(mmproj).name}, up to {self.vision.max_tokens} tokens an image)", flush=True)
         self.model_info = {
             "id": args.name,
             "object": "model",
