@@ -254,6 +254,30 @@ def test_what_the_engine_gets():
     assert got["rows"] == list(range((5 - 3) * 4, 16)) and got["at"] == [0, 1]
 
 
+def test_a_conversation_with_images_goes_to_disk_when_the_library_can():
+    im = images.Image(np.asarray(solid("red")), 32)
+    t = srv.disk_tokens([5, im.id, 7])
+    assert t.dtype == np.int64 and t.tolist() == [5, im.id, 7]
+    e = srv.Engine.__new__(srv.Engine)
+    e.h, e.tokens, e.prompt_len, e.device = 1, [5, im.id, 7], 3, None
+    saved = []
+    e.cache = SimpleNamespace(min_tokens=1, metrics=None, save=lambda eng, toks, why, card: saved.append(toks.tolist()))
+    e.lib = SimpleNamespace()  # an older library: no ink_state_rope
+    e.save_to_disk("test")
+    assert saved == []
+    e.lib.ink_state_rope = None
+    e.save_to_disk("test")
+    assert saved == [[5, im.id, 7]]
+
+
+def test_a_saved_image_is_the_pad_token_to_the_engine():
+    e = srv.Engine.__new__(srv.Engine)
+    e.h, e.image_id, e.check, got = 1, PAD, lambda rc: rc, []
+    e.lib = SimpleNamespace(ink_state_load=lambda h, snap, t, n, src: got.append(t[:n]) or 0)
+    e.state_load(8, np.array([5, -(2**61), -(2**61), 7]), np.zeros(8, np.uint8))
+    assert got == [[5, PAD, PAD, 7]]
+
+
 def test_copy_drafts_stop_at_an_image():
     d = srv.PromptLookupDrafter([1, 2, 3, 4, 5, 6, 7, 8, 9, -5, -5, 1], min_match=8)
     for t in (2, 3, 4, 5, 6, 7, 8):

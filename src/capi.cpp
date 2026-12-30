@@ -13,6 +13,7 @@
 #include "tp_engine.h"
 #include "vision.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -272,6 +273,11 @@ int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) 
 }
 // free device memory now (MiB), the whole card's (other processes included)
 int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_device()).free_bytes >> 20); }
+// Qwen4: experts per layer the hot-expert cache holds, sized from the free memory when the engine opened; -1: other models
+int ink_cache_slots(void * hp) {
+    const auto * h = (Handle *) hp;
+    return h && h->q4 ? h->q4->cache_slots() : -1;
+}
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
@@ -781,6 +787,25 @@ int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * 
         auto * h = (Handle *) hp;
         if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
         h->q4->state_load(id, toks, n, src);
+        return 0;
+    });
+}
+// images: the rotary positions a state blob leaves out (Runner::state_rope). out holds 1 + 3 * pool ints (ink_kv_layout
+// out[4]); returns how many were written. Set them after ink_state_load.
+int ink_state_rope(void * hp, int id, int32_t * out) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        const auto r = h->q4->state_rope(id);
+        std::copy(r.begin(), r.end(), out);
+        return (int) r.size();
+    });
+}
+int ink_state_set_rope(void * hp, int id, const int32_t * r, int n) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_set_rope(id, std::vector<int32_t>(r, r + n));
         return 0;
     });
 }
