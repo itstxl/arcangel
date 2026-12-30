@@ -93,6 +93,10 @@ GPU reads them from system RAM over PCIe unless `Q4_CPU_IQ=1`. On a B580 with a 
 vs 78) and about even with copy + MTP drafting. A CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k:
 +4%). The start-up log (at the first request) says which path a model takes.
 
+BF16 dense weights (QUASAR-QAT) are quantised to Q8_0R at load time: a lossy conversion (int8 with an f16 scale per
+32 values), so a little precision is lost against keeping them BF16; in exchange they take about half the memory and
+bandwidth. `Q4_NO_REPACK=1` keeps the file's BF16 (the bf16 GEMM path handles those).
+
 ## Status (2026-12-05, overnight work)
 
 Engine (`src/qwen4.{h,cpp}`, separate from the Inkling engines; Inkling unchanged: test-forward MATCH, 84.5 tok/s):

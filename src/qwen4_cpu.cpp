@@ -17,7 +17,7 @@ namespace {
 
 // the repacked expert layouts of qwen4.cpp (lossless planes of the file's K-quant and IQ blocks)
 constexpr uint32_t IQ3_XXSR = 2018, IQ3_SR = 2021, IQ4_XSR = 2023;
-constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
+constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034, Q8_0E = 2035;
 
 inline void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
     if (j < 4) {
@@ -446,14 +446,39 @@ __attribute__((target("avx2,fma,f16c"))) void row_iq3_xxsr(const uint8_t * mat, 
     for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
 }
 
+// one row of a planar Q8_0E matrix: int8 values (32 per block), f16 scale per 32
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_q8(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32;
+    const uint8_t * vals = mat + (size_t) r * cols;
+    const uint8_t * scl = mat + (size_t) R * cols + (size_t) r * nb * 2;
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (size_t ib = 0; ib < nb; ++ib) {
+        const __m256i wv = _mm256_loadu_si256((const __m256i *) (vals + ib * 32));
+        const __m256i ws = _mm256_sign_epi8(wv, wv);
+        const __m256 d = _mm256_set1_ps(h2f(scl + ib * 2));
+        for (int t = 0; t < nt; ++t) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), ones);
+            acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(d, _mm256_broadcast_ss(x[t].d + ib)), acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
+}
+
 template <int nt> void row_dot_t(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
     if (fmt == Q4_KE) row_q45<false, nt>(mat, R, cols, r, x, out);
     else if (fmt == Q5_KE) row_q45<true, nt>(mat, R, cols, r, x, out);
     else if (fmt == IQ4_XSR) row_iq4_xsr<nt>(mat, R, cols, r, x, out);
     else if (fmt == IQ3_SR) row_iq3_sr<nt>(mat, R, cols, r, x, out);
     else if (fmt == IQ3_XXSR) row_iq3_xxsr<nt>(mat, R, cols, r, x, out);
+    else if (fmt == Q8_0E) row_q8<nt>(mat, R, cols, r, x, out);
     else row_q6<nt>(mat, R, cols, r, x, out);
 }
+
+inline bool fmt_ok(uint32_t f) { return f == Q4_KE || f == Q5_KE || f == Q6_KE || f == Q8_0E || f == IQ4_XSR || f == IQ3_SR || f == IQ3_XXSR; }
 
 void row_dot(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, int nt, const XK * x, float * out) {
     switch (nt) {
@@ -498,8 +523,7 @@ __attribute__((target("avx2,fma"))) void quant_k(const float * v, int n, int8_t 
 }  // namespace
 
 bool CpuMoe::supports(uint32_t g, uint32_t d) {
-    auto ok = [](uint32_t f) { return f == Q4_KE || f == Q5_KE || f == Q6_KE || f == IQ4_XSR || f == IQ3_SR || f == IQ3_XXSR; };
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && ok(g) && ok(d);
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && fmt_ok(g) && fmt_ok(d);
 }
 
 CpuMoe::CpuMoe(int threads) {
@@ -585,6 +609,7 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
             }
             for (int r = r0; r < r0 + RC; ++r) {
                 float gv[4] = {}, uv[4] = {};
+                // rows2 only knows Q4_KE / Q5_KE; anything else (Q6_KE, Q8_0E) goes through row_dot
                 if (old_ || (L.gfmt != Q4_KE && L.gfmt != Q5_KE)) {
                     row_dot(L.gfmt, g, FF, D, r, nt, xk, gv);
                     row_dot(L.gfmt, u, FF, D, r, nt, xk, uv);
