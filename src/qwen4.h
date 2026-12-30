@@ -122,6 +122,7 @@ public:
     // here (no such memory, or a small image, which the CPU encodes as fast), encode on the CPU
     virtual bool encode_image(vision::Encoder &, const uint8_t *, int, int, float *) { return false; }
     virtual int batch_cap() const = 0;
+    virtual int cache_slots() const = 0;  // experts per layer the hot-expert cache holds in VRAM (sized at open)
     virtual const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) = 0;
     virtual std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) = 0;
     virtual void commit(int keep) = 0;
@@ -129,6 +130,9 @@ public:
     virtual int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed) = 0;
     virtual std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) = 0;
     virtual int spec_max() const = 0;
+    // a prompt read in several calls (the server pauses long prompts between them): true skips the expert-cache
+    // refresh at the end of each prefill until the last one (set false before it); no-op where there is none
+    virtual void defer_refresh(bool) {}
     virtual bool has_mtp() const = 0;
     virtual void save(int id) = 0;
     virtual int restore(int id) = 0;
@@ -151,6 +155,10 @@ public:
         throw std::runtime_error("qwen4: no session cache here");
     }
     virtual void state_save(int id, void * dst) { (void) id, (void) dst; throw std::runtime_error("qwen4: no session cache here"); }
+    // what a state blob leaves out of a conversation with images: {rope_delta, the (t, h, w) rotary positions of the
+    // incomplete last block's tokens}; state_set_rope puts it into the snapshot state_load made
+    virtual std::vector<int32_t> state_rope(int) const { throw std::runtime_error("qwen4: no session cache here"); }
+    virtual void state_set_rope(int, const std::vector<int32_t> &) { throw std::runtime_error("qwen4: no session cache here"); }
     virtual void state_load(int id, const int32_t * toks, int n, const void * src) {
         (void) id, (void) toks, (void) n, (void) src;
         throw std::runtime_error("qwen4: no session cache here");
@@ -200,6 +208,7 @@ public:
     bool encode_image(vision::Encoder & e, const uint8_t * rgb, int w, int h, float * out) override;
     const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0, const ImagePrompt & im) override;
     int batch_cap() const override { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
+    int cache_slots() const override { return slots_; }
 
     // Speculative decoding with the MTP block (greedy). verify(): tokens[0..n) (n <= spec_max()) at pos0 through the
     // trunk, logits after every one ([n][vocab]); the recurrent state after each token is kept so commit(keep) can
@@ -214,6 +223,7 @@ public:
     int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed) override;
     std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) override;
     int spec_max() const override { return SPEC_MAX_; }
+    void defer_refresh(bool on) override { defer_refresh_ = on; }
     bool has_mtp() const override { return m_.hp.has_mtp; }
 
     // Prompt-cache snapshots (host memory): the state that is not positional (DeltaNet state, convolution histories,
@@ -231,6 +241,8 @@ public:
     void rows_write(int p0, int p1, int b0, int b1, const void * src) override;
     void state_save(int id, void * dst) override;
     void state_load(int id, const int32_t * toks, int n, const void * src) override;
+    std::vector<int32_t> state_rope(int id) const override;
+    void state_set_rope(int id, const std::vector<int32_t> & r) override;
     int restore_pos_probe() const override { return (int) toks_.size(); }  // the tokens the engine has processed
 
     // debugging: called with (name-layer, device pointer, floats) at each reference tensor (after a wait)
@@ -380,6 +392,8 @@ private:
     std::vector<ExpertSizes> esz_;
     size_t max_expert_ = 0;
     int slots_ = 0, since_refresh_ = 0;
+    bool defer_refresh_ = false;  // see Runner::defer_refresh
+    int deferred_n_ = 0;          // prompt tokens read since the last refresh while it was deferred
     long hits_ = 0, misses_ = 0;
     std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_) of the hot-expert cache
     // Lending: slots [S1_, slots_) of every layer live in one region (cache2_[il] into it) that a long prompt borrows
