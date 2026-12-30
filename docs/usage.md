@@ -46,8 +46,11 @@ and stashed conversations are gone, so its prompt is read in full.
 
 `/health`, `/stats`, `/metrics`, `/v1/models` and `/tokenize` answer while asleep without waking it, and do not count
 as activity. If the model cannot be loaded again, for example because another program now uses the card's memory,
-the request gets a 503 and the server stays asleep. The next request tries again. `/stats` has `"sleeping": true`, and
-`/metrics` has `arcangel_sleeping`, `arcangel_sleeps_total`, `arcangel_wakes_total` and `arcangel_wake_seconds`.
+the request gets a 503 and the server stays asleep. The next request tries again. If it loads but less memory is free than
+before, Qwen4's expert cache comes back smaller and decoding is slower; the log then says `wake: WARNING` with both
+sizes. The size is chosen again at each wake, so it recovers at the next one if the memory is free by then; if it stays
+small, restart the server. `/stats` has `"sleeping": true`, and `/metrics` has `arcangel_sleeping`,
+`arcangel_sleeps_total`, `arcangel_wakes_total` and `arcangel_wake_seconds`.
 
 ## Monitoring
 

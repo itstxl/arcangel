@@ -51,6 +51,8 @@ Qwen4 prompt snapshots on a real card (a restored snapshot continues like the un
 stashes: a stashed conversation overwritten by another and restored must continue exactly as the uninterrupted one.
 On a card nothing else uses, `tests/sleep_cycle.py --model $M` closes and reopens the engine ten times (what
 `--sleep-idle-seconds` does) and fails if free VRAM drifts down, which would mean a leak on close.
+With `--auto-cache` (and the server's `--n-ctx` / `--kv-bits`) it checks instead that Qwen4's automatic expert cache keeps
+its size across reopens.
 
 <details><summary>Repository layout</summary>
 

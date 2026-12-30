@@ -110,6 +110,9 @@ class Engine:
         if hasattr(L, "ink_free_mb"):
             L.ink_free_mb.argtypes = [ctypes.c_void_p]
             L.ink_free_mb.restype = ctypes.c_int
+        if hasattr(L, "ink_cache_slots"):
+            L.ink_cache_slots.argtypes = [ctypes.c_void_p]
+            L.ink_cache_slots.restype = ctypes.c_int
         # what reopening needs after a sleep (release / attach)
         self.model, self.chunk_arg, self.kv_bits_arg, self.stash_ram_gb_arg = model, chunk, kv_bits, stash_ram_gb
         self.dspark_path, self.dflash2_dir = dspark_path, dflash2_dir
@@ -235,6 +238,14 @@ class Engine:
         if self.h is None or not hasattr(self.lib, "ink_free_mb"):
             return None
         return self.lib.ink_free_mb(self.h)
+
+    def cache_slots(self):
+        """Qwen4: experts per layer in the VRAM cache, which each open sizes from the free VRAM; None if unknown, closed
+        or another model."""
+        if self.h is None or not hasattr(self.lib, "ink_cache_slots"):
+            return None
+        n = self.lib.ink_cache_slots(self.h)
+        return n if n >= 0 else None
 
     def release(self):
         """Close the handle (ink_close: the model, K/V cache and drafters leave the card) and forget the prompt cache.
@@ -1463,6 +1474,7 @@ class Server:
     # /stats, /v1/models and /tokenize neither wake the server nor count as activity.
     asleep = False
     active = 0  # chat completions inside resident() (queued ones included): the server never sleeps under them
+    full_slots = None  # each engine's cache_slots() before the first sleep, what a wake is compared with
     residency = None  # the condition guarding asleep / active / last_active (None: tests building a bare Server)
 
     @contextlib.contextmanager
@@ -1504,6 +1516,8 @@ class Server:
     def _sleep(self, idle):
         """Under residency: close every engine."""
         before = self.engines[0].free_mb()
+        if self.full_slots is None:
+            self.full_slots = [e.cache_slots() for e in self.engines]
         for e in self.engines:
             e.release()
         self.asleep = True
@@ -1540,6 +1554,20 @@ class Server:
         free = self.engines[0].free_mb()
         note = f", {free} MiB free on the card" if free is not None else ""
         print(f"wake: engines ready in {dt:.1f} s{note}", flush=True)
+        self._check_slots()
+
+    def _check_slots(self):
+        """After a wake: say so when an expert cache came back clearly smaller than before the first sleep. Less free VRAM
+        (another program, or memory the driver still holds) shrinks it without an error, and decoding is slower until
+        the engine opens again with the memory free. A few slots of difference are normal."""
+        for e, full in zip(self.engines, self.full_slots or []):
+            now = e.cache_slots()
+            if full and now is not None and now < 0.9 * full:
+                card = f"device {e.device}: " if getattr(e, "device", None) is not None else ""
+                print(f"wake: WARNING: {card}the expert cache holds {now} experts per layer, {full} before the first "
+                      f"sleep: less VRAM was free, so decoding will be slower. The size is chosen again at each "
+                      f"wake: free the card's memory before the next one. If it stays small, restart the server",
+                      flush=True)
 
     def sleep_watchdog(self, idle_s):
         """A daemon thread closing the engines after idle_s seconds without chat completions."""

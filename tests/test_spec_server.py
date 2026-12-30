@@ -1215,6 +1215,7 @@ def make_sleepy(eng, fail_open=None, delay=0.0):
 
     eng.release, eng.open_handle, eng.attach = release, open_handle, attach
     eng.free_mb = lambda: None
+    eng.cache_slots = lambda: None
     return eng
 
 
@@ -1266,6 +1267,34 @@ def test_wake_once_for_concurrent_requests():
     assert seen == ["h1"] * 3 and not s.asleep and s.active == 0
     m = parse_metrics(s.metrics.render())
     assert m["arcangel_wakes_total"] == 1 and m["arcangel_wake_seconds_count"] == 1
+
+
+def test_wake_warns_when_the_expert_cache_shrank(capsys):
+    eng = make_sleepy(MockEngine(400, 512, lambda seq: 6))
+    s = make_sleepy_server(eng)
+    slots = [65]
+    eng.cache_slots = lambda: slots[0]
+
+    def cycle(n):
+        assert s.maybe_sleep(1, now=1e12)
+        slots[0] = n
+        with s.resident():
+            pass
+        return capsys.readouterr().out
+    assert "WARNING" not in cycle(63)  # normal drift
+    assert "holds 13 experts per layer, 65 before" in cycle(13)
+    assert "holds 13 experts per layer, 65 before" in cycle(13)  # compared with the first open, not the last
+    assert "WARNING" not in cycle(65)
+
+
+def test_cache_slots_of_other_models_and_older_libraries():
+    eng = srv.Engine.__new__(srv.Engine)
+    eng.h, eng.lib = "h0", SimpleNamespace(ink_cache_slots=lambda h: 65)
+    assert eng.cache_slots() == 65
+    eng.lib = SimpleNamespace(ink_cache_slots=lambda h: -1)  # not Qwen4
+    assert eng.cache_slots() is None
+    eng.lib = SimpleNamespace()  # a library without the call
+    assert eng.cache_slots() is None
 
 
 def test_sleep_and_wake_over_http():
