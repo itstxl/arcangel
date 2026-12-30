@@ -4215,6 +4215,8 @@ void Engine::state_load(int id, const int32_t * toks, int n, const void * src) {
         s += v->size();
     }
     sn.toks.assign(toks, toks + n);
+    if (rope_)  // as text: a token's rotary position is its cache position (a blob carries no image positions)
+        for (int t = n - n % h.idx_pool; t < n; ++t) sn.rope_tail.insert(sn.rope_tail.end(), 3, t);
     snaps_[id] = std::move(sn);
 }
 

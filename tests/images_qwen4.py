@@ -132,6 +132,16 @@ def main():
         e.check(e.lib.ink_restore(e.h, 1))
         e.logits[:] = first
         report("restored after another continuation", steps())
+        # a stashed conversation (ink_stash): its K/V rows, pooled keys and the image's rotary positions come back
+        # after a text prompt overwrote the whole cache from position 0
+        e.check(e.lib.ink_restore(e.h, 1))
+        e.check(e.lib.ink_stash(e.h, 1, 20))
+        e.check(e.lib.ink_restore(e.h, e.SNAP_ZERO))
+        e.prefill(list(range(1000, 1000 + len(toks) + 300)), 0)
+        e.check(e.lib.ink_restore(e.h, 20))
+        e.logits[:] = first
+        report("stashed, overwritten by text, restored", steps())
+        e.lib.ink_drop(e.h, 20)
         for name, lay in (("text positions", naive), ("rows and columns swapped", swapped)):
             read(lay, "ref")
             report(f"wrong on purpose: {name}", steps(), control=True)
