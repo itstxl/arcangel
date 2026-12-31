@@ -1421,7 +1421,8 @@ class Server:
         # what was asked for.
         name_note = f", serving as {args.name}" if getattr(args, "name", None) else ""
         chunk_note = f", prompt chunk {args.chunk}" if args.chunk else ""
-        print(f"ArcAngel {self.version}: starting, model {args.model} ({model_disk_gib(args.model):.1f} GiB on disk)"
+        ident = ", ".join(x for x in (gguf_arch(args.model), f"{model_disk_gib(args.model):.1f} GiB on disk") if x)
+        print(f"ArcAngel {self.version}: starting, model {args.model} ({ident})"
               f"{name_note}, context {args.n_ctx}, {args.kv_bits}-bit KV cache{chunk_note}", flush=True)
         if self.vision is not None:
             print(f"images: on ({Path(mmproj).name}, up to {self.vision.max_tokens} tokens an image)", flush=True)
