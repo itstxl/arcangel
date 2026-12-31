@@ -247,31 +247,76 @@ class Engine:
 
     def prefill(self, toks, pos0):
         beat_s = float(os.environ.get("ARCANGEL_PREFILL_HEARTBEAT", "10") or 0)
-        if len(toks) >= 8192 and beat_s > 0:
-            # ink_prefill is atomic from here (the engine chunks internally at --chunk), so long reads get a
-            # start announcement + a wall-clock heartbeat while the call blocks. The old variant's in-place
-            # per-chunk \r progress died with its Python-side chunk loop in the nightly rewrite; driving the
-            # chunks from Python again would re-chunk the engine call path -- semantic risk not worth
-            # cosmetics. Heartbeat = one print per window, ctypes releases the GIL so it runs during the call.
-            # ARCANGEL_PREFILL_HEARTBEAT = window seconds (default 10; 0 disables).
-            print(f"prefill: {len(toks):>7} tokens from pos {pos0:>7} (engine-chunked)...", flush=True)
-            t_beat = time.time()
-            stop = threading.Event()
-
-            def _beat():
-                while not stop.wait(beat_s):
-                    print(f"prefill: {'':>8} ...{time.time() - t_beat:5.2f} s elapsed", flush=True)
-
-            th = threading.Thread(target=_beat, daemon=True)
-            th.start()
-            arr = (ctypes.c_int32 * len(toks))(*toks)
-            try:
-                self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
-            finally:
-                stop.set()
-        else:
+        if len(toks) < 8192 or beat_s <= 0:
             arr = (ctypes.c_int32 * len(toks))(*toks)
             self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
+            return
+        # A long read is driven one --chunk piece at a time: the engine's own prefill loop steps the prompt in
+        # exactly these pieces, so the read is the same work -- the loop only hands the position back to
+        # Python after every piece. Print-only: the engine call takes the pieces it always took. The long
+        # read gets a start announcement + a wall-clock heartbeat while the pieces run.
+        # ARCANGEL_PREFILL_HEARTBEAT = window seconds (default 10; 0 disables).
+        n, chunk = pos0 + len(toks), max(64, int(getattr(self, "chunk", 0) or 2048))
+        print(f"prefill: {len(toks):>7} tokens from pos {pos0:>7} (chunked)...", flush=True)
+        t_beat = time.time()
+        stop = threading.Event()
+
+        def _beat():
+            while not stop.wait(beat_s):
+                print(f"prefill: {'':>8} ...{time.time() - t_beat:5.2f} s elapsed", flush=True)
+
+        threading.Thread(target=_beat, daemon=True).start()
+        pos, t0 = pos0, time.time()
+        prev_pos, prev_t = pos, t0  # recent-chunk window for the ETA on the counter line (below)
+        q_sxx = q_s3 = q_s4 = q_sxy = q_sx2y = 0.0  # quad-fit ETA state (tracker #4)
+        q_cnt = 0
+        try:
+            while pos < n:
+                end = n if n - pos < 2 * chunk else pos + chunk  # the last piece holds 1-2 chunks
+                arr = (ctypes.c_int32 * (end - pos))(*toks[pos - pos0:end - pos0])
+                self.check(self.lib.ink_prefill(self.h, arr, end - pos, pos, self.lp))
+                pos = end
+                # The per-chunk TOKEN COUNTER (user 2026-12-27, after digging the old format out of the
+                # 12-25 era logs: "prefill: 16384/183881 tokens (1615.3 tok/s)"): the number is the average
+                # since the read STARTED -- llama.cpp has no per-chunk prefill rate, so the plain "tk/s"
+                # matches that convention. Print-only; engine path untouched.
+                # ETA lives HERE, not on the 10 s beat line (user 2026-12-28 23:3x paste: the beat-line ETA
+                # went 10 s -> 12 s while 10 s passed). Estimator: least-squares quad fit t(x) = a*x + b*x^2
+                # over this read's own (committed tokens, elapsed) points; remaining = t(n) - t_now. The
+                # recent-chunk rate under-predicts (the rate decays as KV depth grows) and a cumulative
+                # average wobbles late; the quad shape is the physical one for attention prefill, and a/b
+                # re-calibrate per system and per task from live data, zero tunable constants (round-3
+                # replay over 10 real reads; tracker #4; user decision 2026-12-30). Below 3 points or a
+                # degenerate fit: fall back to the recent-chunk rate.
+                now = time.time()
+                recent = (pos - prev_pos) / max(now - prev_t, 1e-9)
+                prev_pos, prev_t = pos, now
+                el = now - t_beat
+                qx, qy = float(pos), now - t0
+                q_sxx += qx * qx
+                q_s3 += qx * qx * qx
+                q_s4 += qx * qx * qx * qx
+                q_sxy += qx * qy
+                q_sx2y += qx * qx * qy
+                q_cnt += 1
+                eta = ""
+                if n > pos:
+                    t_rem = None
+                    if q_cnt >= 3:
+                        det = q_sxx * q_s4 - q_s3 * q_s3
+                        if abs(det) > 1e-21:
+                            a = (q_sxy * q_s4 - q_s3 * q_sx2y) / det
+                            b = (q_sxx * q_sx2y - q_s3 * q_sxy) / det
+                            if a > 0 and b >= 0:
+                                t_rem = (a * n + b * n * n) - qy
+                    if t_rem is not None and t_rem > 1e-9:
+                        eta = f", eta ~{t_rem:4.0f} s"
+                    elif recent > 0:
+                        eta = f", eta ~{(n - pos) / recent:4.0f} s"
+                print(f"prefill: {pos:>7}/{n} tokens ({(pos - pos0) / max(el, 1e-9):>7.2f} tk/s{eta})...",
+                      flush=True)
+        finally:
+            stop.set()
 
     vision = None  # the image encoder (images.Encoder), set by enable_images
 
