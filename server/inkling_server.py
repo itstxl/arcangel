@@ -1825,26 +1825,21 @@ class Server:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
             timing["spec_accepted"] = spec_accepted
-        spec_note = ""
-        if spec_steps:
-            spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
-        card = f"device {self.eng.device}: " if self.pool is not None else ""
         stashed = len(toks) - processed
-        # Multi-line request summary (readable chunks, aligned columns)
-        card_str = f"device {self.eng.device}" if self.pool is not None else "device single"
-        print(f"request: {card_str}", flush=True)
-        
+        # Multi-line request summary (readable chunks, aligned columns): the request line names the
+        # prompt (all tokens, of which new ones were read), the spec count sits on the gen line, and
+        # the finish line keeps the total. The prefill line stays machine-parseable:
+        # "  prefill:  N tk  X.XX s  Y.YY tk/s".
         pre_rate = processed / max(t1 - t0, 1e-9)
         pre_stash = f"  +{stashed} stash" if stashed else ""
-        print(f"  prefill: {processed:>7} tk  {t1 - t0:6.2f} s  {pre_rate:>6.2f} tk/s{pre_stash}", flush=True)
-        
-        gen_rate = timing['gen_tok_s']
-        print(f"  gen:     {n_gen:>7} tk  {timing['gen_s']:6.2f} s  {gen_rate:>6.2f} tk/s", flush=True)
-        tail = f"  finish: {finish}  total {t2 - t0:6.2f} s"
+        spec_line = ""
         if spec_steps:
-            spec_pct = 100 * spec_accepted // max(spec_drafted, 1)
-            tail = f"  spec {spec_accepted}/{spec_drafted} ({spec_pct}%) " + tail.lstrip()
-        print(tail, flush=True)
+            spec_line = f"  spec {spec_accepted}/{spec_drafted} ({100 * spec_accepted // max(spec_drafted, 1)}%)"
+        card = f"device {self.eng.device}" if self.pool is not None else "device single"
+        print(f"request: {card}, prompt {len(toks)} ({processed} new)", flush=True)
+        print(f"  prefill: {processed:>7} tk  {t1 - t0:6.2f} s  {pre_rate:>6.2f} tk/s{pre_stash}", flush=True)
+        print(f"  gen:     {n_gen:>7} tk  {timing['gen_s']:6.2f} s  {timing['gen_tok_s']:>6.2f} tk/s{spec_line}", flush=True)
+        print(f"  finish: {finish}  total {t2 - t0:6.2f} s", flush=True)
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
             st["requests"] += 1
