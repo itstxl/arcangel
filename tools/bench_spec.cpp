@@ -19,6 +19,8 @@
 #include "dflash2.h"
 #include "fast.h"
 #include "gguf_file.h"
+#include "compat_win.h"  // _WIN32 setenv/unsetenv shims; AFTER the sycl-pulling headers
+                         // (device.h fast.h) -- same order as device.cpp/qwen4.cpp
 
 #include <chrono>
 #include <cstdio>

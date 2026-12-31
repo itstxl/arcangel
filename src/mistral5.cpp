@@ -14,6 +14,9 @@
 
 #ifdef INK_MKL
 #include <oneapi/mkl.hpp>
+#include "compat_win.h"  // _WIN32 shims (CPU-feature detection macro over __cpuid, POSIX pieces);
+                         // AFTER the sycl-pulling headers (mistral5.h -> sycl.hpp) -- windows.h
+                         // macros collide with sycl's usm.hpp. Linux: no-op (header self-guards).
 #endif
 
 #include <algorithm>
