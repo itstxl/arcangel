@@ -4,6 +4,8 @@
 // with both cards decoding at once (two threads), and each handle must keep working after the other one is closed,
 // in either order (closing card A's handle first leaves card B reading the experts card A's model loaded).
 // Through the C API, as the server uses it; links libinkling.so (no device link of its own).
+#include "../src/compat_win.h"  // _WIN32 setenv/unsetenv shims; no-op on Linux. Relative
+                         // path: this target carries no src include dir (pure C-API test).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

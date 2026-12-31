@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include "compat_win.h"  // _WIN32 setenv/unsetenv shims; AFTER the sycl includes (windows.h
+                         // macros collide with sycl's usm.hpp) -- same order as device.cpp/qwen4.cpp
 using namespace ink;
 int main() {
     sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order{}};

@@ -73,7 +73,7 @@ int main(int argc, char ** argv) {
         for (int s = 0; s < count; ++s) parts.push_back(shard_tensor(t, h, Shard{s, count}, bufs[s]));
         if (bufs[0].empty()) continue;  // replicated
         ++sliced;
-        const TypeInfo * ti = type_info(t.type);
+        const TypeInfo * ti = ink::type_info(t.type);
         const size_t rb = (size_t) (t.ne[0] / ti->block_elems) * ti->block_bytes;
         const int64_t nmat = t.ne[2] * t.ne[3];
         const bool cols = parts[0].ne[0] != t.ne[0];
@@ -154,7 +154,7 @@ int main(int argc, char ** argv) {
             const bool gu = t.name.find("ffn_gate_up_exps") != std::string::npos, dn = t.name.find("ffn_down_exps") != std::string::npos;
             if (!gu && !dn) continue;
             ++uneven;
-            const TypeInfo * ti = type_info(t.type);
+            const TypeInfo * ti = ink::type_info(t.type);
             const size_t rb = (size_t) (t.ne[0] / ti->block_elems) * ti->block_bytes;
             const int64_t nmat = t.ne[2] * t.ne[3];
             std::vector<uint8_t> back(t.n_bytes);
