@@ -2,6 +2,9 @@
 #include "quant_tables.h"
 
 #include <immintrin.h>
+#ifdef _WIN32
+#include "compat_win.h"
+#endif
 
 #include <algorithm>
 #include <chrono>

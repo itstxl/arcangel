@@ -14,6 +14,9 @@
 
 #ifdef INK_MKL
 #include <oneapi/mkl.hpp>
+#include "compat_win.h"  // _WIN32 shims (CPU-feature detection macro over __cpuid, POSIX pieces);
+                         // AFTER the sycl-pulling headers (mistral5.h -> sycl.hpp) -- windows.h
+                         // macros collide with sycl's usm.hpp. Linux: no-op (header self-guards).
 #endif
 
 #include <algorithm>
@@ -1448,25 +1451,25 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
             return (u.tensor->n_bytes / u.tensor->ne[2] + d.tensor->n_bytes / d.tensor->ne[2] + 4095) / 4096 * 4096;
         };
         const auto common = [&](const Layer & l) { return l.cold_up.tensor ? one(l.cold_up, l.cold_down) : one(l.expert_up, l.expert_down); };
-        size_t native = 0, small = SIZE_MAX, large = 0;
+        size_t native = 0, smallest = SIZE_MAX, largest = 0;
         int first = 0, n_moe = 0;
         for (int i = 0; i < depth; ++i) if (layers[i].expert_hidden) {
             const auto & l = layers[i];
             native = std::max(native, one(l.expert_up, l.expert_down));
-            if (common(l) < small) small = common(l), common_down = (l.cold_up.tensor ? l.cold_down : l.expert_down).tensor->type;
+            if (common(l) < smallest) smallest = common(l), common_down = (l.cold_up.tensor ? l.cold_down : l.expert_down).tensor->type;
         }
         const auto unit_of = [&](size_t s) { return std::max(s, native > s ? (native + 1) / 2 : 0); };
-        const size_t unit = unit_of(small);
+        const size_t unit = unit_of(smallest);
         // The first MoE layers (two in every GGUF so far) may have larger 2-bit experts, which would take two units.
         for (int i = 0; i < depth; ++i) if (layers[i].expert_hidden) {
-            if (common(layers[i]) > unit && first == n_moe) ++first, large = std::max(large, common(layers[i]));
+            if (common(layers[i]) > unit && first == n_moe) ++first, largest = std::max(largest, common(layers[i]));
             ++n_moe;
         }
         size_t dev = vram / expert_layers * trunk_moe, host = ram / expert_layers * trunk_moe;
         if (first && first <= seen_layers && first < n_moe) {
-            const size_t all = (size_t) first * n_experts * unit_of(large);
+            const size_t all = (size_t) first * n_experts * unit_of(largest);
             const size_t d2 = std::min(all, dev / 1000 * 150), h2 = std::min(all, host / 1000 * 100);
-            store2 = std::make_unique<ExpertStore>(queue, unit_of(large), d2, h2, first);
+            store2 = std::make_unique<ExpertStore>(queue, unit_of(largest), d2, h2, first);
             dev -= d2, host -= h2;
         }
         store = std::make_unique<ExpertStore>(queue, unit, dev, host);
@@ -2736,16 +2739,16 @@ void Engine::Impl::route_begin(Layer & l, int count, int at) {
     auto * rank = combined;
     const int n = n_experts;
     const bool logits_bias = logit_bias;
-    const bool small = count <= fast_check && l.router.type == q::F32 && width % 4 == 0;
-    const bool direct = small && direct_routes;
+    const bool is_small = count <= fast_check && l.router.type == q::F32 && width % 4 == 0;
+    const bool direct = is_small && direct_routes;
     if (direct) {
         raw = host_routes.data();
         rank = host_rank.data();
     }
     sycl::event scores;
-    if (small && l.router_tiles) {
+    if (is_small && l.router_tiles) {
         scores = router_scores(queue, l.router_tiles, bias, routed, n, width, count, logits_bias, raw, rank);
-    } else if (small) {
+    } else if (is_small) {
         // The router has only 512 rows. Give each row a full work-group and
         // calculate the selection score before writing the two routing tables.
         const int cols = width / 4;

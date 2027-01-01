@@ -2,9 +2,13 @@
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
+#ifdef _WIN32
+#include "compat_win.h"
+#else
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -62,6 +66,12 @@ std::map<const uint8_t *, size_t> large;  // host_alloc_large's own mappings
 }  // namespace
 
 uint8_t * host_alloc_large(const sycl::queue & q, size_t bytes) {
+#ifdef _WIN32
+    // The huge-page mapping below needs PROT_WRITE/MAP_ANONYMOUS/MADV_*; compat_win.h has no
+    // honest Windows equivalents (its mmap shim is read-only file mapping), so Windows takes
+    // this function's own portable path: ordinary sycl::malloc_host pinned memory.
+    return sycl::malloc_host<uint8_t>(bytes, q);
+#else
     static const char * own = getenv("ARCANGEL_HOST_PAGES");
     constexpr size_t page = size_t{2} << 20;
     if ((own && atoi(own) == 0) || q.get_backend() != sycl::backend::ext_oneapi_level_zero)
@@ -88,6 +98,7 @@ uint8_t * host_alloc_large(const sycl::queue & q, size_t bytes) {
     std::lock_guard lock(large_mutex);
     large[p] = bytes;
     return p;
+#endif
 }
 
 void host_free_large(const sycl::queue & q, uint8_t * p) {
@@ -198,6 +209,7 @@ using ze_mem_props_fn = int (*)(ze_context_handle_t, const void *, ink_ze_mem_pr
 }  // namespace
 
 HostWindow::HostWindow(const sycl::queue & q, size_t bytes) : ctx_(q.get_context()), bytes_((bytes + 65535) / 65536 * 65536) {
+#ifndef _WIN32
     static const auto alloc = (ze_alloc_device_fn) ze_sym("zeMemAllocDevice");
     static const auto props = (ze_mem_props_fn) ze_sym("zeMemGetAllocProperties");
     static const auto release = (ze_free_fn) ze_sym("zeMemFree");
@@ -222,6 +234,11 @@ HostWindow::HostWindow(const sycl::queue & q, size_t bytes) : ctx_(q.get_context
             release(zc, p);
         }
     }
+#else
+    // The export-fd host window maps device memory with mmap(MAP_SHARED, fd, ...) + PROT_WRITE;
+    // compat_win.h's mmap shim is read-only file mapping and has no honest Windows equivalent,
+    // so Windows takes the pinned-host fallback below.
+#endif
     cpu_ = gpu_ = sycl::malloc_host<char>(bytes_, ctx_);
     if (!cpu_) throw std::runtime_error("cannot allocate pinned memory");
 }

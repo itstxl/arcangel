@@ -32,7 +32,7 @@ namespace {
 
 // row r (of ne[1] x experts) of a file-format tensor, decoded to float
 std::vector<float> row_f32(const GgufTensor & t, int64_t r) {
-    const TypeInfo * ti = type_info(t.type);
+    const TypeInfo * ti = ink::type_info(t.type);
     const q::BlockShape bs = q::shape(t.type);
     const size_t rb = (size_t) (t.ne[0] / ti->block_elems) * ti->block_bytes;
     const uint8_t * row = t.data + (size_t) r * rb;
@@ -133,7 +133,7 @@ int main(int argc, char ** argv) {
             std::vector<void *> allocs;
             uint64_t total = 0;
             const W gu = load_weight(q, tg, tg->name, total, allocs, true, true), dn = load_weight(q, td, td->name, total, allocs, true, true);
-            const TypeInfo * tig = type_info(tg->type), * tid = type_info(td->type);
+            const TypeInfo * tig = ink::type_info(tg->type), * tid = ink::type_info(td->type);
             if (!CpuExperts::supports(gu.ktype) || !CpuExperts::supports(dn.ktype)) {
                 std::printf("skip  layer %2d: %s / %s (not a CPU format)\n", ip, tig->name, tid->name);
                 for (void * a : allocs) sycl::free(a, q);

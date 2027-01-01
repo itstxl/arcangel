@@ -6,14 +6,22 @@
 #include <cstdlib>
 #include <memory>
 #ifdef INK_IO_URING
+#ifndef _WIN32
 #include <liburing.h>
+#endif
 #endif
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
+#ifdef _WIN32
+#include "compat_win.h"
+#else
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 namespace ink {
 
@@ -110,9 +118,15 @@ GgufValue read_value(Cursor & c, uint32_t t) {
 GgufFile::GgufFile(const std::string & path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("gguf: cannot open " + path);
+#ifdef _WIN32
+    struct _stat64 st {};
+    if (_fstat64(fd, &st) != 0) { ::close(fd); throw std::runtime_error("gguf: cannot stat " + path); }
+    size_ = (uint64_t) st.st_size;
+#else
     struct stat st {};
     if (fstat(fd, &st) != 0) { ::close(fd); throw std::runtime_error("gguf: cannot stat " + path); }
     size_ = (uint64_t) st.st_size;
+#endif
     map_ = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
     if (map_ == MAP_FAILED) { map_ = nullptr; ::close(fd); throw std::runtime_error("gguf: mmap failed for " + path); }
     fd_ = fd;
@@ -174,7 +188,7 @@ namespace {
 bool read_at(int fd, unsigned char * out, size_t bytes, size_t offset) {
     size_t done = 0;
     while (done < bytes) {
-        const ssize_t got = pread(fd, out + done, bytes - done, (off_t) (offset + done));
+        const ssize_t got = pread(fd, out + done, bytes - done, (long long) (offset + done));
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return false;
         done += (size_t) got;

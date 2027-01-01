@@ -20,7 +20,9 @@
 #include <random>
 #include <string>
 #include <vector>
-
+#include "compat_win.h"  // _WIN32 setenv/unsetenv shims; AFTER the sycl-pulling headers
+                         // (quant.h): windows.h macros collide with sycl's usm.hpp --
+                         // same order as device.cpp/qwen4.cpp
 namespace ink::qwen4 {  // qwen4.cpp: the expert repacks the loader runs on the host copies
 void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp);
 void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp);
@@ -146,7 +148,7 @@ int main(int argc, char ** argv) {
             const GgufTensor * tg = find(p + "ffn_gate_exps.weight"), * tu = find(p + "ffn_up_exps.weight"), * td = find(p + "ffn_down_exps.weight");
             if (!tg || !tu || !td) continue;
             const uint32_t gk = repacked(tg->type), dk = repacked(td->type);
-            const char * gn = type_info(tg->type)->name, * dn = type_info(td->type)->name;
+            const char * gn = ink::type_info(tg->type)->name, * dn = ink::type_info(td->type)->name;
             if (tg->type != tu->type || !qwen4::CpuMoe::supports(gk, dk)) {
                 std::printf("skip  layer %2d: gate %s, down %s (not a CPU format)\n", il, gn, dn);
                 continue;
