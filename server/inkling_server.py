@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import subprocess
 import ctypes
+import datetime
 import hashlib
 import json
 import os
@@ -50,6 +51,24 @@ def version_string():
     except (OSError, subprocess.SubprocessError, ValueError):
         sha = branch = None
     return f"{__version__} ({branch} {sha})" if sha else __version__
+
+
+def model_disk_gib(path):
+    """On-disk footprint of the model: one file, or all shards of a split GGUF (the path names a shard)."""
+    try:
+        base = re.sub(r"(-\d{5}-of-\d{5})(\.gguf)?$", "", path)
+        files = [path]
+        if base != path:
+            d = os.path.dirname(base) or "."
+            prefix = os.path.basename(base) + "-"
+            shards = sorted(f for f in os.listdir(d)
+                            if f.startswith(prefix) and re.search(r"-\d{5}-of-\d{5}(\.gguf)?$", f))
+            if shards:
+                files = [os.path.join(d, f) for f in shards]
+        return sum(os.path.getsize(f) for f in files) / 2**30
+    except OSError:
+        return 0.0
+
 
 TEMPLATE_SHA256 = (HERE / "chat_template.sha256").read_text(encoding="ascii").strip()
 
@@ -228,8 +247,77 @@ class Engine:
             return False
 
     def prefill(self, toks, pos0):
-        arr = (ctypes.c_int32 * len(toks))(*toks)
-        self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
+        beat_s = float(os.environ.get("ARCANGEL_PREFILL_HEARTBEAT", "10") or 0)
+        if len(toks) < 8192 or beat_s <= 0:
+            arr = (ctypes.c_int32 * len(toks))(*toks)
+            self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
+            return
+        # A long read is driven one --chunk piece at a time: the engine's own prefill loop steps the prompt in
+        # exactly these pieces, so the read is the same work -- the loop only hands the position back to
+        # Python after every piece. Print-only: the engine call takes the pieces it always took. The long
+        # read gets a start announcement + a wall-clock heartbeat while the pieces run.
+        # ARCANGEL_PREFILL_HEARTBEAT = window seconds (default 10; 0 disables).
+        n, chunk = pos0 + len(toks), max(64, int(getattr(self, "chunk", 0) or 2048))
+        print(f"prefill: {len(toks):>7} tokens from pos {pos0:>7} (chunked)...", flush=True)
+        t_beat = time.time()
+        stop = threading.Event()
+
+        def _beat():
+            while not stop.wait(beat_s):
+                print(f"prefill: {'':>8} ...{time.time() - t_beat:5.2f} s elapsed", flush=True)
+
+        threading.Thread(target=_beat, daemon=True).start()
+        pos, t0 = pos0, time.time()
+        prev_pos, prev_t = pos, t0  # recent-chunk window for the ETA on the counter line (below)
+        q_sxx = q_s3 = q_s4 = q_sxy = q_sx2y = 0.0  # quad-fit ETA state (tracker #4)
+        q_cnt = 0
+        try:
+            while pos < n:
+                end = n if n - pos < 2 * chunk else pos + chunk  # the last piece holds 1-2 chunks
+                arr = (ctypes.c_int32 * (end - pos))(*toks[pos - pos0:end - pos0])
+                self.check(self.lib.ink_prefill(self.h, arr, end - pos, pos, self.lp))
+                pos = end
+                # The per-chunk TOKEN COUNTER (user 2026-12-27, after digging the old format out of the
+                # 12-25 era logs: "prefill: 16384/183881 tokens (1615.3 tok/s)"): the number is the average
+                # since the read STARTED -- llama.cpp has no per-chunk prefill rate, so the plain "tk/s"
+                # matches that convention. Print-only; engine path untouched.
+                # ETA lives HERE, not on the 10 s beat line (user 2026-12-28 23:3x paste: the beat-line ETA
+                # went 10 s -> 12 s while 10 s passed). Estimator: least-squares quad fit t(x) = a*x + b*x^2
+                # over this read's own (committed tokens, elapsed) points; remaining = t(n) - t_now. The
+                # recent-chunk rate under-predicts (the rate decays as KV depth grows) and a cumulative
+                # average wobbles late; the quad shape is the physical one for attention prefill, and a/b
+                # re-calibrate per system and per task from live data, zero tunable constants (round-3
+                # replay over 10 real reads; tracker #4; user decision 2026-12-30). Below 3 points or a
+                # degenerate fit: fall back to the recent-chunk rate.
+                now = time.time()
+                recent = (pos - prev_pos) / max(now - prev_t, 1e-9)
+                prev_pos, prev_t = pos, now
+                el = now - t_beat
+                qx, qy = float(pos), now - t0
+                q_sxx += qx * qx
+                q_s3 += qx * qx * qx
+                q_s4 += qx * qx * qx * qx
+                q_sxy += qx * qy
+                q_sx2y += qx * qx * qy
+                q_cnt += 1
+                eta = ""
+                if n > pos:
+                    t_rem = None
+                    if q_cnt >= 3:
+                        det = q_sxx * q_s4 - q_s3 * q_s3
+                        if abs(det) > 1e-21:
+                            a = (q_sxy * q_s4 - q_s3 * q_sx2y) / det
+                            b = (q_sxx * q_sx2y - q_s3 * q_sxy) / det
+                            if a > 0 and b >= 0:
+                                t_rem = (a * n + b * n * n) - qy
+                    if t_rem is not None and t_rem > 1e-9:
+                        eta = f", eta ~{t_rem:4.0f} s"
+                    elif recent > 0:
+                        eta = f", eta ~{(n - pos) / recent:4.0f} s"
+                print(f"prefill: {pos:>7}/{n} tokens ({(pos - pos0) / max(el, 1e-9):>7.2f} tk/s{eta})...",
+                      flush=True)
+        finally:
+            stop.set()
 
     vision = None  # the image encoder (images.Encoder), set by enable_images
 
@@ -1247,6 +1335,140 @@ def open_shared_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_
 # --------------------------------------------------------------------------------------------------
 # HTTP
 
+def _banner_color_mode(env_val=None, is_tty=False):
+    """Pure color decision for the startup banner: 'color' or 'plain'.
+
+    ARCANGEL_BANNER_COLOR '1'/'on'/'yes'/'true' forces color; '0'/'off'/'no'/'false' forces
+    plain; unset falls back to a real-console check (is_tty). Pure (no I/O) so the whole
+    decision matrix is unit-testable; _banner_color_enabled() is the I/O wrapper.
+    """
+    if env_val is None:
+        env_val = os.environ.get("ARCANGEL_BANNER_COLOR", "")
+    v = str(env_val).strip().lower()
+    if v in ("1", "on", "yes", "true"):
+        return "color"
+    if v in ("0", "off", "no", "false"):
+        return "plain"
+    return "color" if is_tty else "plain"
+
+
+def _enable_vt_processing():
+    """Enable ENABLE_VIRTUAL_TERMINAL_PROCESSING on the process console (Windows, best-effort).
+
+    A modern conhost only renders ANSI escapes as color when this mode is on; without it the
+    escapes would print as literal garbage, so callers must treat False as 'stay plain'.
+    POSIX terminals speak ANSI natively -> True. Never raises.
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        h = k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = wintypes.DWORD()
+        if not k32.GetConsoleMode(h, ctypes.byref(mode)):
+            return False
+        if mode.value & 0x0004:
+            return True
+        return bool(k32.SetConsoleMode(h, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+def _banner_color_enabled():
+    """True when the banner may emit color.
+
+    ARCANGEL_BANNER_COLOR forced (1/on/yes/true) -> True WITHOUT a console check here: the
+    FORCER owns rendering. Under the launch chain the engine's stdout is the tee's pipe and
+    GetConsoleMode on it ALWAYS fails -- the tee enables VT on the real console handle it
+    writes to, so gating on the engine's own stdout would silence color forever (the
+    2026-12-31 22:25 promote-boot bug: layout rendered, colors did not).
+    Unset/other -> real console required + best-effort VT enable; 0/off-family forces plain.
+    """
+    v = str(os.environ.get("ARCANGEL_BANNER_COLOR", "")).strip().lower()
+    if v in ("1", "on", "yes", "true"):
+        return True
+    if v in ("0", "off", "no", "false"):
+        return False
+    try:
+        tty = bool(sys.stdout.isatty())
+    except Exception:
+        tty = False
+    if _banner_color_mode(v, tty) != "color":
+        return False
+    return _enable_vt_processing()
+
+
+def _banner_wordmark(text, color=False):
+    """fastfetch-style wordmark: per-letter Intel-blue -> cyan gradient when color, plain otherwise.
+
+    Intel brand blue #0071C5 (0,113,197) -> Intel cyan #009CF0 (0,156,240), 24-bit SGR per
+    letter, bold on, reset off. Pure + deterministic.
+    """
+    if not color:
+        return text
+    a = (0, 113, 197)
+    b = (0, 156, 240)
+    n = max(len(text) - 1, 1)
+    out = ["\x1b[1m"]
+    for i, ch in enumerate(text):
+        t = i / n
+        r = round(a[0] + (b[0] - a[0]) * t)
+        g = round(a[1] + (b[1] - a[1]) * t)
+        bl = round(a[2] + (b[2] - a[2]) * t)
+        out.append(f"\x1b[38;2;{r};{g};{bl}m{ch}")
+    out.append("\x1b[0m")
+    return "".join(out)
+
+
+def render_banner_header(version, model_path, model_size_gib, gguf_arch_label, args, color=False):
+    """Banner phase 1 -- stable header, ONE FACT PER LINE (user spec 2026-12-31 night).
+
+    Layout: wordmark first, version down and to the right of it (indented, own line), then
+    model / serving / config, one fact per line. color=True (the caller's _banner_color_enabled()
+    decision) adds ANSI: Intel-blue gradient wordmark + dim version line. The console-tee's log
+    side strips escapes, so the durable log stays plain whether or not color is on.
+
+    Ordering principle unchanged: the least run-to-run-volatile information leads; the volatile
+    parts (vram, ready time, port) trail in the phase-2 block. Pure + deterministic (no I/O).
+    """
+    ver_line = f"\x1b[90m    {version}\x1b[0m" if color else f"    {version}"
+    lines = [_banner_wordmark("ArcAngel", color), ver_line]
+    ident = model_path
+    if gguf_arch_label and model_size_gib is not None:
+        ident = f"{model_path} ({gguf_arch_label}, {model_size_gib:.1f} GiB on disk)"
+    lines.append(f"model: {ident}")
+    lines.append(f"serving as {args.name}")
+    chunk_note = f", prompt chunk {args.chunk}" if args.chunk else ""
+    lines.append(f"config: context {args.n_ctx}, {args.kv_bits}-bit KV cache{chunk_note}")
+    return "\n".join(lines)
+
+
+def render_banner_block(debug_lines, ready_line, host, port, vision_lines=None):
+    """Banner phase 2 -- the volatile block: vision option line + debug (collected vram) + ready + listening.
+
+    Emitted after the HTTP socket binds (so 'listening on' is truthful). The vision lines (the image
+    SUPPORT state, when images are enabled) lead as top-level lines -- that is an OPTION, not a debug
+    state -- then the debug: section groups the vram measurements the init flow collected instead of
+    printing inline, keeping them out of the identity/ready ordering. Pure + deterministic (no I/O),
+    unit-testable.
+    """
+    out = []
+    out.extend(vision_lines or [])
+    if debug_lines:
+        out.append("debug:")
+        out.extend(f"    {line}" for line in debug_lines)
+    if ready_line:
+        out.append(ready_line)
+    out.append(f"listening on http://{host}:{port}")
+    return "\n".join(out)
+
+
 class Server:
     qwen4 = False  # tests also construct a Server without __init__
     mistral5 = False
@@ -1327,9 +1549,27 @@ class Server:
 
             self.vision = images.Encoder(ctypes.CDLL(str(lib)), mmproj, args.image_max_tokens,
                                          int(os.environ.get("ARCANGEL_IMAGE_THREADS", "0") or 0))
+        self.version = version_string()
+        # -- banner phase 1: stable header (version + identity + config), emitted once, on top --
+        self._debug_lines = []   # vram measurements collected here; grouped under debug: in phase 2
+        self._vision_lines = []  # vision OPTION lines; top-level 'vision:' lines before debug: in phase 2
+        self._ready_line = ""    # set by the engine branch below; emitted in the phase-2 block
+        model_size_gib = None
+        gguf_arch_label = None
+        try:  # which weights this process is about to load (never fails startup)
+            size = model_disk_gib(args.model)
+            model_size_gib = size if size > 0 else None
+            gguf_arch_label = gguf_arch(args.model)
+        except OSError:
+            pass
+        print(render_banner_header(self.version, args.model, model_size_gib, gguf_arch_label, args,
+                                   color=_banner_color_enabled()), flush=True)
+        # -- vision encoder: lines are COLLECTED, not printed inline -- the vram cost is a MEASUREMENT
+        # (groups under debug:); the images option state leads phase 2 as its own 'vision:' line --
+        if self.vision is not None:
+            self._vision_lines.append(f"vision: images on ({Path(mmproj).name}, up to {self.vision.max_tokens} tokens an image)")
         t0 = time.time()
         devices = list(getattr(args, "devices", None) or [])
-        self.version = version_string()
         if len(devices) > 1:
             if not self.qwen4:
                 raise ValueError("--devices: several cards in one process are for Qwen4 models")
@@ -1350,20 +1590,21 @@ class Server:
             self.used = [0.0] * len(devices)  # when each card last finished a request (the least recently used goes first)
             cards = ", ".join(f"device {e.device}: context {e.n_ctx}, {b}-bit KV cache, prompt chunk {e.chunk}"
                               for e, b in zip(self.engines, args.kv_bits_list))
-            print(f"ArcAngel {self.version}: {len(devices)} engines ready in {time.time() - t0:.1f} s, one copy of the "
-                  f"experts and the n-gram table in host RAM ({cards}), vocab {self.eng.n_vocab}", flush=True)
+            self._ready_line = (f"Engine ready in {time.time() - t0:.1f} s, one copy of the experts and the "
+                                f"n-gram table in host RAM ({cards}), vocab {self.eng.n_vocab}, "
+                                f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}")
         else:
             self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
                               dflash2_dir=dflash2_dir)
             tp = os.environ.get("ARCANGEL_TP", "")
             tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
-            cache_bits = getattr(self.eng, "kv_bits", args.kv_bits)
-            print(f"ArcAngel {self.version}: engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {cache_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}{tp_note}", flush=True)
+            # config is stated once in the phase-1 header; the ready line carries only boot time + vocab
+            self._ready_line = (f"Engine ready in {time.time() - t0:.1f} s, vocab {self.eng.n_vocab}, "
+                                f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}{tp_note}")
         if self.vision is not None:
             for e in self.engines:
                 e.image_id = self.tok.token_to_id("<|image_pad|>")
                 e.enable_images(self.vision)
-            print(f"images: on ({Path(mmproj).name}, up to {self.vision.max_tokens} tokens an image)", flush=True)
         self.model_info = {
             "id": args.name,
             "object": "model",
@@ -1569,7 +1810,21 @@ class Server:
         # sampling on the GPU (temperature only): only token ids cross to the host
         gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and min_p == 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "commit": 0.0}
+        # Periodic wall-time progress (llama.cpp style): one line per window with the average tok/s since
+        # generation start and the last window's rate. Overhead = one print per window, never per token.
+        # ARCANGEL_GEN_PROGRESS = window seconds (default 3; 0 disables).
+        gen_prog_s = float(os.environ.get("ARCANGEL_GEN_PROGRESS", "3") or 0)
+        t_prog, n_prog = t_first, 0
         while n_gen < max_new:
+            if gen_prog_s > 0:
+                _now = time.time()
+                if _now - t_prog >= gen_prog_s:
+                    _avg = n_gen / max(_now - t_first, 1e-9)
+                    _win = (n_gen - n_prog) / max(_now - t_prog, 1e-9)
+                    _sp = f", spec {spec_accepted}/{spec_drafted}" if spec_steps else ""
+                    print(f"gen:     {n_gen:>7} tokens in {_now - t_first:6.2f} s = {_avg:>6.2f} tok/s avg, "
+                          f"tk{gen_prog_s:.0f}s {_win:>6.2f} tok/s{_sp}", flush=True)
+                    t_prog, n_prog = _now, n_gen
             t = next_tok
             n_gen += 1
             gen.append(t)
@@ -1715,12 +1970,21 @@ class Server:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
             timing["spec_accepted"] = spec_accepted
-        spec_note = ""
+        stashed = len(toks) - processed
+        # Multi-line request summary (readable chunks, aligned columns): the request line names the
+        # prompt (all tokens, of which new ones were read), the spec count sits on the gen line, and
+        # the finish line keeps the total. The prefill line stays machine-parseable:
+        # "  prefill:  N tk  X.XX s  Y.YY tk/s".
+        pre_rate = processed / max(t1 - t0, 1e-9)
+        pre_stash = f"  +{stashed} stash" if stashed else ""
+        spec_line = ""
         if spec_steps:
-            spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
-        card = f"device {self.eng.device}: " if self.pool is not None else ""
-        print(f"request: {card}prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
-              f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
+            spec_line = f"  spec {spec_accepted}/{spec_drafted} ({100 * spec_accepted // max(spec_drafted, 1)}%)"
+        card = f"device {self.eng.device}" if self.pool is not None else "device single"
+        print(f"request: {card}, prompt {len(toks)} ({processed} new)", flush=True)
+        print(f"  prefill: {processed:>7} tk  {t1 - t0:6.2f} s  {pre_rate:>6.2f} tk/s{pre_stash}", flush=True)
+        print(f"  gen:     {n_gen:>7} tk  {timing['gen_s']:6.2f} s  {timing['gen_tok_s']:>6.2f} tk/s{spec_line}", flush=True)
+        print(f"  finish: {finish}  total {t2 - t0:6.2f} s", flush=True)
         with getattr(self, "stats_lock", contextlib.nullcontext()):
             st = self.stats
             st["requests"] += 1
@@ -2057,7 +2321,9 @@ def main():
             super().handle_error(request, client_address)
 
     httpd = Quiet((args.host, args.port), make_handler(server))
-    print(f"listening on http://{args.host}:{args.port}", flush=True)
+    # banner phase 2: debug (collected vram) + ready + listening, emitted now that the socket is bound
+    print(render_banner_block(server._debug_lines, server._ready_line, args.host, args.port,
+                              vision_lines=server._vision_lines), flush=True)
     if args.metrics_port:
         mhost = args.metrics_host or args.host
         mhttpd = Quiet((mhost, args.metrics_port), make_handler(server, metrics_only=True))
