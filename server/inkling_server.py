@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import subprocess
 import ctypes
+import datetime
 import hashlib
 import json
 import os
@@ -1334,6 +1335,140 @@ def open_shared_engines(lib_path, model, devices, n_ctxs, chunk, kv_bits, stash_
 # --------------------------------------------------------------------------------------------------
 # HTTP
 
+def _banner_color_mode(env_val=None, is_tty=False):
+    """Pure color decision for the startup banner: 'color' or 'plain'.
+
+    ARCANGEL_BANNER_COLOR '1'/'on'/'yes'/'true' forces color; '0'/'off'/'no'/'false' forces
+    plain; unset falls back to a real-console check (is_tty). Pure (no I/O) so the whole
+    decision matrix is unit-testable; _banner_color_enabled() is the I/O wrapper.
+    """
+    if env_val is None:
+        env_val = os.environ.get("ARCANGEL_BANNER_COLOR", "")
+    v = str(env_val).strip().lower()
+    if v in ("1", "on", "yes", "true"):
+        return "color"
+    if v in ("0", "off", "no", "false"):
+        return "plain"
+    return "color" if is_tty else "plain"
+
+
+def _enable_vt_processing():
+    """Enable ENABLE_VIRTUAL_TERMINAL_PROCESSING on the process console (Windows, best-effort).
+
+    A modern conhost only renders ANSI escapes as color when this mode is on; without it the
+    escapes would print as literal garbage, so callers must treat False as 'stay plain'.
+    POSIX terminals speak ANSI natively -> True. Never raises.
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        h = k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = wintypes.DWORD()
+        if not k32.GetConsoleMode(h, ctypes.byref(mode)):
+            return False
+        if mode.value & 0x0004:
+            return True
+        return bool(k32.SetConsoleMode(h, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+def _banner_color_enabled():
+    """True when the banner may emit color.
+
+    ARCANGEL_BANNER_COLOR forced (1/on/yes/true) -> True WITHOUT a console check here: the
+    FORCER owns rendering. Under the launch chain the engine's stdout is the tee's pipe and
+    GetConsoleMode on it ALWAYS fails -- the tee enables VT on the real console handle it
+    writes to, so gating on the engine's own stdout would silence color forever (the
+    2026-12-31 22:25 promote-boot bug: layout rendered, colors did not).
+    Unset/other -> real console required + best-effort VT enable; 0/off-family forces plain.
+    """
+    v = str(os.environ.get("ARCANGEL_BANNER_COLOR", "")).strip().lower()
+    if v in ("1", "on", "yes", "true"):
+        return True
+    if v in ("0", "off", "no", "false"):
+        return False
+    try:
+        tty = bool(sys.stdout.isatty())
+    except Exception:
+        tty = False
+    if _banner_color_mode(v, tty) != "color":
+        return False
+    return _enable_vt_processing()
+
+
+def _banner_wordmark(text, color=False):
+    """fastfetch-style wordmark: per-letter Intel-blue -> cyan gradient when color, plain otherwise.
+
+    Intel brand blue #0071C5 (0,113,197) -> Intel cyan #009CF0 (0,156,240), 24-bit SGR per
+    letter, bold on, reset off. Pure + deterministic.
+    """
+    if not color:
+        return text
+    a = (0, 113, 197)
+    b = (0, 156, 240)
+    n = max(len(text) - 1, 1)
+    out = ["\x1b[1m"]
+    for i, ch in enumerate(text):
+        t = i / n
+        r = round(a[0] + (b[0] - a[0]) * t)
+        g = round(a[1] + (b[1] - a[1]) * t)
+        bl = round(a[2] + (b[2] - a[2]) * t)
+        out.append(f"\x1b[38;2;{r};{g};{bl}m{ch}")
+    out.append("\x1b[0m")
+    return "".join(out)
+
+
+def render_banner_header(version, model_path, model_size_gib, gguf_arch_label, args, color=False):
+    """Banner phase 1 -- stable header, ONE FACT PER LINE (user spec 2026-12-31 night).
+
+    Layout: wordmark first, version down and to the right of it (indented, own line), then
+    model / serving / config, one fact per line. color=True (the caller's _banner_color_enabled()
+    decision) adds ANSI: Intel-blue gradient wordmark + dim version line. The console-tee's log
+    side strips escapes, so the durable log stays plain whether or not color is on.
+
+    Ordering principle unchanged: the least run-to-run-volatile information leads; the volatile
+    parts (vram, ready time, port) trail in the phase-2 block. Pure + deterministic (no I/O).
+    """
+    ver_line = f"\x1b[90m    {version}\x1b[0m" if color else f"    {version}"
+    lines = [_banner_wordmark("ArcAngel", color), ver_line]
+    ident = model_path
+    if gguf_arch_label and model_size_gib is not None:
+        ident = f"{model_path} ({gguf_arch_label}, {model_size_gib:.1f} GiB on disk)"
+    lines.append(f"model: {ident}")
+    lines.append(f"serving as {args.name}")
+    chunk_note = f", prompt chunk {args.chunk}" if args.chunk else ""
+    lines.append(f"config: context {args.n_ctx}, {args.kv_bits}-bit KV cache{chunk_note}")
+    return "\n".join(lines)
+
+
+def render_banner_block(debug_lines, ready_line, host, port, vision_lines=None):
+    """Banner phase 2 -- the volatile block: vision option line + debug (collected vram) + ready + listening.
+
+    Emitted after the HTTP socket binds (so 'listening on' is truthful). The vision lines (the image
+    SUPPORT state, when images are enabled) lead as top-level lines -- that is an OPTION, not a debug
+    state -- then the debug: section groups the vram measurements the init flow collected instead of
+    printing inline, keeping them out of the identity/ready ordering. Pure + deterministic (no I/O),
+    unit-testable.
+    """
+    out = []
+    out.extend(vision_lines or [])
+    if debug_lines:
+        out.append("debug:")
+        out.extend(f"    {line}" for line in debug_lines)
+    if ready_line:
+        out.append(ready_line)
+    out.append(f"listening on http://{host}:{port}")
+    return "\n".join(out)
+
+
 class Server:
     qwen4 = False  # tests also construct a Server without __init__
     mistral5 = False
@@ -1415,17 +1550,24 @@ class Server:
             self.vision = images.Encoder(ctypes.CDLL(str(lib)), mmproj, args.image_max_tokens,
                                          int(os.environ.get("ARCANGEL_IMAGE_THREADS", "0") or 0))
         self.version = version_string()
-        # Startup header, most significant first: identity and the model being loaded, then the engine's
-        # own status lines as it opens, then the ready line, then the listen line last. The ready line
-        # keeps the effective options because the engine may adjust them at open; the header above shows
-        # what was asked for.
-        name_note = f", serving as {args.name}" if getattr(args, "name", None) else ""
-        chunk_note = f", prompt chunk {args.chunk}" if args.chunk else ""
-        ident = ", ".join(x for x in (gguf_arch(args.model), f"{model_disk_gib(args.model):.1f} GiB on disk") if x)
-        print(f"ArcAngel {self.version}: starting, model {args.model} ({ident})"
-              f"{name_note}, context {args.n_ctx}, {args.kv_bits}-bit KV cache{chunk_note}", flush=True)
+        # -- banner phase 1: stable header (version + identity + config), emitted once, on top --
+        self._debug_lines = []   # vram measurements collected here; grouped under debug: in phase 2
+        self._vision_lines = []  # vision OPTION lines; top-level 'vision:' lines before debug: in phase 2
+        self._ready_line = ""    # set by the engine branch below; emitted in the phase-2 block
+        model_size_gib = None
+        gguf_arch_label = None
+        try:  # which weights this process is about to load (never fails startup)
+            size = model_disk_gib(args.model)
+            model_size_gib = size if size > 0 else None
+            gguf_arch_label = gguf_arch(args.model)
+        except OSError:
+            pass
+        print(render_banner_header(self.version, args.model, model_size_gib, gguf_arch_label, args,
+                                   color=_banner_color_enabled()), flush=True)
+        # -- vision encoder: lines are COLLECTED, not printed inline -- the vram cost is a MEASUREMENT
+        # (groups under debug:); the images option state leads phase 2 as its own 'vision:' line --
         if self.vision is not None:
-            print(f"images: on ({Path(mmproj).name}, up to {self.vision.max_tokens} tokens an image)", flush=True)
+            self._vision_lines.append(f"vision: images on ({Path(mmproj).name}, up to {self.vision.max_tokens} tokens an image)")
         t0 = time.time()
         devices = list(getattr(args, "devices", None) or [])
         if len(devices) > 1:
@@ -1448,15 +1590,17 @@ class Server:
             self.used = [0.0] * len(devices)  # when each card last finished a request (the least recently used goes first)
             cards = ", ".join(f"device {e.device}: context {e.n_ctx}, {b}-bit KV cache, prompt chunk {e.chunk}"
                               for e, b in zip(self.engines, args.kv_bits_list))
-            print(f"ArcAngel {self.version}: {len(devices)} engines ready in {time.time() - t0:.1f} s, one copy of the "
-                  f"experts and the n-gram table in host RAM ({cards}), vocab {self.eng.n_vocab}", flush=True)
+            self._ready_line = (f"Engine ready in {time.time() - t0:.1f} s, one copy of the experts and the "
+                                f"n-gram table in host RAM ({cards}), vocab {self.eng.n_vocab}, "
+                                f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}")
         else:
             self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
                               dflash2_dir=dflash2_dir)
             tp = os.environ.get("ARCANGEL_TP", "")
             tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
-            cache_bits = getattr(self.eng, "kv_bits", args.kv_bits)
-            print(f"ArcAngel {self.version}: engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {cache_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}{tp_note}", flush=True)
+            # config is stated once in the phase-1 header; the ready line carries only boot time + vocab
+            self._ready_line = (f"Engine ready in {time.time() - t0:.1f} s, vocab {self.eng.n_vocab}, "
+                                f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}{tp_note}")
         if self.vision is not None:
             for e in self.engines:
                 e.image_id = self.tok.token_to_id("<|image_pad|>")
@@ -2177,7 +2321,9 @@ def main():
             super().handle_error(request, client_address)
 
     httpd = Quiet((args.host, args.port), make_handler(server))
-    print(f"listening on http://{args.host}:{args.port}", flush=True)
+    # banner phase 2: debug (collected vram) + ready + listening, emitted now that the socket is bound
+    print(render_banner_block(server._debug_lines, server._ready_line, args.host, args.port,
+                              vision_lines=server._vision_lines), flush=True)
     if args.metrics_port:
         mhost = args.metrics_host or args.host
         mhttpd = Quiet((mhost, args.metrics_port), make_handler(server, metrics_only=True))
