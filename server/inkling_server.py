@@ -65,8 +65,15 @@ T_STOP = "<|content_model_end_sampling|>"
 
 class Engine:
     SNAP_PROMPT, SNAP_ZERO = 0, 9
+    # _session_invalid: a state-mutating engine call threw, so the live C++/GPU state may be half-mutated; it must
+    # not be reused until a checked SNAP_ZERO restore succeeds. _permanently_broken: that restore failed, so no
+    # retry can make this engine trustworthy again (broken() reports it and the server exits non-zero).
+    _session_invalid = False
+    _permanently_broken = False
 
     def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None):
+        self._session_invalid = False
+        self._permanently_broken = False
         self.lib = ctypes.CDLL(str(lib_path))
         L = self.lib
         L.ink_open.restype = ctypes.c_void_p
@@ -194,10 +201,46 @@ class Engine:
             raise RuntimeError("engine: " + self.lib.ink_error().decode())
         return rc
 
+    def _mark_invalid(self):
+        self._session_invalid = True
+
+    def _check_reusable(self):
+        if getattr(self, "_permanently_broken", False):
+            raise RuntimeError("engine: permanently broken; restart the engine")
+        if getattr(self, "_session_invalid", False):
+            raise RuntimeError("engine: session state is invalid; the prompt must be reloaded")
+
+    def _restore_zero_checked(self):
+        """Restore the empty snapshot and confirm success with the C API's return value. Any failure marks the
+        engine permanently broken; callers may clear Python state only after this returns normally."""
+        if getattr(self, "_permanently_broken", False):
+            self._session_invalid = True
+            raise RuntimeError("engine: permanently broken; restart the engine")
+        try:
+            rc = self.lib.ink_restore(self.h, self.SNAP_ZERO)
+        except Exception:
+            self._session_invalid = True
+            self._permanently_broken = True
+            raise
+        if rc != 0:
+            self._session_invalid = True
+            self._permanently_broken = True
+            if rc < 0:
+                try:
+                    self.check(rc)  # raises RuntimeError with the C API's message
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+            raise RuntimeError(f"engine: restoring the empty state failed (rc={rc})")
+        self._session_invalid = False
+
     def broken(self):
-        """True once the engine reports it is permanently broken ("tensor parallel: a shard failed earlier;
-        restart the engine" -- no retry heals it). Libraries without ink_alive are never "broken" (old behavior)."""
-        if not self.has_alive:
+        """True once the engine is permanently broken (tensor parallel: a shard failed; or a failed SNAP_ZERO
+        restore left the session unrecoverable). Libraries without ink_alive are otherwise never "broken"."""
+        if getattr(self, "_permanently_broken", False):
+            return True
+        if not getattr(self, "has_alive", False):
             return False
         try:
             return self.lib.ink_alive(self.h) <= 0
@@ -205,77 +248,147 @@ class Engine:
             return False
 
     def prefill(self, toks, pos0):
-        arr = (ctypes.c_int32 * len(toks))(*toks)
-        self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
+        self._check_reusable()
+        try:
+            arr = (ctypes.c_int32 * len(toks))(*toks)
+            self.check(self.lib.ink_prefill(self.h, arr, len(toks), pos0, self.lp))
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def step(self, tok, pos):
-        self.check(self.lib.ink_step(self.h, tok, pos, self.lp))
+        self._check_reusable()
+        try:
+            self.check(self.lib.ink_step(self.h, tok, pos, self.lp))
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def step_argmax(self, tok, pos):
-        return self.check(self.lib.ink_step_argmax(self.h, tok, pos))
+        self._check_reusable()
+        try:
+            return self.check(self.lib.ink_step_argmax(self.h, tok, pos))
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def verify(self, toks, pos0):
         n = len(toks)
-        if self._vlogits is None or self._vlogits.shape[0] < n:
-            self._vlogits = np.zeros((max(n, 8), self.n_vocab), dtype=np.float32)
-        arr = (ctypes.c_int32 * n)(*toks)
-        vp = self._vlogits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        self.check(self.lib.ink_verify(self.h, arr, n, pos0, vp))
-        return self._vlogits[:n]
+        self._check_reusable()
+        try:
+            if self._vlogits is None or self._vlogits.shape[0] < n:
+                self._vlogits = np.zeros((max(n, 8), self.n_vocab), dtype=np.float32)
+            arr = (ctypes.c_int32 * n)(*toks)
+            vp = self._vlogits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            self.check(self.lib.ink_verify(self.h, arr, n, pos0, vp))
+            return self._vlogits[:n]
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def verify_argmax(self, toks, pos0):
         n = len(toks)
-        if hasattr(self.lib, "ink_verify_argmax"):
-            arr = (ctypes.c_int32 * n)(*toks)
-            out = (ctypes.c_int32 * n)()
-            self.check(self.lib.ink_verify_argmax(self.h, arr, n, pos0, out))
-            return [int(out[i]) for i in range(n)]
-        vl = self.verify(toks, pos0)
-        return [int(np.argmax(vl[i])) for i in range(n)]
+        self._check_reusable()
+        try:
+            if hasattr(self.lib, "ink_verify_argmax"):
+                arr = (ctypes.c_int32 * n)(*toks)
+                out = (ctypes.c_int32 * n)()
+                self.check(self.lib.ink_verify_argmax(self.h, arr, n, pos0, out))
+                return [int(out[i]) for i in range(n)]
+            vl = self.verify(toks, pos0)
+            return [int(np.argmax(vl[i])) for i in range(n)]
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def commit(self, keep):
-        self.check(self.lib.ink_commit(self.h, keep))
+        self._check_reusable()
+        try:
+            self.check(self.lib.ink_commit(self.h, keep))
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def step_sample(self, tok, pos, temp, seed):
-        return self.check(self.lib.ink_step_sample(self.h, tok, pos, temp, seed))
+        self._check_reusable()
+        try:
+            return self.check(self.lib.ink_step_sample(self.h, tok, pos, temp, seed))
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def verify_sample(self, toks, pos0, temp, seed):
         """Check toks[1:] as drafts with sampling on the GPU: (accepted count, next token)."""
-        arr = (ctypes.c_int32 * len(toks))(*toks)
-        nxt = ctypes.c_int32(0)
-        a = self.check(self.lib.ink_verify_sample(self.h, arr, len(toks), pos0, temp, seed, ctypes.byref(nxt)))
-        return a, int(nxt.value)
+        self._check_reusable()
+        try:
+            arr = (ctypes.c_int32 * len(toks))(*toks)
+            nxt = ctypes.c_int32(0)
+            a = self.check(self.lib.ink_verify_sample(self.h, arr, len(toks), pos0, temp, seed, ctypes.byref(nxt)))
+            return a, int(nxt.value)
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def dflash2_draft(self, last_tok, pos, max_k):
         """DFlash2 draft after last_tok and the number of its tokens worth checking (the engine's policy)."""
-        rec = self.tokens[-7:]
-        arr = (ctypes.c_int32 * max(1, len(rec)))(*rec)
-        n = self.check(self.lib.ink_dflash2_draft(self.h, last_tok, pos, max_k, arr, len(rec), self._d2tok, None))
-        return [int(self._d2tok[i]) for i in range(n)]
+        self._check_reusable()
+        try:
+            rec = self.tokens[-7:]
+            arr = (ctypes.c_int32 * max(1, len(rec)))(*rec)
+            n = self.check(self.lib.ink_dflash2_draft(self.h, last_tok, pos, max_k, arr, len(rec), self._d2tok, None))
+            return [int(self._d2tok[i]) for i in range(n)]
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def mtp_draft(self, last_tok, pos, k):
         """Return k greedy MTP draft tokens after last_tok, the next check's first token."""
-        n = self.check(self.lib.ink_mtp_draft(self.h, last_tok, pos, k, self._mtp_out))
-        return [int(self._mtp_out[i]) for i in range(n)]
+        self._check_reusable()
+        try:
+            n = self.check(self.lib.ink_mtp_draft(self.h, last_tok, pos, k, self._mtp_out))
+            return [int(self._mtp_out[i]) for i in range(n)]
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def drafter_inject(self, n, pos0):
         """Give the draft model (DSpark or DFlash2) the target's hidden states of the n tokens just committed at pos0."""
-        if self.has_dspark:
-            self.check(self.lib.ink_dspark_inject(self.h, n, pos0))
-        if self.has_dflash2:
-            self.check(self.lib.ink_dflash2_inject(self.h, n, pos0))
+        self._check_reusable()
+        try:
+            if self.has_dspark:
+                self.check(self.lib.ink_dspark_inject(self.h, n, pos0))
+            if self.has_dflash2:
+                self.check(self.lib.ink_dflash2_inject(self.h, n, pos0))
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def dspark_draft_greedy(self, last_tok, pos0, k):
-        out = (ctypes.c_int32 * k)()
-        self.check(self.lib.ink_dspark_draft_greedy(self.h, last_tok, pos0, k, out))
-        return [int(out[i]) for i in range(k)]
+        self._check_reusable()
+        try:
+            out = (ctypes.c_int32 * k)()
+            self.check(self.lib.ink_dspark_draft_greedy(self.h, last_tok, pos0, k, out))
+            return [int(out[i]) for i in range(k)]
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def dspark_backbone(self, last_tok, pos0, k):
-        self.check(self.lib.ink_dspark_backbone(self.h, last_tok, pos0, k))
+        self._check_reusable()
+        try:
+            self.check(self.lib.ink_dspark_backbone(self.h, last_tok, pos0, k))
+        except Exception:
+            self._mark_invalid()
+            raise
 
     def dspark_markov_step(self, slot, prev_tok):
-        self.check(self.lib.ink_dspark_markov_step(self.h, slot, prev_tok, self._dlp))
-        return self._dlogits
+        self._check_reusable()
+        try:
+            self.check(self.lib.ink_dspark_markov_step(self.h, slot, prev_tok, self._dlp))
+            return self._dlogits
+        except Exception:
+            self._mark_invalid()
+            raise
 
     # Whole conversations stashed in host RAM (full KV up to their prompt end), so a short unrelated request
     # (opencode's titles and summaries) does not cost the main conversation a full re-read.
@@ -306,7 +419,11 @@ class Engine:
             return
         sid = self.next_id
         self.next_id += 1
-        self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
+        try:
+            self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
+        except Exception:
+            self._mark_invalid()
+            raise
         self.stash.append((sid, ptoks))
         if self.stash_logits is None:
             self.stash_logits = {}
@@ -326,10 +443,20 @@ class Engine:
             if self.stash_logits:
                 self.stash_logits.pop(old, None)
 
+    def forget(self):
+        """Back to the empty state, after a prompt failed partway or a mutating operation failed."""
+        self._restore_zero_checked()
+        self.tokens, self.prompt_len, self.prompt_logits = [], 0, None
+        self.lib.ink_drop(self.h, self.SNAP_PROMPT)
+
     def load_prompt(self, toks):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
         if len(toks) >= self.n_ctx:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
+        if getattr(self, "_permanently_broken", False):
+            raise RuntimeError("engine: permanently broken; restart the engine")
+        if getattr(self, "_session_invalid", False):
+            self.forget()
         lcp = self.lcp(self.tokens, toks)
         best, best_l = None, 0
         for i, (sid, ptoks) in enumerate(self.stash or []):
@@ -349,8 +476,21 @@ class Engine:
             self._stash_active()
             self.stash.append((sid, ptoks))  # most recently used last
             self._trim_stash(keep=1)  # it is restored next
-            pos = self.check(self.lib.ink_restore(self.h, sid))
-            self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
+            try:
+                pos = self.check(self.lib.ink_restore(self.h, sid))
+            except Exception:
+                self._mark_invalid()
+                self.lib.ink_drop(self.h, sid)
+                self.stash = [entry for entry in (self.stash or []) if entry[0] != sid]
+                if self.stash_logits is not None:
+                    self.stash_logits.pop(sid, None)
+                raise
+            try:
+                self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
+            except Exception:
+                self._mark_invalid()
+                self.lib.ink_drop(self.h, self.SNAP_PROMPT)
+                raise
             self.tokens, self.prompt_len = list(ptoks), pos
             self.prompt_logits = (self.stash_logits or {}).get(sid)
             lcp = self.lcp(self.tokens, toks)
@@ -364,12 +504,18 @@ class Engine:
             # diverged (or nothing new): roll back to the prompt snapshot if it lies inside the shared prefix
             # (strictly before the prompt end, so there is a token to process and logits come out; at the end only
             # with the logits kept from when it was read), else start over
-            pos = self.lib.ink_restore(self.h, self.SNAP_PROMPT)  # -1: no snapshot yet
+            try:
+                pos = self.lib.ink_restore(self.h, self.SNAP_PROMPT)  # -1: no snapshot yet
+            except Exception:
+                self._mark_invalid()
+                raise
             exact = pos == len(toks) == self.prompt_len and self.prompt_logits is not None
             if 0 < pos <= lcp and (pos < len(toks) or exact):
                 start = pos
             else:
-                self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
+                self._restore_zero_checked()
+                if pos < 0:
+                    self.lib.ink_drop(self.h, self.SNAP_PROMPT)  # missing or unusable prompt snapshot
                 start = 0
         if start < len(toks):
             self.prefill(toks[start:], start)
@@ -379,7 +525,12 @@ class Engine:
         self.tokens = list(toks)
         self.prompt_len = len(toks)
         if start < len(toks):
-            self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
+            try:
+                self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
+            except Exception:
+                self._mark_invalid()
+                self.lib.ink_drop(self.h, self.SNAP_PROMPT)
+                raise
         return len(toks) - start
 
 
@@ -1185,12 +1336,12 @@ class Server:
         self.metrics = Metrics()
 
     def exit_if_broken(self):
-        """The engine declares itself permanently broken ("tensor parallel: a shard failed earlier; restart
-        the engine" -- no retry heals it): exit non-zero so a supervisor (Restart=on-failure, an init
-        container) restarts us, instead of answering /health 200 and 500ing every request forever."""
+        """The engine declares itself permanently broken (no retry heals it: a tensor-parallel shard may have
+        failed, or a failed SNAP_ZERO restore left the session unrecoverable): exit non-zero so a supervisor
+        (Restart=on-failure, an init container) restarts us, instead of answering /health 200 and 500ing every
+        request forever."""
         if self.eng.broken():
-            print("engine: permanently broken (a shard failed earlier); exiting 70 so the supervisor restarts us",
-                  flush=True)
+            print("engine: permanently broken; exiting 70 so the supervisor restarts us", flush=True)
             os._exit(70)
 
     def render(self, body):
@@ -1514,7 +1665,7 @@ def make_handler(server, metrics_only=False):
             if self.path == "/health":
                 if server.eng.broken():  # honest, even between requests: a dead engine says so here too
                     return self._json(503, {"status": "engine-broken",
-                                            "message": "tensor parallel: a shard failed earlier; restart the engine",
+                                            "message": "engine: permanently broken; restart the engine",
                                             "version": server.version})
                 return self._json(200, {"status": "ok", "version": server.version})
             if metrics_only:
