@@ -605,12 +605,13 @@ void expert_tiles(sycl::queue & q, uint32_t type, ExpertGroup group, size_t rb, 
         else tiles_launch<T, XT, GRF, false>(q, group, rb, cols, rows, x, y);
     };
     // Short prompts route a token or two to most experts: load 8 rows of activations for them, not 32.
-    int small = 0, large = 0;
+    // (n_small/n_large, not small/large: the Windows SDK rpcndr.h defines small/large as macros.)
+    int n_small = 0, n_large = 0;
     for (int e = 0; e < group.size; ++e) {
-        small += (group.entries[e].count + 7) / 8;
-        large += (group.entries[e].count + 31) / 32;
+        n_small += (group.entries[e].count + 7) / 8;
+        n_large += (group.entries[e].count + 31) / 32;
     }
-    const bool narrow = small * 4 <= large * 5;
+    const bool narrow = n_small * 4 <= n_large * 5;
     if (type == q::IQ2_XXS) narrow ? run.template operator()<q::IQ2_XXS, 8, 128>() : run.template operator()<q::IQ2_XXS, 32, 128>();
     else if (type == q::Q2_K) narrow ? run.template operator()<q::Q2_K, 8, 128>() : run.template operator()<q::Q2_K, 32, 128>();
     // MXFP4's decode costs more: share it between more tokens at twice the registers.
